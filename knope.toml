@@ -1,0 +1,67 @@
+[package]
+versioned_files = [
+  "core/Cargo.toml",
+  { path = "core/Cargo.lock", dependency = "passw0rd-bitwarden" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-browser" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-crypto" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-ffi" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-fido2" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-interchange" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-kdbx" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-proto" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-secmem" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-ssh" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-tools" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-vault" },
+  { path = "core/Cargo.lock", dependency = "passw0rd-win" },
+  { path = "Directory.Build.props", regex = '<VersionPrefix>(?<version>\d+\.\d+\.\d+)</VersionPrefix>' },
+  { path = "src/Passw0rd.App/Package.appxmanifest", regex = '<Identity[^>]+Version="(?<version>\d+\.\d+\.\d+)\.0"' },
+  { path = "extension/manifests/chromium.json", regex = '"version":\s*"(?<version>\d+\.\d+\.\d+)"' },
+  { path = "extension/manifests/firefox.json", regex = '"version":\s*"(?<version>\d+\.\d+\.\d+)"' },
+]
+changelog = "CHANGELOG.md"
+assets = "artifacts/*"
+
+[github]
+owner = "l5z12"
+repo = "Passw0rd"
+
+[[workflows]]
+name = "document-change"
+
+[[workflows.steps]]
+type = "CreateChangeFile"
+
+[[workflows]]
+name = "prepare-release"
+
+[[workflows.steps]]
+type = "Command"
+command = "git switch -C chore/release"
+
+[[workflows.steps]]
+type = "PrepareRelease"
+
+[[workflows.steps]]
+type = "Command"
+command = 'git commit -m "chore: prepare release $version"'
+
+[[workflows.steps]]
+type = "Command"
+command = "git push --force --set-upstream origin chore/release"
+
+[[workflows.steps]]
+type = "CreatePullRequest"
+base = "main"
+
+[workflows.steps.title]
+template = "chore: prepare release $version"
+
+[workflows.steps.body]
+template = "Merging this PR will publish release `$version`.\n\n$changelog"
+
+[[workflows]]
+name = "release"
+
+[[workflows.steps]]
+type = "Release"

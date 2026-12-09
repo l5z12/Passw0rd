@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a bug in Passw0rd or the browser extension
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report security vulnerabilities here — use [private vulnerability reporting](https://github.com/l5z12/Passw0rd/security/advisories/new).
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop app (WinUI)
+        - Bitwarden sync / server
+        - Local vault (.pw0vault / KDBX)
+        - Passkey provider
+        - Browser extension
+        - SSH agent
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Passw0rd version & Windows build
+      placeholder: e.g. 0.1.0, Windows 11 26100 (from About page / winver)
+    validations:
+      required: true

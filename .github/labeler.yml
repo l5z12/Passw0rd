@@ -1,0 +1,39 @@
+core:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "core/**"
+          - "proto/**"
+
+shell:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/**"
+          - "tests/**"
+          - "Directory.*.props"
+          - "Directory.*.targets"
+          - "Passw0rd.slnx"
+          - "global.json"
+
+extension:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "extension/**"
+          - "build/extension.ps1"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "build/**"
+          - "tools/**"
+          - "knope.toml"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - "docs/**"
+
+release:
+  - head-branch:
+      - "^chore/release$"

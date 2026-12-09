@@ -1,0 +1,65 @@
+name: triage
+
+on:
+  issues:
+    types: [opened, reopened]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  triage-issue:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const existing = new Set((issue.labels || []).map(l => l.name));
+            const toAdd = [];
+
+            if (!existing.has('triage')) {
+              toAdd.push('triage');
+            }
+
+            const body = issue.body || '';
+            const areaMatch = body.match(/### Area\s*\r?\n+([^\r\n]+)/);
+            if (areaMatch) {
+              const area = areaMatch[1].trim();
+              const map = {
+                'Desktop app (WinUI)': 'shell',
+                'Browser extension': 'extension',
+                'Bitwarden sync / server': 'core',
+                'Local vault (.pw0vault / KDBX)': 'core',
+                'Passkey provider': 'core',
+                'SSH agent': 'core',
+              };
+              const mapped = map[area];
+              if (mapped && !existing.has(mapped)) {
+                toAdd.push(mapped);
+              }
+            }
+
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: toAdd,
+              });
+            }
+
+  label-pr:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
