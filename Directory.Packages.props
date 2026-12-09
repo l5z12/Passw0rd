@@ -22,7 +22,7 @@
     <PackageVersion Include="Microsoft.WindowsAppSDK.Widgets" Version="2.6.5" />
     <PackageVersion Include="Microsoft.WindowsAppSDK.Search" Version="2.6.5" />
     <PackageVersion Include="Microsoft.WindowsAppSDK.DWrite" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.4.89" />
+    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.6.93" />
 
     <!-- FFI contract (codegen only; no gRPC runtime) -->
     <PackageVersion Include="Google.Protobuf" Version="3.36.2" />
