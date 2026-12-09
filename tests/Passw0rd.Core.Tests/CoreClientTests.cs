@@ -22,7 +22,8 @@ public sealed class CoreClientTests(CoreFixture fixture)
     public async Task Core_info_reports_version_and_crypto_provider()
     {
         var info = await _core.GetCoreInfoAsync(TestContext.Current.CancellationToken);
-        Assert.Equal("0.1.0", info.CoreVersion);
+        var expectedVersion = typeof(CoreClient).Assembly.GetName().Version?.ToString(3);
+        Assert.Equal(expectedVersion, info.CoreVersion);
         Assert.Contains("aws-lc-rs", info.CryptoProviders);
         Assert.StartsWith("x86_64-windows", info.Target, StringComparison.Ordinal);
     }
