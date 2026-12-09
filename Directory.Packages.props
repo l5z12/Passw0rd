@@ -5,9 +5,9 @@
   <ItemGroup>
     <!-- WinUI / Windows -->
     <!-- Component packages instead of the Microsoft.WindowsAppSDK meta-package: no AI/ML/Widgets/Search/DWrite binaries shipped. -->
-    <PackageVersion Include="Microsoft.WindowsAppSDK.WinUI" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.Foundation" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.Runtime" Version="2.6.5" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
     <PackageVersion Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
     <PackageVersion Include="Microsoft.Windows.CsWin32" Version="0.3.369" />
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
@@ -16,13 +16,13 @@
       The toolkit depends on the Microsoft.WindowsAppSDK meta-package (>= 1.6). These pin it and the
       components it pulls in to 2.6.5; Passw0rd.App.csproj excludes all their assets (see there).
     -->
-    <PackageVersion Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.AI" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.ML" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.Widgets" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.Search" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK.DWrite" Version="2.6.5" />
-    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.4.89" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.AI" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.ML" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Widgets" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Search" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.DWrite" Version="2.7.2" />
+    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.5.103" />
 
     <!-- FFI contract (codegen only; no gRPC runtime) -->
     <PackageVersion Include="Google.Protobuf" Version="3.36.2" />
