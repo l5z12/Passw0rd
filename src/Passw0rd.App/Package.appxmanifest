@@ -10,7 +10,7 @@
   IgnorableNamespaces="uap rescap com uap5 desktop4 desktop6">
 
   <!-- Publisher must match the signing certificate subject (dev: build/sign/new-dev-cert.ps1). -->
-  <Identity Name="Passw0rd" Publisher="CN=Passw0rd Dev" Version="0.1.0.0" />
+  <Identity Name="Passw0rd" Publisher="CN=Passw0rd Dev" Version="0.0.1.0" />
 
   <Properties>
     <DisplayName>Passw0rd</DisplayName>
