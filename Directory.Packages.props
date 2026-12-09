@@ -11,7 +11,7 @@
     <PackageVersion Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
     <PackageVersion Include="Microsoft.Windows.CsWin32" Version="0.3.369" />
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageVersion Include="CommunityToolkit.WinUI.Controls.SettingsControls" Version="8.2.251219" />
+    <PackageVersion Include="CommunityToolkit.WinUI.Controls.SettingsControls" Version="8.3.261208" />
     <!--
       The toolkit depends on the Microsoft.WindowsAppSDK meta-package (>= 1.6). These pin it and the
       components it pulls in to 2.6.5; Passw0rd.App.csproj excludes all their assets (see there).
