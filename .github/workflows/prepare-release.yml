@@ -42,16 +42,6 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
 
-      - name: Configure Git
-        if: steps.app-token.outputs.token != ''
-        env:
-          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: |
-          APP_USER_ID=$(gh api "users/${APP_SLUG}[bot]" --jq '.id')
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-
       - if: steps.app-token.outputs.token != ''
         uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
         with:
@@ -61,7 +51,6 @@ jobs:
       - name: Prepare release
         if: steps.app-token.outputs.token != ''
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           OVERRIDE_VERSION: ${{ inputs.override_version }}
         continue-on-error: ${{ github.event_name == 'push' }}
         run: |
@@ -70,3 +59,33 @@ jobs:
           else
             knope prepare-release --verbose
           fi
+
+      - name: Extract release metadata
+        id: meta
+        if: steps.app-token.outputs.token != ''
+        run: |
+          if git diff HEAD --quiet core/Cargo.toml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' core/Cargo.toml | head -n1)
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "Merging this PR will publish release \`$version\`."
+            echo ""
+            awk '/^## /{if (n++) exit; next} n {print}' CHANGELOG.md
+          } > "$RUNNER_TEMP/release-body.md"
+
+      - name: Create release PR
+        if: steps.meta.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: chore/release
+          sign-commits: true
+          commit-message: "chore: prepare release ${{ steps.meta.outputs.version }}"
+          title: "chore: prepare release ${{ steps.meta.outputs.version }}"
+          body-path: ${{ runner.temp }}/release-body.md
+          labels: release
+          delete-branch: true
