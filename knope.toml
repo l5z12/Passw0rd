@@ -20,6 +20,20 @@ versioned_files = [
   { path = "extension/manifests/firefox.json", regex = '"version":\s*"(?<version>\d+\.\d+\.\d+)"' },
 ]
 changelog = "CHANGELOG.md"
+scopes = [
+  "app",
+  "bitwarden",
+  "browser",
+  "core",
+  "extension",
+  "kdbx",
+  "passkeys",
+  "security",
+  "shell",
+  "ssh",
+  "ui",
+  "vault",
+]
 assets = "artifacts/*"
 
 [github]

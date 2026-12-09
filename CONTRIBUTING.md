@@ -2,7 +2,7 @@
 
 ## Naming & pull requests
 
-- **Commits:** Always use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(scope): ...`, `fix: ...`, `chore: ...`, `docs: ...`, `refactor: ...`, `test: ...`).
+- **Commits:** Always use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(scope): ...`, `fix: ...`, `chore: ...`, `docs: ...`, `refactor: ...`, `test: ...`). Reserve `feat` and `fix` for user-facing changes (they feed `CHANGELOG.md`); use `ci`, `test`, `chore`, or `docs` for internal, CI, or test fixes.
 - **Signed commits:** All commits must have verified signatures (GPG or SSH).
 - **Branches:** Use conventional prefixes matching the change (`feat/<name>`, `fix/<name>`, `chore/<name>`, `docs/<name>`).
 - **PR titles:** Use Conventional Commits format.
