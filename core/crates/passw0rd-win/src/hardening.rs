@@ -845,6 +845,78 @@ mod tests {
         applied
     }
 
+    /// Impersonates a copy of the current process token with all privileges disabled (notably
+    /// `SeDebugPrivilege`, which elevated CI runners hold and which bypasses process/thread DACLs),
+    /// reverting on drop so probes reflect a non-admin process of the same user.
+    struct WithoutPrivileges;
+
+    impl WithoutPrivileges {
+        fn enter() -> Self {
+            use std::ptr;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::Security::{
+                AdjustTokenPrivileges, DuplicateTokenEx, SecurityImpersonation,
+                TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+                TokenImpersonation,
+            };
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcess, OpenProcessToken, SetThreadToken,
+            };
+            let mut proc_token: HANDLE = ptr::null_mut();
+            // SAFETY: valid current-process pseudo-handle; `proc_token` is closed below.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &raw mut proc_token,
+                )
+            };
+            assert_ne!(opened, 0);
+            let mut imp_token: HANDLE = ptr::null_mut();
+            // SAFETY: `proc_token` has TOKEN_DUPLICATE; `imp_token` is closed below.
+            let dup = unsafe {
+                DuplicateTokenEx(
+                    proc_token,
+                    TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &raw mut imp_token,
+                )
+            };
+            // SAFETY: `proc_token` was opened above.
+            unsafe { CloseHandle(proc_token) };
+            assert_ne!(dup, 0);
+            // SAFETY: `imp_token` has TOKEN_ADJUST_PRIVILEGES; DisableAllPrivileges=1 accepts null.
+            let adj = unsafe {
+                AdjustTokenPrivileges(
+                    imp_token,
+                    1,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(adj, 0);
+            // SAFETY: null thread handle targets the current thread; `imp_token` is an impersonation token.
+            let set = unsafe { SetThreadToken(ptr::null(), imp_token) };
+            // SAFETY: `imp_token` was duplicated above.
+            unsafe { CloseHandle(imp_token) };
+            assert_ne!(set, 0);
+            Self
+        }
+    }
+
+    impl Drop for WithoutPrivileges {
+        fn drop(&mut self) {
+            // SAFETY: reverts the impersonation token installed on this thread in `enter`.
+            unsafe {
+                windows_sys::Win32::Security::RevertToSelf();
+            }
+        }
+    }
+
     /// With the process and thread DACLs on, another program running as the user can't open the
     /// process to read its memory or debug it, nor any of its threads to suspend them or read or
     /// set their registers: neither the threads that ran when the DACLs went on nor ones started
@@ -923,12 +995,15 @@ mod tests {
             later.join().unwrap();
             return;
         }
-        // Positive control: the probe does open a thread of this unprotected process.
+        // Positive control: a privilege-less same-user token still opens an unprotected thread.
         let (own, own_id) = parked_thread();
-        assert_eq!(
-            open_thread(own_id, SUSPEND_RESUME | GET_CONTEXT | SET_CONTEXT),
-            Ok(())
-        );
+        {
+            let _guard = WithoutPrivileges::enter();
+            assert_eq!(
+                open_thread(own_id, SUSPEND_RESUME | GET_CONTEXT | SET_CONTEXT),
+                Ok(())
+            );
+        }
         own.thread().unpark();
         own.join().unwrap();
 
@@ -972,42 +1047,48 @@ mod tests {
         let threads = threads_of(pid);
         let mut opened = Vec::new();
         let mut checked = 0;
-        for &tid in &threads {
-            // The user may still query a thread: that is what Task Manager shows.
-            match open_thread(tid, QUERY_LIMITED) {
-                Ok(()) => checked += 1,
-                Err(INVALID_PARAMETER) => continue,
-                Err(e) => opened.push(format!("thread {tid}: query refused ({e})")),
-            }
-            for (name, access) in [
-                ("suspend", SUSPEND_RESUME),
-                ("get context", GET_CONTEXT),
-                ("set context", SET_CONTEXT),
-            ] {
-                match open_thread(tid, access) {
-                    Err(ACCESS_DENIED | INVALID_PARAMETER) => {}
-                    other => opened.push(format!("thread {tid}: {name} {other:?}")),
+        let (vm_read, debug) = {
+            // Drop privileges (e.g. SeDebugPrivilege on elevated CI runners, which bypasses DACLs)
+            // so the probe reflects a non-admin process of the same user.
+            let _guard = WithoutPrivileges::enter();
+            for &tid in &threads {
+                // The user may still query a thread: that is what Task Manager shows.
+                match open_thread(tid, QUERY_LIMITED) {
+                    Ok(()) => checked += 1,
+                    Err(INVALID_PARAMETER) => continue,
+                    Err(e) => opened.push(format!("thread {tid}: query refused ({e})")),
+                }
+                for (name, access) in [
+                    ("suspend", SUSPEND_RESUME),
+                    ("get context", GET_CONTEXT),
+                    ("set context", SET_CONTEXT),
+                ] {
+                    match open_thread(tid, access) {
+                        Err(ACCESS_DENIED | INVALID_PARAMETER) => {}
+                        other => opened.push(format!("thread {tid}: {name} {other:?}")),
+                    }
                 }
             }
-        }
-        // SAFETY: opens the child's process object; closed at once if it opened.
-        let vm_read = unsafe {
-            let handle = OpenProcess(PROCESS_VM_READ, 0, pid);
-            if handle.is_null() {
-                GetLastError()
-            } else {
-                CloseHandle(handle);
-                0
-            }
-        };
-        // SAFETY: tries to attach as a debugger; detaches again at once if that worked.
-        let debug = unsafe {
-            if DebugActiveProcess(pid) == 0 {
-                GetLastError()
-            } else {
-                DebugActiveProcessStop(pid);
-                0
-            }
+            // SAFETY: opens the child's process object; closed at once if it opened.
+            let vm_read = unsafe {
+                let handle = OpenProcess(PROCESS_VM_READ, 0, pid);
+                if handle.is_null() {
+                    GetLastError()
+                } else {
+                    CloseHandle(handle);
+                    0
+                }
+            };
+            // SAFETY: tries to attach as a debugger; detaches again at once if that worked.
+            let debug = unsafe {
+                if DebugActiveProcess(pid) == 0 {
+                    GetLastError()
+                } else {
+                    DebugActiveProcessStop(pid);
+                    0
+                }
+            };
+            (vm_read, debug)
         };
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
         let _ = child.wait();
