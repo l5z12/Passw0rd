@@ -204,7 +204,7 @@ mod imp {
     use super::{
         CredentialInfo, Details, GetAssertionRequest, MakeCredentialRequest, PluginError, State,
     };
-    use windows_sys::Win32::Foundation::{HWND, NTE_NOT_FOUND, NTE_USER_CANCELLED};
+    use windows_sys::Win32::Foundation::{E_NOTIMPL, HWND, NTE_NOT_FOUND, NTE_USER_CANCELLED};
     use windows_sys::Win32::Networking::WindowsWebServices::{
         WEBAUTHN_ATTESTATION_TYPE_NONE, WEBAUTHN_COSE_CREDENTIAL_PARAMETERS,
         WEBAUTHN_CREDENTIAL_LIST, WEBAUTHN_CTAP_TRANSPORT_INTERNAL, WEBAUTHN_EXTENSIONS,
@@ -428,8 +428,8 @@ mod imp {
         }
         // SAFETY: `module` is a loaded module and the names are NUL-terminated. Each pointer is
         // cast to the signature of that export in webauthnplugin.h, named by the field type.
-        unsafe {
-            Some(Api {
+        let api = unsafe {
+            Api {
                 get_state: export!(module, "WebAuthNPluginGetAuthenticatorState")?,
                 add: export!(module, "WebAuthNPluginAddAuthenticator")?,
                 free_add: export!(module, "WebAuthNPluginFreeAddAuthenticatorResponse")?,
@@ -449,8 +449,34 @@ mod imp {
                 decode_get: export!(module, "WebAuthNDecodeGetAssertionRequest")?,
                 free_get: export!(module, "WebAuthNFreeDecodedGetAssertionRequest")?,
                 encode_make: export!(module, "WebAuthNEncodeMakeCredentialResponse")?,
-            })
+            }
+        };
+        // Some builds (e.g. Windows Server 2025) export the plugin symbols as E_NOTIMPL stubs.
+        // Probe read-only/in-memory entry points so `available()` reflects actual OS support.
+        let nil = guid(0);
+        let mut state = 0i32;
+        // SAFETY: `nil` and `state` are valid stack values for the call.
+        if unsafe { (api.get_state)(&nil, &mut state) } == E_NOTIMPL {
+            return None;
         }
+        let empty_cbor = [0xa0u8];
+        let mut decoded = ptr::null_mut();
+        // SAFETY: `empty_cbor` is a 1-byte buffer and `decoded` is freed if allocated.
+        let decode_hr = unsafe { (api.decode_make)(1, empty_cbor.as_ptr(), &mut decoded) };
+        if !decoded.is_null() {
+            // SAFETY: `decoded` came from WebAuthNDecodeMakeCredentialRequest.
+            unsafe { (api.free_make)(decoded) };
+        }
+        if decode_hr == E_NOTIMPL {
+            return None;
+        }
+        if matches!(
+            encode_make_with(&api, &[0u8; 37], false),
+            Err(PluginError::Unavailable)
+        ) {
+            return None;
+        }
+        Some(api)
     }
 
     pub(super) fn available() -> bool {
@@ -483,6 +509,8 @@ mod imp {
     fn check(what: &'static str, hr: HRESULT) -> Result<(), PluginError> {
         if hr >= 0 {
             Ok(())
+        } else if hr == E_NOTIMPL {
+            Err(PluginError::Unavailable)
         } else {
             Err(PluginError::Failed(what, hr.cast_unsigned()))
         }
@@ -548,6 +576,9 @@ mod imp {
         let mut state = 0i32;
         // SAFETY: `id` and `state` are valid for the call.
         let hr = unsafe { (api.get_state)(&id, &mut state) };
+        if hr == E_NOTIMPL {
+            return Err(PluginError::Unavailable);
+        }
         if hr < 0 {
             // Windows fails the lookup for a provider that is not registered.
             return Ok(None);
@@ -813,11 +844,11 @@ mod imp {
         Ok(out)
     }
 
-    pub(super) fn encode_make_credential_response(
+    fn encode_make_with(
+        api: &Api,
         auth_data: &[u8],
         resident_key: bool,
     ) -> Result<Vec<u8>, PluginError> {
-        let api = api()?;
         let attestation = CREDENTIAL_ATTESTATION_8 {
             dwVersion: 8,
             pwszFormatType: WEBAUTHN_ATTESTATION_TYPE_NONE,
@@ -862,5 +893,12 @@ mod imp {
         }
         check("Encoding the passkey response", hr)?;
         Ok(encoded)
+    }
+
+    pub(super) fn encode_make_credential_response(
+        auth_data: &[u8],
+        resident_key: bool,
+    ) -> Result<Vec<u8>, PluginError> {
+        encode_make_with(api()?, auth_data, resident_key)
     }
 }

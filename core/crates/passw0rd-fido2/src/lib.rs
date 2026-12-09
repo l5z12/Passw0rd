@@ -10,8 +10,8 @@
 //! - [`operation_key`] checks the signature Windows puts on every request it sends to a passkey
 //!   provider.
 //!
-//! Windows decodes the CTAP requests and encodes the responses (see `passw0rd-win`); [`cbor`] is
-//! for the parts that are CBOR inside them (public keys, getInfo) and for tests.
+//! Windows decodes the CTAP requests (see `passw0rd-win`); this crate encodes the CBOR responses
+//! and the parts that are CBOR inside them (public keys, getInfo) via [`cbor`].
 
 pub mod cbor;
 pub mod operation_key;
@@ -99,6 +99,18 @@ pub fn attestation_object(auth_data: &[u8]) -> Vec<u8> {
     ]))
 }
 
+/// The CTAP2 `authenticatorMakeCredential` response for a passkey provider: attestation "none"
+/// around `auth_data`, as a bare CBOR map with no leading CTAP status byte (matching Windows'
+/// `WebAuthNEncodeMakeCredentialResponse`).
+#[must_use]
+pub fn make_credential_response(auth_data: &[u8]) -> Vec<u8> {
+    cbor::encode(&Value::Map(vec![
+        (Value::Int(1), Value::text("none")),
+        (Value::Int(2), Value::Bytes(auth_data.to_vec())),
+        (Value::Int(3), Value::Map(Vec::new())),
+    ]))
+}
+
 /// The CTAP2 `authenticatorGetAssertion` response for a passkey provider: the map of credential,
 /// authenticator data, signature, user (by ID) and the number of credentials (one: the user
 /// already chose). No CTAP status byte: Windows decodes a plugin's response as the bare map and
@@ -146,6 +158,17 @@ mod tests {
         let Value::Map(entries) = info else { panic!() };
         let keys: Vec<_> = entries.iter().map(|(k, _)| k.as_int().unwrap()).collect();
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn make_credential_response_shape() {
+        let auth_data = vec![0xaa; 37];
+        let r = make_credential_response(&auth_data);
+        assert_eq!(r[0], 0xa3, "the bare map, no status byte");
+        let map = cbor::decode(&r).unwrap();
+        assert_eq!(map.get_int(1), Some(&Value::text("none")));
+        assert_eq!(map.get_int(2).unwrap().as_bytes().unwrap(), auth_data);
+        assert_eq!(map.get_int(3), Some(&Value::Map(Vec::new())));
     }
 
     #[test]

@@ -136,8 +136,17 @@ fn decodes_requests_and_encodes_responses() {
         "make-credential response: {:02x?}",
         &encoded[..encoded.len().min(16)]
     );
-    // A plugin response is the bare map (Windows' decoder fails on a leading status byte).
+    // A plugin response is the bare map (Windows' decoder fails on a leading status byte) and
+    // matches passw0rd-fido2's CBOR encoder byte-for-byte.
     assert_eq!(encoded[0], 0xa3);
+    assert_eq!(
+        encoded,
+        passw0rd_fido2::make_credential_response(&auth_data)
+    );
+    assert_eq!(
+        plugin::encode_make_credential_response(&auth_data, false).unwrap(),
+        encoded
+    );
     let response = cbor::decode(&encoded).unwrap();
     assert_eq!(response.get_int(1), Some(&t("none")));
     assert_eq!(response.get_int(2).unwrap().as_bytes().unwrap(), auth_data);

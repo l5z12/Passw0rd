@@ -440,8 +440,7 @@ fn create(
         item
     };
     save(state, &r.vault_id, item)?;
-    plugin::encode_make_credential_response(&made.auth_data, discoverable)
-        .map_err(|e| fail(ErrorCode::Internal, e.to_string()))
+    Ok(passw0rd_fido2::make_credential_response(&made.auth_data))
 }
 
 fn sign_in(
