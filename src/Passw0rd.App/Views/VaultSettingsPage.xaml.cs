@@ -1,0 +1,548 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Passw0rd.App.Services;
+using Passw0rd.Core;
+using Passw0rd.Core.Protocol;
+
+namespace Passw0rd.App.Views;
+
+/// <summary>
+/// The open vault's own settings (the menu's "Account" or "Vault settings"): its Bitwarden account
+/// or its file, how this device unlocks it, and import and export. Passw0rd's settings are on
+/// <see cref="SettingsPage"/>.
+/// </summary>
+public sealed partial class VaultSettingsPage : Page
+{
+    private bool _loading = true;
+    private BitwardenAccount? _account;
+
+    public VaultSettingsPage()
+    {
+        InitializeComponent();
+        Loaded += OnLoaded;
+        Unloaded += (_, _) => App.Vaults.StatusUpdated -= OnStatusUpdated;
+    }
+
+    private static VaultInfo Vault => App.Vaults.Current!;
+
+    /// <summary>
+    /// A background sync or live updates (re)connecting: the sync line follows, and a policy that
+    /// arrived with the sync may have turned PIN unlock off.
+    /// </summary>
+    private void OnStatusUpdated(object? sender, VaultInfo info)
+    {
+        if (info.Id != App.Vaults.Current?.Id || Vault.Kind != VaultKind.Bitwarden)
+            return;
+        // "Syncing…" stays until Sync now has its answer.
+        if (SyncNowButton.IsEnabled)
+            ShowSync(Vault.LiveUpdates);
+        if (Vault.Policy?.PinDisabled == true && PinToggle.IsEnabled)
+        {
+            var loading = _loading;
+            _loading = true;
+            ShowPin();
+            _loading = loading;
+        }
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        App.Vaults.StatusUpdated -= OnStatusUpdated;
+        App.Vaults.StatusUpdated += OnStatusUpdated;
+        ApproveRequestsToggle.IsOn = App.Settings.Current.ApproveLoginRequests;
+        ShowVault();
+
+        var hello = await App.Core.GetHelloStatusAsync();
+        if (!hello.Available)
+        {
+            HelloToggle.IsEnabled = false;
+            HelloDetail.Text = "Windows Hello is not set up on this device (Settings › Accounts › Sign-in options).";
+        }
+        _loading = false;
+    }
+
+    private void ShowVault()
+    {
+        _loading = true;
+        var account = Vault.Kind == VaultKind.Bitwarden;
+        PageTitle.Text = account ? "Account" : "Vault settings";
+        VaultPath.Text = Vault.Path;
+        AccountPanel.Visibility = DeleteAccountPanel.Visibility = account ? Visibility.Visible : Visibility.Collapsed;
+        RenameRow.Visibility = PasswordRow.Visibility = LockedNameRow.Visibility = account ? Visibility.Collapsed : Visibility.Visible;
+        if (!account)
+            ShowLockedName();
+        var keePass = Vault.Kind == VaultKind.Kdbx;
+        RecoveryRow.Visibility = account || keePass ? Visibility.Collapsed : Visibility.Visible;
+        KeePassKeyRow.Visibility = KeePassEncryptionRow.Visibility = keePass ? Visibility.Visible : Visibility.Collapsed;
+        if (keePass)
+        {
+            var (keyFile, slot) = App.Settings.KeePassKeyFor(Vault.Path);
+            KeePassKeyDetail.Text = (keyFile is null ? "No key file" : "Key file: " + keyFile)
+                + (slot is 1 or 2 ? $" · YubiKey slot {slot}" : "")
+                + (Vault.Format.Length > 0 ? $" · {Vault.Format}" : "");
+            _ = ShowKeePassEncryptionAsync();
+        }
+        if (account)
+            _ = ShowAccountAsync();
+        HelloToggle.IsOn = Vault.HelloEnabled;
+        HardwareToggle.IsOn = Vault.HardwareUnlockEnabled;
+        HardwareDetail.Text = Vault.HardwareUnlockEnabled
+            ? (Vault.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey") + ", on this device only."
+            : Vault.HardwareKey
+                ? "Not available: this database already needs its YubiKey."
+                : "A YubiKey or FIDO2 security key, on this device only.";
+        HardwareToggle.IsEnabled = !Vault.HardwareKey;
+        var ownVault = Vault.Kind == VaultKind.Local;
+        VaultKeysRow.Visibility = ownVault ? Visibility.Visible : Visibility.Collapsed;
+        DeviceBindingRow.Visibility = ownVault && (Vault.DeviceBindingAvailable || Vault.DeviceBound) ? Visibility.Visible : Visibility.Collapsed;
+        DeviceBindingToggle.IsOn = Vault.DeviceBound;
+        DeviceBindingToggle.IsEnabled = Vault.Unlocked;
+        if (ownVault)
+        {
+            VaultKeysDetail.Text = Vault.HardwareSlots.Count == 0
+                ? "None. Add a YubiKey or FIDO2 key so that the master password alone cannot open the vault file."
+                : string.Join(", ", Vault.HardwareSlots.Select(s => HardwareKeyDialogs.Describe(s.Kind, s.Serial, s.Slot)))
+                    + (Vault.RequiresHardwareKey ? ". Needed with the master password." : ". The master password alone also opens the vault.");
+            RemoveVaultKeyMenu.Items.Clear();
+            for (var i = 0; i < Vault.HardwareSlots.Count; i++)
+            {
+                var index = i;
+                var s = Vault.HardwareSlots[i];
+                var item = new MenuFlyoutItem { Text = HardwareKeyDialogs.Describe(s.Kind, s.Serial, s.Slot) };
+                item.Click += async (_, _) => { await HardwareKeyDialogs.RemoveVaultKeyAsync(Vault, index); ShowVault(); };
+                RemoveVaultKeyMenu.Items.Add(item);
+            }
+            RemoveVaultKeyButton.Visibility = Vault.HardwareSlots.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        ShowPin();
+        _loading = false;
+    }
+
+    // ---- KeePass encryption settings ----
+
+    private KdbxEncryption? _encryption;
+
+    private async Task ShowKeePassEncryptionAsync()
+    {
+        _encryption = null;
+        KeePassEncryptionButton.IsEnabled = false;
+        if (!Vault.Unlocked)
+        {
+            KeePassEncryptionDetail.Text = "Unlock the database to see or change how it is encrypted.";
+            return;
+        }
+        var id = Vault.Id;
+        try
+        {
+            var e = await App.Core.GetKdbxEncryptionAsync(id);
+            if (App.Vaults.Current?.Id != id)
+                return;
+            _encryption = e;
+            KeePassEncryptionDetail.Text = KeePassDialogs.Describe(e);
+            KeePassEncryptionButton.IsEnabled = true;
+        }
+        catch (CoreException ex)
+        {
+            KeePassEncryptionDetail.Text = Dialogs.Describe(ex);
+        }
+    }
+
+    private async void OnChangeKeePassEncryption(object sender, RoutedEventArgs e)
+    {
+        if (_encryption is null)
+            return;
+        var saved = await KeePassDialogs.EncryptionAsync(Vault, _encryption);
+        if (saved is not null)
+        {
+            _encryption = saved;
+            KeePassEncryptionDetail.Text = KeePassDialogs.Describe(saved);
+        }
+    }
+
+    private void ShowPin()
+    {
+        PinToggle.IsOn = Vault.PinEnabled;
+        var pinBlocked = Vault.Policy?.PinDisabled == true;
+        PinToggle.IsEnabled = !pinBlocked;
+        PinDetail.Text = pinBlocked
+            ? "Turned off by an organization policy of this account."
+            : !Vault.PinEnabled ? "On this device only. Turned off after 5 wrong attempts."
+            : Vault.PinStorage switch
+            {
+                PinStorage.Tpm => "On this device only, checked by its security chip (TPM). Turned off after 5 wrong attempts.",
+                PinStorage.Memory => "Until Passw0rd closes; then the master password is needed. Turned off after 5 wrong attempts.",
+                PinStorage.Software => "On this device only. This PC has no usable TPM, so a program running as you could guess a short PIN: use a long one.",
+                _ => "On this device only. Turned off after 5 wrong attempts.",
+            };
+    }
+
+    // ---- Bitwarden account ----
+
+    private async Task ShowAccountAsync()
+    {
+        _account = null;
+        AccountKdfDetail.Text = "";
+        AccountEmail.Text = Vault.AccountEmail;
+        AccountServer.Text = Vault.Server;
+        ShowSync(Vault.LiveUpdates);
+        try
+        {
+            var details = await App.Core.GetBitwardenAccountAsync(Vault.Id);
+            AccountEmail.Text = details.Name.Length > 0 && !details.Name.Equals(details.Email, StringComparison.OrdinalIgnoreCase)
+                ? $"{details.Name} ({details.Email})"
+                : details.Email;
+            AccountFingerprint.Text = string.Join("-", details.Fingerprint);
+            WeakKdf.IsOpen = details.WeakKdf && details.HasMasterPassword;
+            _account = details;
+            AccountKdfDetail.Text = details.Kdf is null ? "" : AccountDialogs.Describe(details.Kdf) + ". Changing them logs out every session.";
+            AccountSecurityPanel.Visibility = details.HasMasterPassword ? Visibility.Visible : Visibility.Collapsed;
+            NoMasterPasswordNote.Visibility = details.HasMasterPassword ? Visibility.Collapsed : Visibility.Visible;
+            DeleteAccountButton.IsEnabled = details.HasMasterPassword;
+            ShowSync(details.LiveUpdates);
+        }
+        catch (CoreException)
+        {
+            AccountFingerprint.Text = "";
+        }
+    }
+
+    private void ShowSync(bool liveUpdates) =>
+        AccountSync.Text = (Vault.Offline ? ShellPage.OfflineSince(Vault) + ": showing the data saved on this device."
+            : Vault.LastSync > 0 ? "Last synced " + DateTimeOffset.FromUnixTimeMilliseconds(Vault.LastSync).ToLocalTime().ToString("g", System.Globalization.CultureInfo.CurrentCulture)
+            : "Not synced yet.")
+            + (liveUpdates ? " Live updates are on." : "")
+            + (ShellPage.OfflineError(Vault) is { Length: > 0 } error ? "\n" + error : "");
+
+    private async void OnChangeAccountPassword(object sender, RoutedEventArgs e) => await AccountDialogs.ChangeMasterPasswordAsync(Vault);
+
+    private async void OnChangeAccountKdf(object sender, RoutedEventArgs e) => await AccountDialogs.ChangeKdfAsync(Vault, _account?.Kdf);
+
+    private async void OnDeauthorizeSessions(object sender, RoutedEventArgs e) => await AccountDialogs.DeauthorizeSessionsAsync(Vault);
+
+    private async void OnDeleteAccount(object sender, RoutedEventArgs e) => await AccountDialogs.DeleteAccountAsync(Vault);
+
+    private async Task OpenWebVaultAsync(string route)
+    {
+        try
+        {
+            _account ??= await App.Core.GetBitwardenAccountAsync(Vault.Id);
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't open the web vault", ex);
+            return;
+        }
+        if (_account.Environment is { } env)
+            await AccountDialogs.OpenWebVaultAsync(env.WebVaultUrl, route);
+    }
+
+    private async void OnWebVaultTwoStep(object sender, RoutedEventArgs e) => await OpenWebVaultAsync(AccountDialogs.WebVault.TwoStepLogin);
+
+    private async void OnWebVaultEmergency(object sender, RoutedEventArgs e) => await OpenWebVaultAsync(AccountDialogs.WebVault.EmergencyAccess);
+
+    private async void OnWebVaultKeyRotation(object sender, RoutedEventArgs e) => await OpenWebVaultAsync(AccountDialogs.WebVault.MasterPassword);
+
+    private async void OnSyncNow(object sender, RoutedEventArgs e)
+    {
+        SyncNowButton.IsEnabled = false;
+        AccountSync.Text = "Syncing…";
+        try
+        {
+            Publish(await App.Core.SyncAsync(Vault.Id));
+            App.Vaults.NotifyContentChanged(Vault.Id);
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't sync", ex);
+            // The failure marked the account offline, with why.
+            try
+            {
+                await App.Vaults.ReloadAsync(Vault.Id);
+            }
+            catch (CoreException)
+            {
+                // The old state stays shown.
+            }
+            ShowVault();
+        }
+        finally
+        {
+            SyncNowButton.IsEnabled = true;
+        }
+    }
+
+    private void OnApproveRequestsToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        var on = ApproveRequestsToggle.IsOn;
+        App.Settings.Update(s => s.ApproveLoginRequests = on);
+        if (on)
+            _ = LoginRequestDialogs.ReviewAsync(Vault.Id, quiet: true);
+    }
+
+    private async void OnCheckRequests(object sender, RoutedEventArgs e)
+    {
+        CheckRequestsButton.IsEnabled = false;
+        try
+        {
+            await LoginRequestDialogs.ReviewAsync(Vault.Id, quiet: false);
+        }
+        finally
+        {
+            CheckRequestsButton.IsEnabled = true;
+        }
+    }
+
+    private async void OnLogout(object sender, RoutedEventArgs e)
+    {
+        var v = Vault;
+        if (!await Dialogs.ConfirmAsync("Log out?", $"Passw0rd forgets {v.Name} on this device: the saved vault data, PIN and Windows Hello unlock. Your data stays on the server.", "Log out", destructive: true))
+            return;
+        try
+        {
+            await App.Vaults.LogoutAsync(v.Id);
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't log out", ex);
+        }
+    }
+
+    private void Publish(VaultInfo info)
+    {
+        App.Vaults.Publish(info);
+        ShowVault();
+    }
+
+    // ---- vault file ----
+
+    private async void OnRename(object sender, RoutedEventArgs e)
+    {
+        var name = await Dialogs.PromptAsync("Rename vault", "Name", Vault.Name);
+        if (string.IsNullOrWhiteSpace(name))
+            return;
+        try
+        {
+            Publish(await App.Core.RenameVaultAsync(Vault.Id, name));
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't rename the vault", ex);
+        }
+    }
+
+    // ---- name while locked ----
+
+    /// <summary>The vault file the row was filled for: saving never follows a switch to another vault.</summary>
+    private string _lockedNamePath = "";
+
+    private void ShowLockedName()
+    {
+        _lockedNamePath = Vault.Path;
+        var chosen = App.Settings.LockedNameFor(_lockedNamePath);
+        LockedNameKind.SelectedIndex = chosen is null ? 0 : chosen.OwnName ? 1 : 2;
+        LockedNameBox.Text = chosen is { OwnName: false } ? chosen.Name : "";
+        LockedNameRow.IsExpanded = LockedNameKind.SelectedIndex == 2;
+        UpdateLockedNameRow();
+    }
+
+    private void UpdateLockedNameRow()
+    {
+        var kind = LockedNameKind.SelectedIndex;
+        var fileName = Path.GetFileNameWithoutExtension(_lockedNamePath);
+        // The text box keeps the typed name while another choice shows its name read-only.
+        LockedNameBox.Visibility = kind == 2 ? Visibility.Visible : Visibility.Collapsed;
+        LockedNamePreview.Visibility = kind == 2 ? Visibility.Collapsed : Visibility.Visible;
+        LockedNamePreview.Text = kind == 1 ? Vault.Name : fileName;
+        LockedNameDetail.Text = kind switch
+        {
+            1 => "The vault's own name. Passw0rd keeps it in its settings on this PC, unencrypted, and updates it when the vault is renamed.",
+            2 => "A name you type. Passw0rd keeps it in its settings on this PC, unencrypted; the vault's own name stays encrypted.",
+            _ => "The file's name. The vault's own name stays encrypted in the file.",
+        };
+    }
+
+    private void OnLockedNameKindChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateLockedNameRow();
+        switch (LockedNameKind.SelectedIndex)
+        {
+            case 1:
+                App.Settings.SetLockedName(_lockedNamePath, new LockedVaultName { OwnName = true, Name = Vault.Name });
+                break;
+            case 2:
+                SaveTypedLockedName();
+                LockedNameRow.IsExpanded = true;
+                // The box is in the expander's items: focus it once the expansion has laid it out.
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => LockedNameBox.Focus(FocusState.Programmatic));
+                break;
+            default:
+                App.Settings.SetLockedName(_lockedNamePath, null);
+                break;
+        }
+    }
+
+    /// <summary>Saved as typed. Programmatic text changes also land here (WinUI raises them later), harmlessly.</summary>
+    private void OnLockedNameTyped(object sender, TextChangedEventArgs e)
+    {
+        if (!_loading && LockedNameKind.SelectedIndex == 2)
+            SaveTypedLockedName();
+    }
+
+    /// <summary>Empty: the file name shows until a name is typed.</summary>
+    private void SaveTypedLockedName()
+    {
+        var name = LockedNameBox.Text.Trim();
+        if (App.Settings.LockedNameFor(_lockedNamePath) is { OwnName: false } saved && saved.Name == name)
+            return;
+        App.Settings.SetLockedName(_lockedNamePath, new LockedVaultName { Name = name });
+    }
+
+    private async void OnChangeKeePassKey(object sender, RoutedEventArgs e)
+    {
+        await KeePassDialogs.ChangeKeyAsync(Vault);
+        ShowVault();
+    }
+
+    private async void OnChangePassword(object sender, RoutedEventArgs e)
+    {
+        PasswordChanged? changed = null;
+        if (!await SecureDialogs.VerifyAsync("Change master password", "First, enter your current master password.", "Current master password",
+                buffer => App.Core.VerifyPasswordAsync(Vault.Id, buffer)))
+            return;
+        await SecureDialogs.NewSecretAsync(
+            new SecureDialogs.NewSecretOptions(
+                "Change master password",
+                "New master password",
+                SecureDialogs.MasterPasswordMinLength,
+                "The vault also gets a new key, so older copies and backups that the old password opens show nothing saved from now on. "
+                    + "Windows Hello, PIN and hardware-key unlock turn off on this PC, and you get a new recovery key. "
+                    + "Other devices need the new password, and must open the vault again.",
+                Confirm: "Change"),
+            async (buffer, _) => changed = await App.Core.ChangePasswordAsync(Vault.Id, buffer));
+        if (changed is null)
+            return;
+        Publish(changed.Vault);
+        if (changed.RecoveryKey.Length > 0)
+            await SecureDialogs.ShowRecoveryKeyAsync(changed.RecoveryKey);
+    }
+
+    private async void OnAddVaultKey(object sender, RoutedEventArgs e)
+    {
+        await HardwareKeyDialogs.AddVaultKeyAsync(Vault);
+        ShowVault();
+    }
+
+    private async void OnDeviceBindingToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        var bind = DeviceBindingToggle.IsOn;
+        var vault = Vault;
+        var done = await SecureDialogs.VerifyAsync(
+            bind ? "Open only on this PC" : "Open on any PC",
+            bind
+                ? "Afterwards the master password opens this vault file only on this PC. On another PC, or after this PC's TPM is reset or Windows is reinstalled, only the recovery key opens it, so make sure you have it. Every wrong password counts towards the TPM's lockout, which Windows Hello PINs share. Making the TPM key can take a few seconds."
+                : "Afterwards the master password alone opens this vault file again, on any PC. The TPM key is deleted.",
+            "Master password",
+            async password => await App.Core.SetDeviceBindingAsync(vault.Id, password, bind),
+            bind ? "Tie to this PC" : "Untie");
+        if (!done)
+        {
+            _loading = true;
+            DeviceBindingToggle.IsOn = Vault.DeviceBound;
+            _loading = false;
+            return;
+        }
+        await App.Vaults.RefreshAsync();
+        ShowVault();
+    }
+
+    private async void OnNewRecoveryKey(object sender, RoutedEventArgs e)
+    {
+        if (!await Dialogs.ConfirmAsync("Create a new recovery key?", "Your current recovery key will stop working.", "Create"))
+            return;
+        try
+        {
+            await SecureDialogs.ShowRecoveryKeyAsync(await App.Core.RegenerateRecoveryKeyAsync(Vault.Id));
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't create a recovery key", ex);
+        }
+    }
+
+    // ---- unlock on this device ----
+
+    private async void OnHelloToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading || HelloToggle.IsOn == Vault.HelloEnabled)
+            return;
+        try
+        {
+            Publish(await App.Core.SetHelloAsync(Vault.Id, HelloToggle.IsOn, App.Window.Hwnd));
+        }
+        catch (CoreException ex)
+        {
+            ShowVault();
+            if (ex.Code != ErrorCode.Cancelled)
+                await Dialogs.ErrorAsync("Windows Hello", ex);
+        }
+    }
+
+    private async void OnPinToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading || PinToggle.IsOn == Vault.PinEnabled)
+            return;
+        VaultInfo? info = null;
+        if (PinToggle.IsOn)
+        {
+            await SecureDialogs.NewSecretAsync(
+                new SecureDialogs.NewSecretOptions(
+                    "Set a PIN",
+                    "PIN",
+                    4,
+                    "The PIN unlocks this vault on this device only. After 5 wrong attempts PIN unlock turns off.",
+                    Confirm: "Set PIN",
+                    CheckBoxText: "Require the master password after Passw0rd restarts",
+                    CheckBoxDefault: true),
+                async (buffer, requireMasterAfterRestart) =>
+                    info = await App.Core.SetPinAsync(Vault.Id, buffer, persist: !requireMasterAfterRestart));
+        }
+        else
+        {
+            info = await App.Core.DisablePinAsync(Vault.Id);
+        }
+        if (info is not null)
+            Publish(info);
+        else
+            ShowVault();
+    }
+
+    private async void OnHardwareToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        try
+        {
+            if (HardwareToggle.IsOn)
+                await HardwareKeyDialogs.EnableUnlockAsync(Vault);
+            else
+                Publish(await App.Core.SetHardwareUnlockAsync(Vault.Id, false, null, App.Window.Hwnd));
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't change hardware key unlock", ex);
+        }
+        ShowVault();
+    }
+
+    // ---- items ----
+
+    private async void OnImport(object sender, RoutedEventArgs e) => await InterchangeDialogs.ImportAsync();
+
+    private async void OnExport(object sender, RoutedEventArgs e) => await InterchangeDialogs.ExportAsync();
+}

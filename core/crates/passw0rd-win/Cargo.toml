@@ -1,0 +1,84 @@
+[package]
+name = "passw0rd-win"
+description = "Windows-specific security primitives for Passw0rd (process hardening, DPAPI, clipboard, Hello, ...)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+passw0rd-fido2.workspace = true
+aws-lc-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_HumanInterfaceDevice",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Networking_WindowsWebServices",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Environment",
+  "Win32_System_ErrorReporting",
+  "Win32_System_EventLog",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_IO",
+  "Win32_System_Ole",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input",
+  "Win32_UI_Input_Ime",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Security_Credentials",
+  "Security_Credentials_UI",
+  "Security_Cryptography",
+  "Security_Cryptography_Core",
+  "Storage_Streams",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_WinRT",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+# Names the IAsyncOperation that the UserConsentVerifier interop returns (part of windows-rs).
+windows-future = "0.3"
+
+# This crate talks to Win32 directly, so it cannot inherit `unsafe_code = "forbid"`.
+# Every unsafe block must carry a `// SAFETY:` justification.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+significant_drop_in_scrutinee = "deny"

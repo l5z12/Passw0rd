@@ -1,0 +1,31 @@
+// Website icons (opt-in): fetched from the icons service (Bitwarden's, or the account's
+// server), decoded by the core, cached on this device encrypted with Windows data protection.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+message GetIconsRequest {
+  // Picks the icons service (a Bitwarden account's own, else icons.bitwarden.net).
+  string vault_id = 1;
+  // Host names ("example.com"); at most 100 per request.
+  repeated string domains = 2;
+  // Only what is cached; nothing is downloaded.
+  bool cached_only = 3;
+}
+
+message WebsiteIcon {
+  string domain = 1;
+  // Edge length in pixels (square).
+  uint32 size = 2;
+  // Premultiplied BGRA, size*size*4 bytes.
+  bytes bgra = 3;
+}
+
+message IconList {
+  // Only domains that have an icon.
+  repeated WebsiteIcon icons = 1;
+}
+
+message ClearIconCacheRequest {}

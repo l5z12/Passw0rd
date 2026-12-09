@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Passw0rd</title>
+  <link rel="stylesheet" href="../styles/fluent.css">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body data-surface="popup">
+  <header class="titlebar">
+    <img src="../icons/icon-48.png" alt="" width="20" height="20">
+    <div class="titles">
+      <h1 class="body-strong">Passw0rd</h1>
+      <p id="site" class="caption secondary ellipsis"></p>
+    </div>
+    <button id="lock-all" type="button" class="icon-btn" title="Lock Passw0rd" aria-label="Lock Passw0rd" hidden><span class="glyph" aria-hidden="true">&#xE72E;</span></button>
+    <button id="open-panel" type="button" class="icon-btn" title="Open in side panel" aria-label="Open in side panel" hidden><span class="glyph" aria-hidden="true">&#xE8A0;</span></button>
+    <button id="open-app" type="button" class="icon-btn" title="Open Passw0rd" aria-label="Open Passw0rd"><span class="glyph" aria-hidden="true">&#xE8A7;</span></button>
+    <button id="open-settings" type="button" class="icon-btn" title="Settings" aria-label="Settings"><span class="glyph" aria-hidden="true">&#xE713;</span></button>
+  </header>
+
+  <main id="main">
+    <section id="loading" class="center">
+      <span class="progress-ring" role="progressbar" aria-label="Connecting to Passw0rd"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13.5"/></svg></span>
+    </section>
+
+    <section id="problem" class="page" hidden></section>
+
+    <section id="pairing" class="page" hidden>
+      <div class="hero">
+        <span class="hero-icon glyph" aria-hidden="true">&#xE71B;</span>
+        <h2 class="subtitle">Pair with Passw0rd</h2>
+        <p class="secondary">Passw0rd shows a code when you pair. Approve only if it matches this one.</p>
+      </div>
+      <div class="card code-card">
+        <p id="code" class="code mono"></p>
+      </div>
+      <div id="pair-actions" class="actions">
+        <button id="pair" type="button" class="btn accent">Pair</button>
+      </div>
+      <div id="pair-wait" class="waiting" hidden>
+        <span class="progress-ring small" role="progressbar" aria-label="Waiting for Passw0rd"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13.5"/></svg></span>
+        <span class="secondary">Approve in Passw0rd. You can close this window; pairing finishes there.</span>
+      </div>
+      <p id="pair-declined" class="caption declined" hidden>Passw0rd didn't pair. Try again when you're ready.</p>
+    </section>
+
+    <section id="locked" class="page" hidden>
+      <div class="hero">
+        <span class="hero-icon glyph" aria-hidden="true">&#xE72E;</span>
+        <h2 class="subtitle">Passw0rd is locked</h2>
+        <p class="secondary">Unlock a vault in Passw0rd to fill your logins.</p>
+      </div>
+      <div class="actions">
+        <button id="unlock" type="button" class="btn accent">Unlock in Passw0rd</button>
+      </div>
+      <div id="unlock-wait" class="waiting" hidden>
+        <span class="progress-ring small" role="progressbar" aria-label="Waiting for Passw0rd"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13.5"/></svg></span>
+        <span class="secondary">Waiting for you to unlock Passw0rd…</span>
+      </div>
+    </section>
+
+    <section id="vault" class="vault" hidden>
+      <div class="search-row">
+        <label class="textbox">
+          <input id="search" type="search" placeholder="Search logins" autocomplete="off" spellcheck="false" aria-label="Search logins">
+          <span class="glyph" aria-hidden="true">&#xE721;</span>
+        </label>
+      </div>
+      <div id="tip" class="tip" hidden></div>
+      <div id="flash" class="flash" hidden></div>
+      <div class="list-head">
+        <h2 id="list-header" class="list-header body-strong"></h2>
+        <button id="new-login" type="button" class="icon-btn small" hidden><span class="glyph" aria-hidden="true">&#xE710;</span></button>
+      </div>
+      <ul id="logins" class="list logins" role="listbox" aria-labelledby="list-header"></ul>
+      <div id="empty-box" class="empty" hidden>
+        <p id="empty" class="secondary"></p>
+        <button id="empty-new" type="button" class="btn" hidden><span class="glyph" aria-hidden="true">&#xE710;</span><span id="empty-new-text"></span></button>
+      </div>
+
+      <details id="generator" class="card generator">
+        <summary class="generator-head">
+          <span class="glyph head-icon" aria-hidden="true">&#xE8D7;</span>
+          <span class="head-text">
+            <span>Generate password</span>
+            <span class="caption secondary">A strong password for a new account</span>
+          </span>
+          <span class="glyph chevron" aria-hidden="true">&#xE70D;</span>
+        </summary>
+        <div class="generator-body">
+          <p id="generated" class="generated"></p>
+          <div class="actions">
+            <button id="generated-fill" type="button" class="btn accent">Fill</button>
+            <button id="generated-copy" type="button" class="btn"><span class="glyph" aria-hidden="true">&#xE8C8;</span><span>Copy</span></button>
+            <button id="generated-new" type="button" class="icon-btn" title="Another password" aria-label="Another password"><span class="glyph" aria-hidden="true">&#xE72C;</span></button>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

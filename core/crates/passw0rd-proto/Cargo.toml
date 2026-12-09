@@ -1,0 +1,18 @@
+[package]
+name = "passw0rd-proto"
+description = "Generated protobuf types for the Passw0rd shell <-> core FFI contract (proto/passw0rd/v1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "passw0rd-browser"
+description = "Passw0rd's browser-extension channel: pairing, a mutually authenticated encrypted session, and the native-messaging host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "passw0rd-nmhost"
+path = "src/bin/nmhost.rs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+passw0rd-crypto.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+passw0rd-win.workspace = true
+
+[lints]
+workspace = true

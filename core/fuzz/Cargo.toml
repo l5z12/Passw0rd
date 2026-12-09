@@ -1,0 +1,39 @@
+# Fuzz targets (cargo-fuzz, needs a nightly toolchain): `cargo +nightly fuzz run kdbx_read`.
+# Not part of the main workspace. The stable `cargo test` runs property tests over the same
+# parsers (passw0rd-kdbx/tests/robustness.rs, passw0rd-interchange/tests/robustness.rs).
+[package]
+name = "passw0rd-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+passw0rd-interchange = { path = "../crates/passw0rd-interchange" }
+passw0rd-kdbx = { path = "../crates/passw0rd-kdbx" }
+passw0rd-vault = { path = "../crates/passw0rd-vault" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "kdbx_read"
+path = "fuzz_targets/kdbx_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "importers"
+path = "fuzz_targets/importers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pw0vault_parse"
+path = "fuzz_targets/pw0vault_parse.rs"
+test = false
+doc = false

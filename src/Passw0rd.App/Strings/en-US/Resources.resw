@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+
+  <data name="AppTitle.Title" xml:space="preserve"><value>Passw0rd</value></data>
+  <data name="NavVault.Content" xml:space="preserve"><value>Vault</value></data>
+
+  <data name="VaultEmptyTitle.Text" xml:space="preserve"><value>No vault open</value></data>
+  <data name="VaultEmptyBody.Text" xml:space="preserve"><value>Local vaults, KeePass files and Bitwarden accounts will appear here.</value></data>
+
+  <data name="AboutTitle.Text" xml:space="preserve"><value>About Passw0rd</value></data>
+  <data name="AboutAppVersion.Text" xml:space="preserve"><value>App version</value></data>
+  <data name="AboutLicenseHeader.Text" xml:space="preserve"><value>License</value></data>
+  <data name="AboutLicenseText.Text" xml:space="preserve"><value>Passw0rd is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3. It comes with absolutely no warranty.</value></data>
+  <data name="AboutLicenseLink.Content" xml:space="preserve"><value>GNU General Public License, version 3</value></data>
+  <data name="AboutCoreVersion.Text" xml:space="preserve"><value>Core version</value></data>
+  <data name="AboutCoreTarget.Text" xml:space="preserve"><value>Core target</value></data>
+  <data name="AboutCrypto.Text" xml:space="preserve"><value>Crypto providers</value></data>
+  <data name="AboutLatency.Text" xml:space="preserve"><value>Core round trip</value></data>
+  <data name="AboutCapture.Text" xml:space="preserve"><value>Screen capture blocked</value></data>
+  <data name="AboutHardeningHeader.Text" xml:space="preserve"><value>Process hardening</value></data>
+  <data name="AboutRefresh.Content" xml:space="preserve"><value>Refresh</value></data>
+</root>

@@ -1,0 +1,77 @@
+// Generators.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+message PasswordOptions {
+  uint32 length = 1;
+  bool uppercase = 2;
+  bool lowercase = 3;
+  bool numbers = 4;
+  bool special = 5;
+  uint32 min_numbers = 6;
+  uint32 min_special = 7;
+  bool avoid_ambiguous = 8;
+}
+
+message PassphraseOptions {
+  uint32 words = 1;
+  string separator = 2;
+  bool capitalize = 3;
+  bool include_number = 4;
+}
+
+message UsernameOptions {
+  oneof kind {
+    RandomWordUsername random_word = 1;
+    PlusAddressedEmail plus_addressed = 2;
+    CatchAllEmail catch_all = 3;
+  }
+}
+
+message RandomWordUsername {
+  bool capitalize = 1;
+  bool include_number = 2;
+}
+
+message PlusAddressedEmail {
+  string email = 1;
+}
+
+message CatchAllEmail {
+  string domain = 1;
+}
+
+message GenerateRequest {
+  oneof options {
+    PasswordOptions password = 1;
+    PassphraseOptions passphrase = 2;
+    UsernameOptions username = 3;
+  }
+  // The vault the value is for (optional): a Bitwarden account's generator policy raises the
+  // options to its minimums.
+  string vault_id = 4;
+}
+
+// SECRET-BEARING.
+message Generated {
+  string value = 1;
+  // Search-space entropy of the generator configuration (not a strength estimate of the value).
+  double entropy_bits = 2;
+}
+
+message GeneratorHistoryRequest {}
+
+message ClearGeneratorHistoryRequest {}
+
+// SECRET-BEARING. Kept in core memory only, cleared when all vaults lock.
+message GeneratorHistory {
+  repeated GeneratorHistoryEntry entries = 1;
+}
+
+message GeneratorHistoryEntry {
+  string value = 1;
+  int64 created = 2;
+}

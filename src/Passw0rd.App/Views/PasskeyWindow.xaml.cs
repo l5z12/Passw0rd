@@ -1,0 +1,438 @@
+using System.Runtime.InteropServices;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Input;
+using Passw0rd.App.Services;
+using Passw0rd.Core;
+using Passw0rd.Core.Protocol;
+using Passw0rd.Platform;
+
+namespace Passw0rd.App.Views;
+
+/// <summary>A row of the save-to or sign-in list.</summary>
+public sealed class PasskeyChoiceRow(string glyph, string title, string detail, bool replaces = false)
+{
+    public const string NewGlyph = "\uE710";
+    public const string AccountGlyph = "\uE77B";
+
+    public string Glyph { get; } = glyph;
+
+    public string Title { get; } = title;
+
+    public string Detail { get; } = detail;
+
+    public bool HasDetail => Detail.Length > 0;
+
+    /// <summary>Saving here overwrites the login's current passkey.</summary>
+    public bool Replaces { get; } = replaces;
+}
+
+/// <summary>
+/// The window a passkey request from Windows shows, owned by the browser window that asked:
+/// saving a new passkey (which vault, a new login or one of the site's logins) or signing in
+/// (which passkey). Locked vaults can be unlocked here. Closing it cancels the request.
+/// </summary>
+public sealed partial class PasskeyWindow : Window
+{
+    private static PasskeyWindow? s_open;
+
+    /// <summary>A passkey request is waiting for the user.</summary>
+    internal static bool IsOpen => s_open is not null;
+
+    private readonly PasskeySession _session;
+    private List<VaultInfo> _locked = [];
+    private List<VaultInfo> _targets = [];
+    private List<PasskeyChoice> _targetLogins = [];
+    private bool _usePin;
+    private bool _busy;
+    private bool _closed;
+
+    internal static void Open(PasskeySession session)
+    {
+        s_open?.Close();
+        var window = new PasskeyWindow(session);
+        s_open = window;
+        window.Place(session.Call.CallerWindow);
+        window.Activate();
+    }
+
+    private PasskeyWindow(PasskeySession session)
+    {
+        InitializeComponent();
+        _session = session;
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(TitleBar);
+        ThemeService.ApplyTo(this);
+        AppWindow.SetIcon("Assets/AppIcon.ico");
+        if (AppWindow.Presenter is OverlappedPresenter p)
+        {
+            p.IsMaximizable = false;
+            p.IsMinimizable = false;
+        }
+        CaptureProtection.Apply(this, App.Settings.Current.CaptureProtection);
+        session.Ended += (_, _) => DispatcherQueue.TryEnqueue(CloseOnce);
+        AppWindow.Closing += (_, _) => ReturnFocusToCaller();
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            if (s_open == this)
+                s_open = null;
+            if (!_session.IsEnded)
+                EndUnanswered();
+        };
+        _ = ShowAsync(fetch: false);
+    }
+
+    private nint Hwnd => WinRT.Interop.WindowNative.GetWindowHandle(this);
+
+    private void CloseOnce()
+    {
+        if (_closed)
+            return;
+        ReturnFocusToCaller();
+        Close();
+    }
+
+    /// <summary>
+    /// Hands activation back to the browser before this window goes away. The browser keeps its
+    /// window disabled while its WebAuthn request runs, so Windows would skip it and activate
+    /// whatever app lies behind it. Only while Passw0rd still has the focus: never pulls the user
+    /// away from an app they switched to.
+    /// </summary>
+    private void ReturnFocusToCaller()
+    {
+        var caller = _session.Call.CallerWindow;
+        if (caller == 0 || !IsWindow(caller))
+            return;
+        _ = GetWindowThreadProcessId(GetForegroundWindow(), out var foregroundProcess);
+        var ours = foregroundProcess == (uint)Environment.ProcessId;
+        var handedOver = ours && SetForegroundWindow(caller);
+        PasskeyPlugin.Trace?.Invoke($"window closing: foreground ours {ours}, handed to caller {handedOver}");
+    }
+
+    /// <summary>Owned by the browser window, centered over it.</summary>
+    private void Place(nint owner)
+    {
+        var scale = GetDpiForWindow(Hwnd) / 96.0;
+        var (width, height) = ((int)(460 * scale), (int)(600 * scale));
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
+        if (owner == 0)
+            return;
+        _ = SetWindowLongPtrW(Hwnd, GwlpHwndParent, owner);
+        if (GetWindowRect(owner, out var r))
+        {
+            var x = Math.Max(0, ((r.Left + r.Right) / 2) - (width / 2));
+            var y = Math.Max(0, ((r.Top + r.Bottom) / 2) - (height / 2));
+            AppWindow.Move(new Windows.Graphics.PointInt32(x, y));
+        }
+    }
+
+    /// <summary>Closing without an answer: an excluded passkey is reported as such, anything else as cancelled.</summary>
+    private void EndUnanswered()
+    {
+        if (_session.IsCreate && _session.Request.Excluded is not null)
+            _session.Fail(PasskeyPlugin.Exists, "The account has a passkey already.");
+        else if (!_session.IsCreate && _session.Request.Choices.Count == 0 && _locked.Count == 0)
+            _session.Fail(PasskeyPlugin.NotFound, "No passkey for the site.");
+        else
+            _session.Cancel();
+    }
+
+    /// <summary>Shows a message in an InfoBar, or hides it (closed InfoBars still take up room).</summary>
+    private static void ShowMessage(Microsoft.UI.Xaml.Controls.InfoBar bar, string? message)
+    {
+        bar.Message = message ?? "";
+        bar.IsOpen = message is not null;
+        bar.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private async Task ShowAsync(bool fetch)
+    {
+        try
+        {
+            if (fetch)
+                _session.Request = await App.Core.PasskeyChoicesAsync(_session.Request.RequestId);
+            var vaults = await App.Core.ListVaultsAsync();
+            Render(vaults);
+        }
+        catch (CoreException ex)
+        {
+            ShowError(Dialogs.Describe(ex));
+        }
+    }
+
+    private void Render(IReadOnlyList<VaultInfo> vaults)
+    {
+        var r = _session.Request;
+        _locked = vaults.Where(v => !v.Unlocked).ToList();
+        Heading.Text = _session.IsCreate ? "Save a passkey" : "Sign in with a passkey";
+
+        // The site card: the RP ID (the domain the browser vouched for), then the site's own name
+        // when it differs and, when saving, the account.
+        Site.Text = r.RpId;
+        var details = new List<string>();
+        if (r.RpName.Length > 0 && !string.Equals(r.RpName, r.RpId, StringComparison.OrdinalIgnoreCase))
+            details.Add(r.RpName);
+        if (_session.IsCreate && r.UserName.Length > 0)
+            details.Add(r.UserDisplayName.Length > 0 && r.UserDisplayName != r.UserName ? $"{r.UserDisplayName} ({r.UserName})" : r.UserName);
+        Account.Text = string.Join(" · ", details);
+        Account.Visibility = Account.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowMessage(Notice, null);
+
+        // Unlocking: the main task when every vault is locked, otherwise folded away.
+        UnlockExpander.Visibility = _locked.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_locked.Count > 0)
+        {
+            var allLocked = _locked.Count == vaults.Count;
+            var which = _locked.Count == 1 ? _locked[0].Name : allLocked ? "a vault" : "another vault";
+            UnlockHeader.Text = allLocked
+                ? $"Unlock {which} to continue"
+                : _session.IsCreate ? $"Unlock {which} to save there" : $"Unlock {which} to look there too";
+            UnlockExpander.IsExpanded = allLocked;
+            LockedVaultBox.Visibility = _locked.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            var keep = LockedVaultBox.SelectedIndex;
+            LockedVaultBox.ItemsSource = _locked.Select(v => v.Name).ToList();
+            LockedVaultBox.SelectedIndex = keep >= 0 && keep < _locked.Count ? keep : 0;
+        }
+
+        if (_session.IsCreate)
+            RenderCreate(r, vaults);
+        else
+            RenderSignIn(r);
+    }
+
+    private void RenderCreate(PasskeyRequest r, IReadOnlyList<VaultInfo> vaults)
+    {
+        ConfirmButton.Content = "Save passkey";
+        if (r.Excluded is { } excluded)
+        {
+            // The site already knows a passkey of this account (WebAuthn's excludeCredentials).
+            ShowMessage(Notice, $"You already have a passkey for this account in {excluded.VaultName} ({excluded.ItemName}). The site doesn't need another one.");
+            CreatePanel.Visibility = Visibility.Collapsed;
+            UnlockExpander.Visibility = Visibility.Collapsed;
+            ConfirmButton.Visibility = Visibility.Collapsed;
+            CancelButton.Content = "Close";
+            return;
+        }
+        _targets = vaults.Where(v => v.Unlocked).ToList();
+        CreatePanel.Visibility = _targets.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ConfirmButton.IsEnabled = _targets.Count > 0;
+        if (_targets.Count == 0)
+            return;
+        // With one vault the new-login row names it; a box with a single choice only adds noise.
+        TargetVaultBox.Visibility = _targets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        var keep = TargetVaultBox.SelectedIndex;
+        TargetVaultBox.ItemsSource = _targets.Select(v => v.Name).ToList();
+        TargetVaultBox.SelectedIndex = keep >= 0 && keep < _targets.Count ? keep : 0;
+        ShowTargetLogins();
+    }
+
+    private void ShowTargetLogins()
+    {
+        if (TargetVaultBox.SelectedIndex < 0 || TargetVaultBox.SelectedIndex >= _targets.Count)
+            return;
+        var vault = _targets[TargetVaultBox.SelectedIndex];
+        _targetLogins = _session.Request.Choices.Where(c => c.VaultId == vault.Id).ToList();
+        var r = _session.Request;
+        var newName = r.RpName.Length > 0 ? r.RpName : r.RpId;
+        var rows = new List<PasskeyChoiceRow> { new(PasskeyChoiceRow.NewGlyph, "New login", $"{newName} · {vault.Name}") };
+        rows.AddRange(_targetLogins.Select(c =>
+            new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.ItemName, c.UserName.Length > 0 ? c.UserName : "No username", c.HasPasskey)));
+        TargetList.ItemsSource = rows;
+        TargetList.SelectedIndex = 0;
+    }
+
+    private void OnTargetChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e) =>
+        ConfirmButton.Content = TargetList.SelectedItem is PasskeyChoiceRow { Replaces: true } ? "Replace passkey" : "Save passkey";
+
+    private void RenderSignIn(PasskeyRequest r)
+    {
+        ConfirmButton.Content = "Sign in";
+        var rows = r.Choices
+            .Select(c => c.UserName.Length > 0
+                ? new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.UserName, $"{c.ItemName} · {c.VaultName}")
+                : new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.ItemName, c.VaultName))
+            .ToList();
+        SignInList.ItemsSource = rows;
+        SignInPanel.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (rows.Count > 0)
+            SignInList.SelectedIndex = 0;
+        ConfirmButton.IsEnabled = rows.Count > 0;
+        Empty.Text = _locked.Count > 0
+            ? $"No passkey for {r.RpId} in your unlocked vaults."
+            : $"Passw0rd has no passkey for {r.RpId}.";
+        Empty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        CancelButton.Content = rows.Count == 0 && _locked.Count == 0 ? "Close" : "Cancel";
+    }
+
+    private void ShowError(string message) => ShowMessage(Error, message);
+
+    private void SetBusy(bool busy)
+    {
+        _busy = busy;
+        Busy.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        ConfirmButton.IsEnabled = UnlockButton.IsEnabled = HelloButton.IsEnabled = !busy;
+        if (busy)
+            ShowMessage(Error, null);
+    }
+
+    // ---- unlocking ----
+
+    private VaultInfo? SelectedLocked =>
+        LockedVaultBox.SelectedIndex >= 0 && LockedVaultBox.SelectedIndex < _locked.Count ? _locked[LockedVaultBox.SelectedIndex] : null;
+
+    private void OnLockedVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e)
+    {
+        var vault = SelectedLocked;
+        HelloButton.Visibility = vault?.HelloEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+        PinLink.Visibility = vault?.PinEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+        _usePin = false;
+        UpdateSecretMode();
+    }
+
+    private void OnTogglePin(object sender, RoutedEventArgs e)
+    {
+        _usePin = !_usePin;
+        UpdateSecretMode();
+    }
+
+    private void UpdateSecretMode()
+    {
+        Secret.Clear();
+        Secret.Header = _usePin ? "PIN" : "Master password";
+        PinLink.Content = _usePin ? "Use master password" : "Use PIN";
+    }
+
+    private void OnSecretSubmitted(object? sender, EventArgs e) => OnUnlock(sender!, new RoutedEventArgs());
+
+    private async void OnUnlock(object sender, RoutedEventArgs e)
+    {
+        if (_busy || SelectedLocked is not { } vault || Secret.Length == 0)
+            return;
+        var buffer = Secret.Buffer;
+        await UnlockAsync(() => _usePin ? App.Core.UnlockWithPinAsync(vault.Id, buffer) : App.Core.UnlockWithPasswordAsync(vault.Id, buffer));
+    }
+
+    private async void OnHello(object sender, RoutedEventArgs e)
+    {
+        if (!_busy && SelectedLocked is { } vault)
+            await UnlockAsync(() => App.Core.UnlockWithHelloAsync(vault.Id, Hwnd));
+    }
+
+    private async Task UnlockAsync(Func<Task<VaultInfo>> unlock)
+    {
+        SetBusy(true);
+        try
+        {
+            var info = await unlock();
+            Secret.Clear();
+            App.Vaults.Publish(info);
+            // Unlocking verified the user for this request, too.
+            await ShowAsync(fetch: true);
+        }
+        catch (CoreException ex)
+        {
+            if (ex.Code != ErrorCode.Cancelled)
+                ShowError(Dialogs.Describe(ex));
+            Secret.Clear();
+        }
+        finally
+        {
+            SetBusy(false);
+            if (_session.IsCreate)
+                ConfirmButton.IsEnabled = _targets.Count > 0;
+            else
+                ConfirmButton.IsEnabled = _session.Request.Choices.Count > 0;
+        }
+    }
+
+    // ---- answering ----
+
+    private void OnTargetVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e) => ShowTargetLogins();
+
+    private void OnChoiceDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => OnConfirm(sender, new RoutedEventArgs());
+
+    /// <summary>The vault and item the user chose, or null.</summary>
+    private (string VaultId, string ItemId)? Choice()
+    {
+        if (_session.IsCreate)
+        {
+            if (TargetVaultBox.SelectedIndex < 0 || TargetVaultBox.SelectedIndex >= _targets.Count)
+                return null;
+            var vault = _targets[TargetVaultBox.SelectedIndex].Id;
+            var index = TargetList.SelectedIndex;
+            return index <= 0 || index > _targetLogins.Count ? (vault, "") : (vault, _targetLogins[index - 1].ItemId);
+        }
+        var choices = _session.Request.Choices;
+        var i = SignInList.SelectedIndex;
+        return i >= 0 && i < choices.Count ? (choices[i].VaultId, choices[i].ItemId) : null;
+    }
+
+    private async void OnConfirm(object sender, RoutedEventArgs e)
+    {
+        if (_busy || Choice() is not { } choice)
+            return;
+        SetBusy(true);
+        try
+        {
+            var r = _session.Request;
+            if (r.UserVerification && !r.UserVerified)
+                _session.Request = r = await App.Core.PasskeyVerifyUserAsync(r.RequestId, Hwnd);
+            var response = await App.Core.PasskeyFinishAsync(r.RequestId, choice.VaultId, choice.ItemId);
+            if (_session.IsCreate)
+                App.Vaults.NotifyContentChanged(choice.VaultId);
+            _session.Complete(response);
+        }
+        catch (CoreException ex)
+        {
+            // A cancelled Windows Hello prompt leaves the choice open.
+            if (ex.Code != ErrorCode.Cancelled)
+                ShowError(Dialogs.Describe(ex));
+        }
+        finally
+        {
+            if (!_closed)
+                SetBusy(false);
+        }
+    }
+
+    private void OnCancel(object sender, RoutedEventArgs e)
+    {
+        EndUnanswered();
+        CloseOnce();
+    }
+
+    // ---- Win32 ----
+
+    private const int GwlpHwndParent = -8;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint SetWindowLongPtrW(nint hwnd, int index, nint value);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetWindowRect(nint hwnd, out Rect rect);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint GetForegroundWindow();
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetWindowThreadProcessId(nint hwnd, out uint processId);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint hwnd);
+}

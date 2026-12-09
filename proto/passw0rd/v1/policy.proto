@@ -1,0 +1,56 @@
+// Organization policies that bind a Bitwarden account, as one effective summary (the strictest
+// value across the account's organizations). SECRET-FREE.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+// Minimums for the password generator. The core applies them to generator requests made for the
+// account; the shell shows them as fixed settings.
+message GeneratorPolicy {
+  // "password" or "passphrase" when the organization requires that kind; empty otherwise.
+  string override_type = 1;
+  uint32 min_length = 2;
+  bool use_upper = 3;
+  bool use_lower = 4;
+  bool use_numbers = 5;
+  bool use_special = 6;
+  uint32 min_numbers = 7;
+  uint32 min_special = 8;
+  uint32 min_words = 9;
+  bool capitalize = 10;
+  bool include_number = 11;
+}
+
+message AccountPolicy {
+  // Present when a password generator policy applies.
+  GeneratorPolicy generator = 1;
+  // Longest allowed inactivity before the account locks (the shell enforces it); 0 = no limit.
+  uint32 max_vault_timeout_minutes = 2;
+  // On that timeout the account logs out instead of locking.
+  bool vault_timeout_logs_out = 3;
+  // PIN unlock is not allowed (the core refuses and removes it).
+  bool pin_disabled = 4;
+  // New items must belong to an organization.
+  bool personal_ownership = 5;
+  // Item types (ItemType numbers) the account may not create in its own vault; items of these
+  // types are hidden where an organization restricts them.
+  repeated int32 restricted_types = 6;
+  // Exporting the personal vault is not allowed.
+  bool personal_export_disabled = 7;
+  bool send_disabled = 8;
+  bool send_hide_email_disabled = 9;
+}
+
+// What a new master password must meet (the organization's master password policy). The core
+// enforces the length and character classes; `min_complexity` (a strength score from 0 to 4) is
+// shown to the user.
+message MasterPasswordPolicy {
+  uint32 min_length = 1;
+  uint32 min_complexity = 2;
+  bool require_upper = 3;
+  bool require_lower = 4;
+  bool require_numbers = 5;
+  bool require_special = 6;
+}

@@ -1,0 +1,101 @@
+// Import from other password managers, export, and moving items between vaults.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/vault.proto";
+
+message ListImportFormatsRequest {}
+
+message ImportFormatInfo {
+  string id = 1;
+  string name = 2;
+}
+
+message ImportFormatList {
+  repeated ImportFormatInfo formats = 1;
+}
+
+// The core reads the file itself (the export's secrets never enter the shell).
+message ImportRequest {
+  string vault_id = 1;
+  string path = 2;
+  // A format id from ListImportFormats; empty = recognize it from the content. KeePass databases
+  // (.kdbx) are always recognized.
+  string format = 3;
+  // Password-protected Bitwarden exports and KeePass databases.
+  SecureInputRef password = 4;
+  // KeePass databases with a key file.
+  string key_file_path = 5;
+  // Put every item into this folder (empty: recreate the export's folders).
+  string folder_id = 6;
+}
+
+message ImportResult {
+  uint32 items = 1;
+  uint32 folders = 2;
+  repeated string warnings = 3;
+  // The format that was read (its display name).
+  string format = 4;
+}
+
+enum ExportFormat {
+  EXPORT_FORMAT_BITWARDEN_JSON = 0;
+  // Bitwarden's password-protected JSON (opens in Bitwarden and Passw0rd).
+  EXPORT_FORMAT_BITWARDEN_JSON_PROTECTED = 1;
+  // Bitwarden CSV: logins and notes only.
+  EXPORT_FORMAT_BITWARDEN_CSV = 2;
+  // A new KeePass database (with attachments and passkeys).
+  EXPORT_FORMAT_KDBX = 3;
+}
+
+message ExportRequest {
+  string vault_id = 1;
+  string path = 2;
+  ExportFormat format = 3;
+  // The items to export; empty = the whole vault except the trash.
+  repeated string item_ids = 4;
+  // Protected JSON and KDBX.
+  SecureInputRef password = 5;
+  // KDBX: also require this key file (empty = none).
+  string key_file_path = 6;
+  // With Windows Hello set up, the export first shows the Hello prompt, owned by `hwnd` (a
+  // window of Passw0rd); cancelling it exports nothing.
+  uint64 hwnd = 7;
+}
+
+message ExportResult {
+  uint32 items = 1;
+  // Items left out (types the format cannot hold).
+  uint32 skipped = 2;
+  repeated string warnings = 3;
+}
+
+// Copies one item to the clipboard as Bitwarden JSON. The clipboard copy is marked sensitive and
+// cleared after `clear_after_seconds` like other secrets.
+message CopyItemJsonRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  uint64 hwnd = 3;
+  uint32 clear_after_seconds = 4;
+}
+
+// Copies (or moves) items to another vault with their passkeys and attachments.
+message TransferItemsRequest {
+  string source_vault_id = 1;
+  repeated string item_ids = 2;
+  string target_vault_id = 3;
+  // Empty: a folder with the same name as in the source, if it had one.
+  string target_folder_id = 4;
+  // Delete from the source once copied.
+  bool move = 5;
+  // With Windows Hello set up, the transfer first shows the Hello prompt, owned by `hwnd`.
+  uint64 hwnd = 6;
+}
+
+message TransferResult {
+  uint32 items = 1;
+  repeated string warnings = 2;
+}

@@ -1,0 +1,127 @@
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+// Passed once to p0_init.
+message InitConfig {
+  // Per-user application data directory (packaged: ApplicationData LocalFolder).
+  string data_dir = 1;
+  // Shell (app) version, for diagnostics and server client-version headers.
+  string app_version = 2;
+  // Tests only: keep saved PINs in software instead of the TPM, so test runs neither create TPM
+  // keys nor count wrong PINs towards the TPM's lockout. The app never sets it.
+  bool software_pins = 3;
+  // Tests only: approve SSH requests and login requests without asking Windows Hello, so test
+  // runs show no Hello prompts. The app never sets it.
+  bool test_without_windows_hello = 4;
+}
+
+message PingRequest {
+  string payload = 1;
+}
+
+message PingResponse {
+  string payload = 1;
+}
+
+message GetCoreInfoRequest {}
+
+message CoreInfo {
+  string core_version = 1;
+  string target = 2;
+  // Process hardening measures that were successfully applied (see HardeningFlags in passw0rd-win).
+  uint32 hardening_applied = 3;
+  // Names of the crypto providers compiled in (e.g. "aws-lc-rs").
+  repeated string crypto_providers = 4;
+  // Root keys are locked in RAM (VirtualLock succeeded).
+  bool memory_locking = 5;
+}
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_ERROR = 1;
+  LOG_LEVEL_WARN = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_DEBUG = 4;
+}
+
+message LogEvent {
+  LogLevel level = 1;
+  string target = 2;
+  string message = 3;
+}
+
+// Security settings (auto-lock, clipboard clearing, capture protection and the like) carry a
+// signature from the Windows Hello key "Passw0rd settings", so another program running as the
+// user can't weaken them by editing settings.json. `data` is the shell's canonical text of those
+// settings; the core signs "passw0rd-settings-v1\0" || data. Signing shows the Hello prompt.
+message SignSettingsRequest {
+  bytes data = 1;
+}
+
+message SettingsSignature {
+  bytes signature = 1;
+}
+
+message VerifySettingsRequest {
+  bytes data = 1;
+  bytes signature = 2;
+}
+
+enum SettingsTrust {
+  SETTINGS_TRUST_UNSPECIFIED = 0;
+  // The signature is valid.
+  SETTINGS_TRUST_SIGNED = 1;
+  // Missing or wrong: the settings were changed outside Passw0rd (or before it signed them).
+  SETTINGS_TRUST_INVALID = 2;
+  // Windows Hello isn't set up, so nothing can be signed; the settings are taken as they are.
+  SETTINGS_TRUST_NO_HELLO = 3;
+}
+
+message SettingsCheck {
+  SettingsTrust trust = 1;
+}
+
+// DLLs Windows refused to load into Passw0rd under "Load only DLLs signed by Microsoft", read
+// from Windows' Code Integrity log when asked (Passw0rd keeps no log of its own). Covers every run
+// of this Passw0rd.exe the log still holds.
+message ListRefusedDllsRequest {}
+
+message RefusedDll {
+  // C:\… when the volume has a drive letter, otherwise the NT path from the log.
+  string path = 1;
+  // The signer; empty when the DLL is unsigned or Windows' signature entry is gone.
+  string publisher = 2;
+  // The DLL carries no signature at all.
+  bool unsigned = 3;
+  uint32 count = 4;
+  // The latest refusal, Unix milliseconds.
+  int64 last_refused = 5;
+}
+
+// Opens a link with its default program. Passw0rd can't start programs itself (hardening), so the
+// core has Explorer open it. Only http, https, mailto and ms-settings links.
+message OpenLinkRequest {
+  string uri = 1;
+}
+
+// Writes the PC-wide hardening opt-outs (HKLM\SOFTWARE\Policies\Passw0rd, DWORD
+// DisabledHardening; 0 deletes the value) with System32's reg.exe, which Explorer starts through
+// Windows' administrator prompt. Answers once Explorer has the request; the shell watches the
+// registry for the result.
+message SetHardeningOptOutsRequest {
+  uint32 mask = 1;
+}
+
+// After ERROR_CODE_SECRET_LIMIT: the user allowed more copies and reveals. With Windows Hello set
+// up, Hello confirms over `hwnd` (a window of Passw0rd) first.
+message AllowMoreSecretsRequest {
+  uint64 hwnd = 1;
+}
+
+message RefusedDllList {
+  // The most recently refused first.
+  repeated RefusedDll dlls = 1;
+}

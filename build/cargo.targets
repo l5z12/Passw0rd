@@ -1,0 +1,48 @@
+<Project>
+  <!--
+    Builds the Rust core (core/crates/passw0rd-ffi -> passw0rd_core.dll) and the browser host (passw0rd-nmhost.exe) for the consuming project's
+    architecture and copies it next to the output, so it flows into the MSIX payload as well.
+
+    -p:SkipCargoBuild=true   use an already-built DLL (CI builds the core in a separate step).
+  -->
+  <PropertyGroup>
+    <Passw0rdCoreDir>$(Passw0rdRepoRoot)core\</Passw0rdCoreDir>
+    <Passw0rdCargoProfile Condition="'$(Passw0rdCargoProfile)' == '' and '$(Configuration)' == 'Release'">release</Passw0rdCargoProfile>
+    <Passw0rdCargoProfile Condition="'$(Passw0rdCargoProfile)' == ''">dev</Passw0rdCargoProfile>
+    <Passw0rdCargoProfileDir Condition="'$(Passw0rdCargoProfile)' == 'dev'">debug</Passw0rdCargoProfileDir>
+    <Passw0rdCargoProfileDir Condition="'$(Passw0rdCargoProfileDir)' == ''">$(Passw0rdCargoProfile)</Passw0rdCargoProfileDir>
+
+    <Passw0rdRustTarget Condition="'$(Passw0rdRustTarget)' == '' and ('$(RuntimeIdentifier)' == 'win-arm64' or '$(Platform)' == 'ARM64')">aarch64-pc-windows-msvc</Passw0rdRustTarget>
+    <Passw0rdRustTarget Condition="'$(Passw0rdRustTarget)' == ''">x86_64-pc-windows-msvc</Passw0rdRustTarget>
+
+    <Passw0rdCoreOutDir>$(Passw0rdCoreDir)target\$(Passw0rdRustTarget)\$(Passw0rdCargoProfileDir)\</Passw0rdCoreOutDir>
+    <Passw0rdRepoRootTrim>$(Passw0rdRepoRoot.TrimEnd('\'))</Passw0rdRepoRootTrim>
+    <Passw0rdCargoHome Condition="'$(CARGO_HOME)' != ''">$(CARGO_HOME.TrimEnd('\'))</Passw0rdCargoHome>
+    <Passw0rdCargoHome Condition="'$(Passw0rdCargoHome)' == '' and '$(USERPROFILE)' != ''">$(USERPROFILE.TrimEnd('\'))\.cargo</Passw0rdCargoHome>
+    <Passw0rdRustupHome Condition="'$(RUSTUP_HOME)' != ''">$(RUSTUP_HOME.TrimEnd('\'))</Passw0rdRustupHome>
+    <Passw0rdRustupHome Condition="'$(Passw0rdRustupHome)' == '' and '$(USERPROFILE)' != ''">$(USERPROFILE.TrimEnd('\'))\.rustup</Passw0rdRustupHome>
+    <!-- Strip local machine paths from release binaries and PDBs without overriding core/.cargo/config.toml rustflags. -->
+    <Passw0rdCargoRemapArg Condition="'$(Passw0rdCargoProfile)' == 'release' and '$(Passw0rdCargoHome)' != '' and '$(Passw0rdRustupHome)' != ''">--config &quot;target.$(Passw0rdRustTarget).rustflags=['--remap-path-prefix=$(Passw0rdRepoRootTrim)=/passw0rd','--remap-path-prefix=$(Passw0rdCargoHome)=/cargo','--remap-path-prefix=$(Passw0rdRustupHome)=/rustup']&quot;</Passw0rdCargoRemapArg>
+    <Passw0rdCargoRemapArg Condition="'$(Passw0rdCargoProfile)' == 'release' and '$(Passw0rdCargoRemapArg)' == ''">--config &quot;target.$(Passw0rdRustTarget).rustflags=['--remap-path-prefix=$(Passw0rdRepoRootTrim)=/passw0rd']&quot;</Passw0rdCargoRemapArg>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(Passw0rdCoreOutDir)passw0rd_core.dll" Link="passw0rd_core.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <!-- The browser extension's native-messaging host (crates/passw0rd-browser). -->
+    <None Include="$(Passw0rdCoreOutDir)passw0rd-nmhost.exe" Link="passw0rd-nmhost.exe" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(Passw0rdCoreOutDir)passw0rd_core.pdb" Link="passw0rd_core.pdb" CopyToOutputDirectory="PreserveNewest" Visible="false"
+          Condition="'$(Configuration)' != 'Release' and Exists('$(Passw0rdCoreOutDir)passw0rd_core.pdb')" />
+  </ItemGroup>
+
+  <Target Name="Passw0rdBuildCore" BeforeTargets="BeforeBuild" Condition="'$(SkipCargoBuild)' != 'true'">
+    <Exec Command="cargo build --locked -p passw0rd-ffi -p passw0rd-browser --lib --bin passw0rd-nmhost --target $(Passw0rdRustTarget) --profile $(Passw0rdCargoProfile) $(Passw0rdCargoRemapArg)"
+          WorkingDirectory="$(Passw0rdCoreDir)"
+          EnvironmentVariables="CARGO_INCREMENTAL=0"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low" />
+    <Error Condition="!Exists('$(Passw0rdCoreOutDir)passw0rd_core.dll')"
+           Text="Rust core was not produced at $(Passw0rdCoreOutDir)passw0rd_core.dll" />
+    <Error Condition="!Exists('$(Passw0rdCoreOutDir)passw0rd-nmhost.exe')"
+           Text="The native-messaging host was not produced at $(Passw0rdCoreOutDir)passw0rd-nmhost.exe" />
+  </Target>
+</Project>

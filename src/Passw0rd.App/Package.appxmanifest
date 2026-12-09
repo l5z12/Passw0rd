@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  IgnorableNamespaces="uap rescap com uap5 desktop4 desktop6">
+
+  <!-- Publisher must match the signing certificate subject (dev: build/sign/new-dev-cert.ps1). -->
+  <Identity Name="Passw0rd" Publisher="CN=Passw0rd Dev" Version="0.1.0.0" />
+
+  <Properties>
+    <DisplayName>Passw0rd</DisplayName>
+    <PublisherDisplayName>Passw0rd</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <!-- Browser integration writes the browsers' native-messaging keys (HKCU\Software\Google\Chrome\
+         NativeMessagingHosts, ...): they must reach the real registry, not the package's private
+         copy (Services/BrowserIntegration.cs). -->
+    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="x-generate" />
+  </Resources>
+
+  <Applications>
+    <Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="$targetentrypoint$">
+      <uap:VisualElements
+        DisplayName="Passw0rd"
+        Description="Password manager for Bitwarden servers, local vaults and KeePass files, with Windows passkey support."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- Duo two-step login ends with the browser opening bitwarden://duo-callback (the web vault's
+             connector page does this for desktop clients); see Services/DuoCallback.cs. -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="bitwarden">
+            <uap:DisplayName>Passw0rd</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+        <!-- Passkey provider for Windows 11 (webauthnplugin.h): Windows activates this COM class,
+             starting Passw0rd with -PluginActivated when it is not running; see
+             Services/PasskeyBroker.cs. The CLSID is also in the core (passkeys.rs). -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="Passw0rd.exe" Arguments="-PluginActivated" DisplayName="Passw0rd">
+              <com:Class Id="3bfe794c-2e8f-4943-98a4-54b261c26783" DisplayName="Passw0rd" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+        <!-- Start with Windows (off until the user turns it on in Settings; Services/StartupService.cs). -->
+        <uap5:Extension Category="windows.startupTask" Executable="Passw0rd.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="Passw0rdStartup" Enabled="false" DisplayName="Passw0rd" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <!-- The browser extension's native-messaging host (docs/BROWSER.md). Browsers start it through
+         this alias in %LOCALAPPDATA%\Microsoft\WindowsApps, since files inside the package folder are
+         not meant to be started directly. Its own hidden entry: a console alias needs an
+         application that allows several instances (one per browser connection). -->
+    <Application Id="BrowserHost" Executable="passw0rd-nmhost.exe" EntryPoint="Windows.FullTrustApplication" desktop4:SupportsMultipleInstances="true">
+      <uap:VisualElements
+        DisplayName="Passw0rd browser connection"
+        Description="Connects the Passw0rd browser extension to the app."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias">
+          <uap5:AppExecutionAlias desktop4:Subsystem="console">
+            <uap5:ExecutionAlias Alias="passw0rd-nmhost.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+    <!-- For RegistryWriteVirtualization above. -->
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+</Package>

@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>$(Passw0rdCoreTfm)</TargetFramework>
+    <RootNamespace>Passw0rd.Core</RootNamespace>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- Protobuf-generated code is not ours to restyle. -->
+    <NoWarn>$(NoWarn);CA1062</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="$(Passw0rdRepoRoot)proto\passw0rd\v1\*.proto"
+              ProtoRoot="$(Passw0rdRepoRoot)proto"
+              GrpcServices="None"
+              Access="Public" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Passw0rd.Core.Tests" />
+  </ItemGroup>
+
+</Project>

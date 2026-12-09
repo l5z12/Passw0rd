@@ -1,0 +1,32 @@
+[package]
+name = "passw0rd-kdbx"
+description = "KeePass KDBX 4.x read/write (3.1 read) for Passw0rd: format, keys, and the mapping to Passw0rd's vault model."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes = "0.9.4"
+cbc = "0.2.1"
+chacha20 = "0.10.2"
+flate2 = "1.1.11"
+passw0rd-crypto.workspace = true
+passw0rd-proto.workspace = true
+passw0rd-tools.workspace = true
+passw0rd-vault.workspace = true
+quick-xml = "0.42.0"
+regex = "1.13.1"
+salsa20 = "0.11.0"
+thiserror.workspace = true
+twofish = "0.8.0"
+url = "2.5.8"
+zeroize.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+keepass = { version = "0.17.0", features = ["save_kdbx4"] }
+proptest.workspace = true

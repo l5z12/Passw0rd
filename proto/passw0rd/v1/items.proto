@@ -1,0 +1,287 @@
+// Item and folder operations on an unlocked vault.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/model.proto";
+
+// Non-secret projection of an item for lists.
+message ItemSummary {
+  string id = 1;
+  ItemType type = 2;
+  string name = 3;
+  // Username, card brand + last four digits, identity name, ...
+  string subtitle = 4;
+  bool favorite = 5;
+  string folder_id = 6;
+  bool deleted = 7;
+  int64 revision_date = 8;
+  bool has_totp = 9;
+  bool has_passkey = 10;
+  Reprompt reprompt = 11;
+  string first_uri = 12;
+  bool has_password = 13;
+  uint32 attachment_count = 14;
+  // Bitwarden: owning organization (empty = personal) and what the account may do with the item.
+  string organization_id = 15;
+  ItemPermissions permissions = 16;
+  bool archived = 17;
+  // Non-zero: when the item expires (or expired).
+  int64 expiry_date = 18;
+}
+
+message ItemFilter {
+  oneof kind {
+    bool all = 1;
+    bool favorites = 2;
+    ItemType type = 3;
+    string folder_id = 4;
+    bool no_folder = 5;
+    bool trash = 6;
+    string collection_id = 7;
+    string organization_id = 8;
+    bool archive = 9;
+    // Items in the user's own vault (no organization).
+    bool personal = 10;
+  }
+}
+
+message ListItemsRequest {
+  string vault_id = 1;
+  ItemFilter filter = 2;
+  // Case-insensitive; matches name, subtitle, URIs and notes.
+  string query = 3;
+}
+
+message ItemCounts {
+  uint32 all = 1;
+  uint32 favorites = 2;
+  uint32 trash = 3;
+  uint32 no_folder = 4;
+  map<int32, uint32> by_type = 5;
+  map<string, uint32> by_folder = 6;
+  map<string, uint32> by_collection = 7;
+  uint32 archive = 8;
+}
+
+message ItemList {
+  repeated ItemSummary items = 1;
+  repeated Folder folders = 2;
+  ItemCounts counts = 3;
+  repeated Organization organizations = 4;
+  repeated Collection collections = 5;
+}
+
+// include_secrets=false blanks secret fields (passwords, card numbers, notes, TOTP seeds, hidden
+// fields, history, private keys, attachment data); `secret_fields_present` lists which exist.
+message GetItemRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  bool include_secrets = 3;
+}
+
+// SECRET-BEARING when requested with include_secrets.
+message ItemDetail {
+  Item item = 1;
+  repeated FieldKind secret_fields_present = 2;
+  ItemPermissions permissions = 3;
+  // Bank account / license / passport: field numbers of secret fields that have a value.
+  repeated uint32 secret_type_fields = 4;
+}
+
+// SECRET-BEARING. An empty id creates the item.
+message SaveItemRequest {
+  string vault_id = 1;
+  Item item = 2;
+  // Secret fields left blank in `item` keep their stored value (edits made from a redacted copy).
+  bool keep_blank_secrets = 3;
+}
+
+message DeleteItemRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  bool permanent = 3;
+  // KeePass databases, deleting for good: first replace what other items refer to by this item's
+  // UUID (`{REF:…@I:…}`) with the values, as KeePassXC's "Overwrite" does.
+  bool replace_references = 4;
+}
+
+// The items whose fields refer to an item by its UUID (`{REF:…@I:…}`). KeePass databases only;
+// empty elsewhere.
+message ListReferencesRequest {
+  string vault_id = 1;
+  string item_id = 2;
+}
+
+message ItemReferences {
+  // Their names as shown in the list.
+  repeated string names = 1;
+}
+
+message RestoreItemRequest {
+  string vault_id = 1;
+  string item_id = 2;
+}
+
+message EmptyTrashRequest {
+  string vault_id = 1;
+}
+
+message SetFavoriteRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  bool favorite = 3;
+}
+
+message SaveFolderRequest {
+  string vault_id = 1;
+  Folder folder = 2;
+}
+
+// Items in the folder move to "no folder".
+message DeleteFolderRequest {
+  string vault_id = 1;
+  string folder_id = 2;
+}
+
+enum FieldKind {
+  FIELD_KIND_UNSPECIFIED = 0;
+  FIELD_KIND_USERNAME = 1;
+  FIELD_KIND_PASSWORD = 2;
+  FIELD_KIND_TOTP = 3;
+  FIELD_KIND_NOTES = 4;
+  FIELD_KIND_URI = 5;
+  FIELD_KIND_CARD_NUMBER = 6;
+  FIELD_KIND_CARD_CODE = 7;
+  FIELD_KIND_CARDHOLDER_NAME = 8;
+  FIELD_KIND_CUSTOM_FIELD = 9;
+  FIELD_KIND_PASSWORD_HISTORY = 10;
+  FIELD_KIND_SSH_PRIVATE_KEY = 11;
+  FIELD_KIND_SSH_PUBLIC_KEY = 12;
+  FIELD_KIND_SSH_FINGERPRINT = 13;
+  FIELD_KIND_IDENTITY_EMAIL = 14;
+  FIELD_KIND_IDENTITY_PHONE = 15;
+  FIELD_KIND_IDENTITY_SSN = 16;
+  FIELD_KIND_IDENTITY_PASSPORT = 17;
+  FIELD_KIND_IDENTITY_LICENSE = 18;
+  FIELD_KIND_IDENTITY_USERNAME = 19;
+  FIELD_KIND_IDENTITY_FULL_NAME = 20;
+  FIELD_KIND_IDENTITY_ADDRESS = 21;
+  FIELD_KIND_TOTP_SECRET = 22;
+  FIELD_KIND_CARD_EXPIRATION = 23;
+  // A field of a bank account, driver's license or passport item; `index` is the field number in
+  // that message (e.g. BankAccount.account_number = 4).
+  FIELD_KIND_TYPE_FIELD = 24;
+}
+
+// `index` selects the URI / custom field / history entry for list-valued kinds.
+message FieldRef {
+  FieldKind kind = 1;
+  uint32 index = 2;
+}
+
+message RevealFieldRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  FieldRef field = 3;
+}
+
+// SECRET-BEARING.
+message RevealedField {
+  string value = 1;
+}
+
+// The value is placed on the clipboard by the core; it never crosses the FFI.
+message CopyFieldRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  FieldRef field = 3;
+  uint64 hwnd = 4;
+  // 0 = never clear.
+  uint32 clear_after_seconds = 5;
+}
+
+// SECRET-BEARING (generated passwords shown in the generator UI).
+message CopyTextRequest {
+  string text = 1;
+  uint64 hwnd = 2;
+  uint32 clear_after_seconds = 3;
+  // Non-secret values (e.g. a URL) are copied without the clipboard-history exclusions.
+  bool sensitive = 4;
+}
+
+message GetTotpRequest {
+  string vault_id = 1;
+  string item_id = 2;
+}
+
+// SECRET-BEARING (short-lived).
+message TotpCode {
+  string code = 1;
+  uint32 period = 2;
+  uint32 remaining_seconds = 3;
+}
+
+message ItemSaved {
+  ItemSummary item = 1;
+}
+
+message FolderSaved {
+  Folder folder = 1;
+}
+
+// The core reads the file itself; its contents never pass through the shell.
+message AddAttachmentRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  string path = 3;
+}
+
+// The core writes the attachment to `path` itself.
+message ExportAttachmentRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  string attachment_id = 3;
+  string path = 4;
+}
+
+// What the account may do with an item. Local vaults allow everything.
+message ItemPermissions {
+  bool edit = 1;
+  // False: the password / hidden fields / TOTP seed must not be shown or copied
+  // (Bitwarden "hide passwords" collections). TOTP codes stay available.
+  bool view_password = 2;
+  bool delete = 3;
+  bool restore = 4;
+  // May change folders/favorite even when `edit` is false (Bitwarden allows that).
+  bool organize = 5;
+}
+
+// Moves an item into an organization (re-encrypting it with the organization key).
+message ShareItemRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  string organization_id = 3;
+  repeated string collection_ids = 4;
+}
+
+// Replaces the collections an organization item is in.
+message SetItemCollectionsRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  repeated string collection_ids = 3;
+}
+
+message DeleteAttachmentRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  string attachment_id = 3;
+}
+
+message ArchiveItemRequest {
+  string vault_id = 1;
+  string item_id = 2;
+  bool archive = 3;
+}

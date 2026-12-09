@@ -1,0 +1,20 @@
+# Exploit-mitigation build flags for every Windows MSVC target artifact.
+# (When building with an explicit --target these do not apply to build scripts / proc macros.)
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "control-flow-guard",
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=/CETCOMPAT",
+  "-C", "link-arg=/DYNAMICBASE",
+  "-C", "link-arg=/HIGHENTROPYVA",
+  "-C", "link-arg=/NXCOMPAT",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+  "-C", "control-flow-guard",
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=/DYNAMICBASE",
+  "-C", "link-arg=/HIGHENTROPYVA",
+  "-C", "link-arg=/NXCOMPAT",
+]

@@ -1,0 +1,314 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Passw0rd.Core.Protocol;
+
+namespace Passw0rd.App.Services;
+
+/// <summary>Non-secret app preferences (paths and toggles only). Stored as JSON in the data folder.</summary>
+public sealed class AppSettings
+{
+    /// <summary>Minutes of system-wide inactivity before every vault locks; 0 = never.</summary>
+    public int AutoLockMinutes { get; set; } = 15;
+    public bool LockOnSystemLock { get; set; } = true;
+    public bool LockOnSleep { get; set; } = true;
+    public bool LockOnMinimize { get; set; }
+    /// <summary>Seconds before a copied secret is cleared from the clipboard; 0 = never.</summary>
+    public int ClipboardClearSeconds { get; set; } = 30;
+    public bool CaptureProtection { get; set; } = true;
+    /// <summary>Simulated input (SendInput: on-screen keyboards, voice control, remote control, or another program) keeps the vaults unlocked too.</summary>
+    public bool IdleCountsSimulatedInput { get; set; }
+    /// <summary>Master passwords are typed in Windows' prompt on the secure desktop, where other programs can't read keystrokes.</summary>
+    public bool SecureDesktopPassword { get; set; }
+    /// <summary>Base64 Windows Hello signature over <see cref="SettingsService.ProtectedText"/> (null: unsigned).</summary>
+    public string? SecuritySignature { get; set; }
+    /// <summary>Show login requests from other devices (login with device) for approval.</summary>
+    public bool ApproveLoginRequests { get; set; }
+    public string Theme { get; set; } = "System";
+    public List<string> RecentVaults { get; set; } = [];
+    /// <summary>The order the vaults are listed in, by VaultInfo.Path (a file, or "bitwarden:" and
+    /// the user id). New vaults go last; the user changes it with Reorder vaults.</summary>
+    public List<string> VaultOrder { get; set; } = [];
+    public string? LastVaultPath { get; set; }
+    /// <summary>Last Bitwarden server chosen on the login page (0 US, 1 EU, 2 self-hosted).</summary>
+    public int BitwardenRegion { get; set; }
+    public string? BitwardenServerUrl { get; set; }
+    /// <summary>The SSO identifier last used on the login page (not secret).</summary>
+    public string? BitwardenSsoIdentifier { get; set; }
+    /// <summary>List the vaults' passkeys (sites and account names, no keys) for Windows' autofill suggestions.</summary>
+    public bool PasskeyAutofill { get; set; } = true;
+    /// <summary>UI language override ("" = Windows' language; "qps-ploc" = pseudo-localized, for testing). Applies at the next start.</summary>
+    public string Language { get; set; } = "";
+    /// <summary>Show website icons (asks the icons service for each site's icon; off by default for privacy).</summary>
+    public bool ShowWebsiteIcons { get; set; }
+    /// <summary>Minimizing hides the window; the notification-area icon brings it back.</summary>
+    public bool MinimizeToTray { get; set; }
+    /// <summary>Closing the window keeps Passw0rd running in the notification area.</summary>
+    public bool CloseToTray { get; set; }
+    /// <summary>Serve the SSH keys of unlocked vaults on the OpenSSH agent pipe.</summary>
+    public bool SshAgent { get; set; }
+    /// <summary>Let the Passw0rd browser extension connect (registers the native-messaging host for Chrome, Edge and Firefox).</summary>
+    public bool BrowserIntegration { get; set; }
+    /// <summary>How saved URIs without their own setting match pages (<c>UriMatch</c> numbering; 0 = base domain).</summary>
+    public int DefaultUriMatch { get; set; }
+    /// <summary>The user's equivalent domains: each entry is one set, domains separated by commas.</summary>
+    public List<string> EquivalentDomains { get; set; } = [];
+    /// <summary>KeePass databases: the key file last used, by upper-cased database path (paths only, no secrets).</summary>
+    public Dictionary<string, string> KeePassKeyFiles { get; set; } = [];
+    /// <summary>KeePass databases: the YubiKey slot last used (1 or 2), by database path.</summary>
+    public Dictionary<string, int> KeePassYubiKeySlots { get; set; } = [];
+    /// <summary>Vault files the user named for while they're locked, by upper-cased path. Missing:
+    /// the file name (the vault's own name is encrypted in the file).</summary>
+    public Dictionary<string, LockedVaultName> LockedVaultNames { get; set; } = [];
+    public GeneratorSettings Generator { get; set; } = new();
+    /// <summary>Where the main window was when it last closed (null: Windows places it).</summary>
+    public WindowPlacement? MainWindow { get; set; }
+    /// <summary>After a vault unlocks, say how many of its items have expired or expire within
+    /// <see cref="ExpiryNoticeDays"/> days, as KeePassXC does; -1: don't.</summary>
+    public int ExpiryNoticeDays { get; set; } = 3;
+    /// <summary>Widths the user dragged panes to (menu, item list, Send list), by pane; missing: the default.</summary>
+    public Dictionary<string, double> PaneWidths { get; set; } = [];
+}
+
+/// <summary>Main window bounds in physical pixels (as <c>AppWindow</c> reports them) and whether it was maximized.</summary>
+public sealed class WindowPlacement
+{
+    public int X { get; set; }
+    public int Y { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public bool Maximized { get; set; }
+}
+
+/// <summary>What a locked vault file is called on this PC (Vault settings › Name while locked).
+/// Stored unencrypted, which the setting says.</summary>
+public sealed class LockedVaultName
+{
+    /// <summary>The vault's own name, brought up to date each time it is unlocked.</summary>
+    public bool OwnName { get; set; }
+    /// <summary>The name shown while locked: the vault's own (OwnName) or one the user typed.</summary>
+    public string Name { get; set; } = "";
+}
+
+public sealed class GeneratorSettings
+{
+    public string Kind { get; set; } = "password";
+    public int Length { get; set; } = 20;
+    public bool Uppercase { get; set; } = true;
+    public bool Lowercase { get; set; } = true;
+    public bool Numbers { get; set; } = true;
+    public bool Special { get; set; } = true;
+    public int MinNumbers { get; set; } = 1;
+    public int MinSpecial { get; set; } = 1;
+    public bool AvoidAmbiguous { get; set; }
+    public int Words { get; set; } = 6;
+    public string Separator { get; set; } = "-";
+    public bool Capitalize { get; set; }
+    public bool IncludeNumber { get; set; }
+    public string UsernameKind { get; set; } = "word";
+    public string UsernameEmail { get; set; } = "";
+    public string UsernameDomain { get; set; } = "";
+}
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(AppSettings))]
+internal sealed partial class SettingsJsonContext : JsonSerializerContext;
+
+public sealed class SettingsService
+{
+    private readonly string _path = Path.Combine(AppPaths.DataRoot, "settings.json");
+
+    public SettingsService()
+    {
+        Current = Load();
+    }
+
+    public AppSettings Current { get; }
+
+    public event EventHandler? Changed;
+
+    private AppSettings Load()
+    {
+        try
+        {
+            if (File.Exists(_path))
+                return JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            // Unreadable settings fall back to secure defaults.
+        }
+        return new();
+    }
+
+    // ---- security settings, signed with Windows Hello ----
+    //
+    // Any program running as the user can edit settings.json. The settings below protect against
+    // such programs (they keep vaults from staying unlocked, secrets from staying on the
+    // clipboard, the window from being captured), so values other than the defaults carry a
+    // Windows Hello signature. Without a valid one at start, the defaults apply again.
+
+    /// <summary>The security settings as the text that is signed (fixed order, invariant culture).</summary>
+    public static string ProtectedText(AppSettings s)
+    {
+        ArgumentNullException.ThrowIfNull(s);
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"AutoLockMinutes={s.AutoLockMinutes}\nLockOnSystemLock={s.LockOnSystemLock}\nLockOnSleep={s.LockOnSleep}\nLockOnMinimize={s.LockOnMinimize}\nClipboardClearSeconds={s.ClipboardClearSeconds}\nCaptureProtection={s.CaptureProtection}\nIdleCountsSimulatedInput={s.IdleCountsSimulatedInput}\nSecureDesktopPassword={s.SecureDesktopPassword}\n");
+    }
+
+    private static readonly string s_defaultText = ProtectedText(new AppSettings());
+
+    /// <summary>Set at start when the security settings were reset (changed outside Passw0rd).</summary>
+    public bool ProtectedSettingsReset { get; private set; }
+
+    /// <summary>Whether the security settings are signed (false: the defaults, or no Windows Hello).</summary>
+    public bool ProtectedSettingsSigned => Current.SecuritySignature is { Length: > 0 };
+
+    private static void ResetProtected(AppSettings s)
+    {
+        var d = new AppSettings();
+        s.AutoLockMinutes = d.AutoLockMinutes;
+        s.LockOnSystemLock = d.LockOnSystemLock;
+        s.LockOnSleep = d.LockOnSleep;
+        s.LockOnMinimize = d.LockOnMinimize;
+        s.ClipboardClearSeconds = d.ClipboardClearSeconds;
+        s.CaptureProtection = d.CaptureProtection;
+        s.IdleCountsSimulatedInput = d.IdleCountsSimulatedInput;
+        s.SecureDesktopPassword = d.SecureDesktopPassword;
+        s.SecuritySignature = null;
+    }
+
+    /// <summary>
+    /// Run once after the core starts, before windows open: security settings other than the
+    /// defaults need a valid signature, else they go back to the defaults
+    /// (<see cref="ProtectedSettingsReset"/>). Without Windows Hello they are taken as they are.
+    /// </summary>
+    public async Task CheckProtectedAsync()
+    {
+        var text = ProtectedText(Current);
+        if (text == s_defaultText)
+            return;
+        SettingsTrust trust;
+        try
+        {
+            var signature = Current.SecuritySignature is { Length: > 0 } b64 ? Convert.FromBase64String(b64) : [];
+            trust = await App.Core.VerifySettingsAsync(System.Text.Encoding.UTF8.GetBytes(text), signature);
+        }
+        catch (Exception ex) when (ex is Passw0rd.Core.CoreException or FormatException)
+        {
+            trust = SettingsTrust.Invalid;
+        }
+        if (trust != SettingsTrust.Invalid)
+            return;
+        Update(ResetProtected);
+        ProtectedSettingsReset = true;
+    }
+
+    /// <summary>
+    /// Changes security settings. Values other than the defaults are signed first, which shows
+    /// the Windows Hello prompt; without Hello they are saved unsigned. Returns false (nothing
+    /// changed) if Hello was cancelled or failed, with the reason in <c>Error</c> unless cancelled.
+    /// </summary>
+    public async Task<(bool Saved, string? Error)> UpdateProtectedAsync(Action<AppSettings> change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var next = JsonSerializer.Deserialize(JsonSerializer.Serialize(Current, SettingsJsonContext.Default.AppSettings), SettingsJsonContext.Default.AppSettings)!;
+        change(next);
+        var text = ProtectedText(next);
+        string? signature = null;
+        if (text != s_defaultText)
+        {
+            try
+            {
+                signature = Convert.ToBase64String(await App.Core.SignSettingsAsync(System.Text.Encoding.UTF8.GetBytes(text)));
+            }
+            catch (Passw0rd.Core.CoreException ex) when (ex.Code == ErrorCode.Unsupported)
+            {
+                // No Windows Hello: there is nothing to sign with.
+            }
+            catch (Passw0rd.Core.CoreException ex)
+            {
+                return (false, ex.Code == ErrorCode.Cancelled ? null : ex.Message);
+            }
+        }
+        Update(s =>
+        {
+            change(s);
+            s.SecuritySignature = signature;
+        });
+        return (true, null);
+    }
+
+    /// <summary>Applies <paramref name="change"/> and persists (atomic replace).</summary>
+    public void Update(Action<AppSettings> change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        change(Current);
+        var tmp = _path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(Current, SettingsJsonContext.Default.AppSettings));
+        File.Move(tmp, _path, overwrite: true);
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void RememberVault(string path)
+    {
+        Update(s =>
+        {
+            s.RecentVaults.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            s.RecentVaults.Insert(0, path);
+            if (s.RecentVaults.Count > 10)
+                s.RecentVaults.RemoveRange(10, s.RecentVaults.Count - 10);
+            s.LastVaultPath = path;
+        });
+    }
+
+    /// <summary>Remembers how a KeePass database was opened (key file path and YubiKey slot; never secrets).</summary>
+    public void RememberKeePassKey(string databasePath, string? keyFile, int yubiKeySlot)
+    {
+        var key = databasePath.ToUpperInvariant();
+        Update(s =>
+        {
+            if (string.IsNullOrEmpty(keyFile))
+                s.KeePassKeyFiles.Remove(key);
+            else
+                s.KeePassKeyFiles[key] = keyFile;
+            if (yubiKeySlot is 1 or 2)
+                s.KeePassYubiKeySlots[key] = yubiKeySlot;
+            else
+                s.KeePassYubiKeySlots.Remove(key);
+        });
+    }
+
+    public (string? KeyFile, int YubiKeySlot) KeePassKeyFor(string databasePath)
+    {
+        var key = databasePath.ToUpperInvariant();
+        return (Current.KeePassKeyFiles.GetValueOrDefault(key), Current.KeePassYubiKeySlots.GetValueOrDefault(key));
+    }
+
+    /// <summary>The name chosen for a vault file while it is locked; null: its file name.</summary>
+    public LockedVaultName? LockedNameFor(string path) => Current.LockedVaultNames.GetValueOrDefault(path.ToUpperInvariant());
+
+    /// <summary>Sets what a vault file is called while locked; null goes back to its file name.</summary>
+    public void SetLockedName(string path, LockedVaultName? name)
+    {
+        var key = path.ToUpperInvariant();
+        Update(s =>
+        {
+            if (name is null)
+                s.LockedVaultNames.Remove(key);
+            else
+                s.LockedVaultNames[key] = name;
+        });
+    }
+
+    public void ForgetVault(string path)
+    {
+        Update(s =>
+        {
+            s.RecentVaults.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            s.VaultOrder.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            s.LockedVaultNames.Remove(path.ToUpperInvariant());
+            if (string.Equals(s.LastVaultPath, path, StringComparison.OrdinalIgnoreCase))
+                s.LastVaultPath = s.RecentVaults.FirstOrDefault();
+        });
+    }
+}

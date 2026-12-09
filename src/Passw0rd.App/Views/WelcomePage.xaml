@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Passw0rd.App.Views.WelcomePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer>
+        <!-- Centred column up to 460 wide; see UnlockPage.xaml for why this is a star grid, not MaxWidth. -->
+        <Grid Margin="32,48" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="1000*" MaxWidth="460" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="1" Spacing="16">
+                <Image Source="ms-appx:///Assets/Square44x44Logo.targetsize-256_altform-unplated.png" Width="88" Height="88" HorizontalAlignment="Center" />
+                <TextBlock x:Uid="WelcomeTitle" Text="Welcome to Passw0rd" Style="{StaticResource TitleLargeTextBlockStyle}" AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap" TextAlignment="Center" />
+                <TextBlock
+                    x:Uid="WelcomeBody"
+                    Text="Keep your passwords in an encrypted vault file on this device, or log in to a Bitwarden server (bitwarden.com, bitwarden.eu or self-hosted)."
+                    TextWrapping="Wrap"
+                    TextAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                <Button x:Name="CreateButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Padding="16,10" Click="OnCreate">
+                    <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                        <FontIcon Glyph="&#xE710;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                        <TextBlock x:Uid="WelcomeCreate" Text="Create a new vault" Style="{StaticResource IconLabelTextStyle}" />
+                    </StackPanel>
+                </Button>
+                <Button HorizontalAlignment="Stretch" Padding="16,10" Click="OnOpen">
+                    <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                        <FontIcon Glyph="&#xE8E5;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                        <TextBlock x:Uid="WelcomeOpen" Text="Open a vault file" Style="{StaticResource IconLabelTextStyle}" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="BitwardenButton" HorizontalAlignment="Stretch" Padding="16,10" Click="OnBitwarden">
+                    <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                        <FontIcon Glyph="&#xE753;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                        <TextBlock x:Uid="WelcomeBitwarden" Text="Log in to Bitwarden" Style="{StaticResource IconLabelTextStyle}" />
+                    </StackPanel>
+                </Button>
+
+                <TextBlock
+                    Margin="0,8,0,0"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                    TextWrapping="Wrap"
+                    TextAlignment="Center"
+                    Text="Vault files (.pw0vault) and KeePass databases (.kdbx) can live in a synced folder; changes from other devices are merged automatically. Bitwarden accounts sync with their server." />
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</Page>

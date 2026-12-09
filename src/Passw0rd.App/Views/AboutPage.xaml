@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Passw0rd.App.Views.AboutPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:Passw0rd.App.ViewModels">
+
+    <ScrollViewer>
+        <StackPanel Padding="36,24,36,36" Spacing="16">
+            <!-- Opened from Settings: Back returns there (as on an item opened from Health). -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Button
+                    x:Name="BackButton"
+                    Style="{StaticResource SubtleButtonStyle}"
+                    Margin="-8,0,4,4"
+                    Padding="8"
+                    VerticalAlignment="Center"
+                    Visibility="Collapsed"
+                    Click="OnBack"
+                    ToolTipService.ToolTip="Back to Settings (Alt+Left)"
+                    AutomationProperties.Name="Back to Settings">
+                    <FontIcon Glyph="&#xE72B;" FontSize="14" />
+                </Button>
+                <TextBlock Grid.Column="1" x:Uid="AboutTitle" Text="About Passw0rd" Style="{StaticResource PageTitleStyle}" VerticalAlignment="Center" />
+            </Grid>
+
+            <InfoBar
+                IsOpen="{x:Bind ViewModel.Error, Mode=OneWay, Converter={StaticResource NotNullConverter}}"
+                Severity="Error"
+                Message="{x:Bind ViewModel.Error, Mode=OneWay}" />
+
+            <Border Style="{StaticResource CardBorderStyle}">
+                <Grid ColumnSpacing="24" RowSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition />
+                        <RowDefinition />
+                        <RowDefinition />
+                        <RowDefinition />
+                        <RowDefinition />
+                        <RowDefinition />
+                        <RowDefinition />
+                    </Grid.RowDefinitions>
+                    <TextBlock x:Uid="AboutAppVersion" Text="App version" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.AppVersion, Mode=OneWay}" IsTextSelectionEnabled="True" />
+                    <TextBlock Grid.Row="1" x:Uid="AboutCoreVersion" Text="Core version" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{x:Bind ViewModel.CoreVersion, Mode=OneWay}" IsTextSelectionEnabled="True" />
+                    <TextBlock Grid.Row="2" x:Uid="AboutCoreTarget" Text="Core target" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{x:Bind ViewModel.CoreTarget, Mode=OneWay}" IsTextSelectionEnabled="True" />
+                    <TextBlock Grid.Row="3" x:Uid="AboutCrypto" Text="Crypto providers" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{x:Bind ViewModel.CryptoProviders, Mode=OneWay}" IsTextSelectionEnabled="True" />
+                    <TextBlock Grid.Row="4" x:Uid="AboutLatency" Text="Core round trip" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="4" Grid.Column="1" Text="{x:Bind ViewModel.PingLatency, Mode=OneWay}" />
+                    <TextBlock Grid.Row="5" x:Uid="AboutCapture" Text="Screen capture blocked" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="5" Grid.Column="1" Text="{x:Bind ViewModel.CaptureExcluded, Mode=OneWay}" />
+                    <TextBlock Grid.Row="6" Text="Keys locked in memory" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Grid.Row="6" Grid.Column="1" Text="{x:Bind ViewModel.MemoryLocking, Mode=OneWay}" />
+                </Grid>
+            </Border>
+
+            <TextBlock x:Uid="AboutHardeningHeader" Text="Process hardening" Style="{StaticResource SubtitleTextBlockStyle}" AutomationProperties.HeadingLevel="Level2" />
+            <Border Style="{StaticResource CardBorderStyle}">
+                <ItemsRepeater ItemsSource="{x:Bind ViewModel.Hardening}">
+                    <ItemsRepeater.Layout>
+                        <StackLayout Spacing="10" />
+                    </ItemsRepeater.Layout>
+                    <ItemsRepeater.ItemTemplate>
+                        <DataTemplate x:DataType="vm:HardeningRow">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="{x:Bind StateGlyph}" FontSize="14" VerticalAlignment="Top" Margin="0,3,0,0" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="{x:Bind Name}" />
+                                    <TextBlock Text="{x:Bind Description}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
+            </Border>
+
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Uid="AboutRefresh" Content="Refresh" Command="{x:Bind ViewModel.RefreshCommand}" />
+                <Button
+                    Content="Show refused DLLs"
+                    Command="{x:Bind ViewModel.ShowRefusedDllsCommand}"
+                    AutomationProperties.HelpText="Lists the DLLs Windows refused to load into Passw0rd, from Windows' Code Integrity log" />
+            </StackPanel>
+
+            <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.RefusedShown, Mode=OneWay}">
+                <TextBlock
+                    Text="{x:Bind ViewModel.RefusedStatus, Mode=OneWay}"
+                    TextWrapping="Wrap"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Border Style="{StaticResource CardBorderStyle}" Visibility="{x:Bind ViewModel.HasRefusedDlls, Mode=OneWay}">
+                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.RefusedDlls}">
+                        <ItemsRepeater.Layout>
+                            <StackLayout Spacing="10" />
+                        </ItemsRepeater.Layout>
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="vm:RefusedDllRow">
+                                <StackPanel>
+                                    <TextBlock Text="{x:Bind Path}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                    <TextBlock Text="{x:Bind Details}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </Border>
+            </StackPanel>
+
+            <TextBlock x:Uid="AboutLicenseHeader" Text="License" Style="{StaticResource SubtitleTextBlockStyle}" AutomationProperties.HeadingLevel="Level2" />
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel Spacing="8">
+                    <TextBlock
+                        x:Uid="AboutLicenseText"
+                        Text="Passw0rd is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3. It comes with absolutely no warranty."
+                        TextWrapping="Wrap" />
+                    <HyperlinkButton
+                        x:Uid="AboutLicenseLink"
+                        Content="GNU General Public License, version 3"
+                        Padding="0"
+                        Click="OnOpenLicense" />
+                    <HyperlinkButton
+                        Content="Source code (GitHub)"
+                        Padding="0"
+                        Click="OnOpenRepository" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

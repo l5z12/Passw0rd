@@ -1,0 +1,159 @@
+<!doctype html>
+<!-- Login, sign-up, code and search fields for content-browser.mjs, which loads the real content
+     scripts here with a stand-in for the extension API and reads the RESULTS line. -->
+<html>
+<head><meta charset="utf-8"><title>Passw0rd content script check</title></head>
+<body>
+<form id="login">
+  <label for="u">Username or email address</label><input id="u" name="login" autocomplete="username">
+  <label for="p">Password</label><input id="p" type="password" name="password">
+  <button>Sign in</button>
+</form>
+<form id="signup" style="margin-top:300px">
+  <input id="se" type="email" name="email" placeholder="Email">
+  <input id="sp1" type="password" name="password">
+  <input id="sp2" type="password" name="password_confirmation">
+</form>
+<form id="otp" style="margin-top:40px">
+  <input class="d" inputmode="numeric" maxlength="1"><input class="d" inputmode="numeric" maxlength="1"><input class="d" inputmode="numeric" maxlength="1">
+  <input class="d" inputmode="numeric" maxlength="1"><input class="d" inputmode="numeric" maxlength="1"><input class="d" inputmode="numeric" maxlength="1">
+</form>
+<div id="first-step" style="margin-top:40px"><input id="email1" type="email" name="identifier" placeholder="Email or phone"></div>
+<input id="search" type="search" name="q" style="margin-top:40px">
+<form id="passkey" style="margin-top:200px"><input id="pk" name="username" autocomplete="username webauthn"></form>
+<pre id="out"></pre>
+<script>
+  // A React-style value tracker: setting .value directly on the instance is what React sees.
+  const u = document.getElementById("u");
+  let reactSaw = "";
+  const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  Object.defineProperty(u, "value", { get() { return proto.get.call(this); }, set(v) { reactSaw = "instance-set"; proto.set.call(this, v); }, configurable: true });
+  let inputEvents = 0;
+  document.addEventListener("input", (e) => { if (e.target === u) inputEvents++; });
+
+  const sent = [];
+  let handler = null;
+  const replies = { field: { menu: "focus", phase: "unlocked", count: 2, generator: true }, open: { token: "tok1" } };
+  globalThis.browser = {
+    runtime: {
+      id: "test",
+      getURL: (p) => location.origin + "/" + p,
+      sendMessage: (m) => { sent.push(m); return Promise.resolve(replies[m.t] ?? {}); },
+      onMessage: { addListener: (f) => (handler = f), removeListener() {} },
+    },
+  };
+  const call = (msg) => new Promise((resolve) => { const r = handler(msg, { id: "test" }, resolve); if (r !== true) {} });
+  const results = {};
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function load(src) { return new Promise((res) => { const s = document.createElement("script"); s.src = src; s.onload = res; document.head.append(s); }); }
+
+  (async () => {
+    await load("/content/classify.js");
+    await load("/content/autofill.js");
+    // 1. Focus the username field: Passw0rd is asked, the menu opens in the top layer.
+    u.focus();
+    await wait(50);
+    results.fieldMsg = sent.find((m) => m.t === "field");
+    results.openMsg = sent.find((m) => m.t === "open");
+    const host = document.querySelector("passw0rd-menu");
+    results.hostExists = !!host;
+    results.popoverOpen = !!host && host.matches(":popover-open");
+    results.shadowHidden = !!host && host.shadowRoot === null;
+    results.probe = await call({ t: "probe" });
+    // 2. Too early for a click to count, then fine.
+    results.checkEarly = await call({ t: "menu", token: "tok1", op: "check" });
+    await wait(700);
+    results.checkLater = await call({ t: "menu", token: "tok1", op: "check" });
+    // 3. A page element drawn over the menu is noticed.
+    const r = host.getBoundingClientRect();
+    const cover = document.createElement("div");
+    cover.style.cssText = `inset:auto;margin:0;padding:0;border:0;position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;z-index:2147483647;background:transparent`;
+    cover.setAttribute("popover", "manual");
+    document.body.append(cover);
+    cover.showPopover();
+    results.checkCovered = await call({ t: "menu", token: "tok1", op: "check" });
+    cover.remove();
+    host.style.setProperty("opacity", "0.1", "important");
+    results.checkStyled = await call({ t: "menu", token: "tok1", op: "check" });
+    host.style.setProperty("opacity", "1", "important");
+    // 4. Fill from the menu.
+    results.fill = await call({ t: "fill", mode: "login", anchor: "menu", creds: { username: "octocat", password: "hunter2", totp: "" } });
+    results.values = { u: u.value, p: document.getElementById("p").value };
+    results.reactSaw = reactSaw;
+    results.inputEvents = inputEvents;
+    results.menuClosed = !document.querySelector("passw0rd-menu");
+    results.closedMsg = sent.some((m) => m.t === "closed" && m.token === "tok1");
+    // 5. Sign-up: new password and confirmation.
+    replies.open = { token: "tok2" };
+    await wait(700);
+    document.getElementById("sp1").focus();
+    await wait(50);
+    results.signupKind = sent.filter((m) => m.t === "field").pop()?.kind;
+    results.fillNew = await call({ t: "fill", mode: "new-password", anchor: "focused", creds: { password: "N3w!pass" } });
+    results.signup = [document.getElementById("sp1").value, document.getElementById("sp2").value, document.getElementById("se").value];
+    // 6. One box per digit.
+    const boxes = [...document.querySelectorAll("#otp .d")];
+    await wait(700);
+    boxes[0].focus();
+    await wait(50);
+    results.otpKind = sent.filter((m) => m.t === "field").pop()?.kind;
+    results.fillOtp = await call({ t: "fill", mode: "login", anchor: "focused", creds: { username: "x", password: "y", totp: "123456" } });
+    results.otp = boxes.map((b) => b.value).join("");
+    // 7. A username-first step, and a search field that is nothing.
+    await wait(700);
+    const before = sent.length;
+    document.getElementById("email1").focus();
+    await wait(50);
+    results.firstStepKind = sent.slice(before).find((m) => m.t === "field")?.kind;
+    const before2 = sent.length;
+    document.getElementById("search").focus();
+    await wait(50);
+    results.searchAsked = sent.slice(before2).some((m) => m.t === "field");
+    // 8. Keyboard: ArrowDown/Enter are passed on while a menu is open.
+    replies.open = { token: "tok3" };
+    u.focus();
+    await wait(50);
+    await call({ t: "menu", token: "tok3", op: "rows", n: 3, index: -1 });
+    u.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    results.untrustedKeyIgnored = !sent.some((m) => m.t === "select" && m.token === "tok3");
+    // 9. A field the browser lists passkeys for: no list of our own, a button in the field;
+    // a synthetic click on it does nothing, the shortcut opens the list above the field.
+    await call({ t: "menu", token: "tok3", op: "close" });
+    await wait(700);
+    replies.open = { token: "tok4" };
+    const opensBefore = sent.filter((m) => m.t === "open").length;
+    const pk = document.getElementById("pk");
+    pk.scrollIntoView({ block: "center" });
+    pk.focus();
+    await wait(200);
+    const button = document.querySelector("passw0rd-button");
+    results.passkeyButton = !!button && button.matches(":popover-open");
+    results.passkeyNoAutoOpen = sent.filter((m) => m.t === "open").length === opensBefore && !document.querySelector("passw0rd-menu");
+    button?.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true }));
+    await wait(100);
+    results.passkeyFakeClickIgnored = !document.querySelector("passw0rd-menu");
+    results.passkeyShortcut = await call({ t: "open-menu", anchor: "focused" });
+    const menuBox = document.querySelector("passw0rd-menu")?.getBoundingClientRect();
+    results.passkeyMenuAbove = !!menuBox && menuBox.bottom <= pk.getBoundingClientRect().top;
+    // 10. The list takes the focus once loaded (the browser's own list closes with the field's
+    // focus); a key typed there goes back to the field, and returning to the field closes it.
+    await wait(400);
+    results.passkeyMenuFocused = !!document.querySelector("passw0rd-menu") && document.activeElement === document.querySelector("passw0rd-menu");
+    await call({ t: "menu", token: "tok4", op: "close", refocus: true, text: "x" });
+    results.passkeyTypedIntoField = pk.value === "x" && document.activeElement === pk && !document.querySelector("passw0rd-menu");
+    replies.open = { token: "tok5" };
+    await call({ t: "open-menu", anchor: "focused" });
+    await wait(400);
+    const focusedAgain = document.activeElement === document.querySelector("passw0rd-menu");
+    pk.focus();
+    await wait(50);
+    results.passkeyClosedOnReturn = focusedAgain && !document.querySelector("passw0rd-menu") && document.activeElement === pk;
+    pk.blur();
+    await wait(50);
+    results.passkeyButtonGone = !document.querySelector("passw0rd-button");
+    document.getElementById("out").textContent = "RESULTS " + JSON.stringify(results);
+  })().catch((e) => (document.getElementById("out").textContent = "ERROR " + e.stack));
+</script>
+</body>
+</html>

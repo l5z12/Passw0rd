@@ -1,0 +1,96 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>$(Passw0rdWindowsTfm)</TargetFramework>
+    <TargetPlatformMinVersion>$(Passw0rdMinWindows)</TargetPlatformMinVersion>
+    <SupportedOSPlatformVersion>$(Passw0rdMinWindows)</SupportedOSPlatformVersion>
+    <RootNamespace>Passw0rd.App</RootNamespace>
+    <AssemblyName>Passw0rd</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <DefaultLanguage>en-US</DefaultLanguage>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AppxBundle>Never</AppxBundle>
+    <GenerateAppInstallerFile>false</GenerateAppInstallerFile>
+    <AppxPackageSigningEnabled>false</AppxPackageSigningEnabled>
+
+    <!-- Builds core/crates/passw0rd-ffi and ships passw0rd_core.dll (build/cargo.targets). -->
+    <Passw0rdNativeCore>true</Passw0rdNativeCore>
+
+    <!-- Published builds are NativeAOT (no JIT, smaller attack surface) with CFG + CET; also enables AOT analyzers on build. -->
+    <PublishAot>true</PublishAot>
+    <ControlFlowGuard>Guard</ControlFlowGuard>
+    <CETCompat>true</CETCompat>
+
+    <!-- App types are WinRT/XAML-bound; analyzer rules aimed at libraries don't apply. -->
+    <NoWarn>$(NoWarn);CA1515;CA1001;CA2007;CA1822;CA1848;CA1873</NoWarn>
+  </PropertyGroup>
+
+  <!-- Building without an explicit platform (e.g. `dotnet build` of the solution) targets x64. -->
+  <PropertyGroup Condition="'$(Platform)' == '' or '$(Platform)' == 'AnyCPU'">
+    <Platform>x64</Platform>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  </PropertyGroup>
+
+  <!-- `-p:Unpackaged=true`: self-contained unpackaged dev build, runnable without Developer Mode. -->
+  <PropertyGroup Condition="'$(Unpackaged)' == 'true'">
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <DefineConstants>$(DefineConstants);PASSW0RD_UNPACKAGED</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\**\*.png" />
+    <Content Include="Assets\AppIcon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\PasskeyLogo.svg" CopyToOutputDirectory="PreserveNewest" />
+    <Manifest Include="$(ApplicationManifest)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectCapability Include="Msix" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" />
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+    <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" />
+  </ItemGroup>
+
+  <!--
+    The toolkit depends on the Microsoft.WindowsAppSDK meta-package (>= 1.6). Left alone, NuGet picks
+    1.6, the pre-split SDK, whose WinUI and runtime DLLs would sit beside the 2.6.5 ones. Referencing it
+    directly lifts it to 2.6.5; ExcludeAssets keeps it, and the components Passw0rd doesn't use, out of
+    the build: no AI, ML, Widgets, Search or DWrite binaries ship. An exclusion doesn't reach a
+    package's own dependencies, so ML's Windows ML runtime package needs its own.
+    Check with obj/**/project.assets.json: these must list no assets.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.AI" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.ML" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.Windows.AI.MachineLearning" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Widgets" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Search" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" ExcludeAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Passw0rd.Core\Passw0rd.Core.csproj" />
+    <ProjectReference Include="..\Passw0rd.Platform\Passw0rd.Platform.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(DisableHasPackageAndPublishMenuAddedByProject)' != 'true' and '$(EnableMsixTooling)' == 'true'">
+    <HasPackageAndPublishMenu>true</HasPackageAndPublishMenu>
+  </PropertyGroup>
+
+</Project>

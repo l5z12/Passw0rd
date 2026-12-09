@@ -1,0 +1,46 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <Deterministic>true</Deterministic>
+
+    <!-- Supply chain: central versions, lock files, locked restore on CI. -->
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+
+    <Company>Passw0rd</Company>
+    <Product>Passw0rd</Product>
+    <Copyright>Copyright © Passw0rd contributors</Copyright>
+    <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/l5z12/passw0rd</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <VersionPrefix>0.1.0</VersionPrefix>
+
+    <Passw0rdRepoRoot>$(MSBuildThisFileDirectory)</Passw0rdRepoRoot>
+    <Passw0rdCoreTfm>net10.0</Passw0rdCoreTfm>
+    <Passw0rdWindowsTfm>net10.0-windows10.0.26100.0</Passw0rdWindowsTfm>
+    <Passw0rdMinWindows>10.0.19041.0</Passw0rdMinWindows>
+  </PropertyGroup>
+
+  <!--
+    The unpackaged dev flavor of the WinUI app (-p:Unpackaged=true) must not share obj/bin with the
+    MSIX flavor (stale PRI files from one flavor break the other at startup).
+  -->
+  <PropertyGroup Condition="'$(Unpackaged)' == 'true' and '$(MSBuildProjectName)' == 'Passw0rd.App'">
+    <BaseIntermediateOutputPath>obj\unpackaged\</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin\unpackaged\</BaseOutputPath>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

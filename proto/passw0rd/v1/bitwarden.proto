@@ -1,0 +1,339 @@
+// Bitwarden accounts: server environments, the multi-step login, account status.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/policy.proto";
+import "passw0rd/v1/vault.proto";
+
+enum BitwardenRegion {
+  BITWARDEN_REGION_US = 0;
+  BITWARDEN_REGION_EU = 1;
+  BITWARDEN_REGION_SELF_HOSTED = 2;
+}
+
+// Self-hosted: `base_url` alone is enough; the per-service URLs override individual services.
+// Every URL must be https:// (http:// only for localhost).
+message BitwardenEnvironment {
+  BitwardenRegion region = 1;
+  string base_url = 2;
+  string web_vault_url = 3;
+  string api_url = 4;
+  string identity_url = 5;
+  string icons_url = 6;
+  string notifications_url = 7;
+  string events_url = 8;
+}
+
+enum TwoFactorProvider {
+  TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
+  TWO_FACTOR_PROVIDER_EMAIL = 1;
+  TWO_FACTOR_PROVIDER_DUO = 2;
+  TWO_FACTOR_PROVIDER_YUBIKEY = 3;
+  TWO_FACTOR_PROVIDER_U2F = 4;
+  TWO_FACTOR_PROVIDER_REMEMBER = 5;
+  TWO_FACTOR_PROVIDER_ORGANIZATION_DUO = 6;
+  TWO_FACTOR_PROVIDER_WEBAUTHN = 7;
+  TWO_FACTOR_PROVIDER_RECOVERY_CODE = 8;
+}
+
+message TwoFactorOption {
+  TwoFactorProvider provider = 1;
+  // Redacted e-mail address (email), API host (Duo), "NFC capable" (YubiKey), ...
+  string detail = 2;
+  // Duo: the URL to open in the browser.
+  string auth_url = 3;
+}
+
+message TwoFactorChallenge {
+  repeated TwoFactorOption providers = 1;
+}
+
+// The server wants the e-mailed new-device verification code.
+message NewDeviceChallenge {
+  string email = 1;
+}
+
+// Starts a login. The master password is read from SecureInput and used only to derive the
+// master key; it is not kept. The server hash and master key are held in core memory for the
+// rest of the login (bounded lifetime, zeroized afterwards).
+message BitwardenLoginRequest {
+  BitwardenEnvironment environment = 1;
+  string email = 2;
+  SecureInputRef password = 3;
+  // Optional local name for the account entry; defaults to the e-mail address.
+  string label = 4;
+}
+
+// One answer to a pending login. `token` is a one-time code typed by the user.
+message BitwardenLoginContinueRequest {
+  string login_id = 1;
+  oneof answer {
+    TwoFactorAnswer two_factor = 2;
+    string new_device_otp = 3;
+    // Use a security key through Windows (webauthn.dll); `hwnd` owns the system dialog.
+    WebAuthnAnswer webauthn = 4;
+    // Login with device, or trusted devices: waits until the other device (or an admin)
+    // answers, or BitwardenCancelLogin.
+    bool wait_for_approval = 5;
+    // Single sign-on: waits until the browser comes back (or BitwardenCancelLogin).
+    bool wait_for_sso = 6;
+    SetPasswordAnswer set_password = 7;
+    DeviceTrustAnswer device_trust = 8;
+    // Key Connector: the user confirmed the organization's Key Connector.
+    bool confirm_key_connector = 9;
+  }
+}
+
+message TwoFactorAnswer {
+  TwoFactorProvider provider = 1;
+  string token = 2;
+  bool remember = 3;
+}
+
+message WebAuthnAnswer {
+  uint64 hwnd = 1;
+  bool remember = 2;
+}
+
+message BitwardenLoginResult {
+  string login_id = 1;
+  oneof step {
+    // Logged in; unlocked except after a passkey login without PRF (`vault.unlocked`).
+    VaultInfo vault = 2;
+    TwoFactorChallenge two_factor = 3;
+    NewDeviceChallenge new_device = 4;
+    // Login with device (or trusted devices): continue with `wait_for_approval`.
+    DeviceApprovalChallenge device_approval = 5;
+    SsoChallenge sso = 6;
+    SetPasswordChallenge set_password = 7;
+    DeviceTrustChallenge device_trust = 8;
+    KeyConnectorChallenge key_connector = 9;
+    // Trusted devices: an organization admin was asked to approve this device; continue with
+    // `wait_for_approval`. The request stays open, so a later login picks up the answer.
+    DeviceApprovalChallenge admin_approval = 10;
+  }
+}
+
+// Sends (or re-sends) the e-mail code: the two-step e-mail code, or the new-device code.
+message BitwardenSendCodeRequest {
+  string login_id = 1;
+  bool new_device = 2;
+}
+
+message BitwardenCancelLoginRequest {
+  string login_id = 1;
+}
+
+// Logs out: forgets tokens, keys, cached data and device-local unlock methods for the account.
+message BitwardenLogoutRequest {
+  string vault_id = 1;
+}
+
+message BitwardenAccountRequest {
+  string vault_id = 1;
+}
+
+// SECRET-FREE account details for the account page.
+message BitwardenAccount {
+  string vault_id = 1;
+  string user_id = 2;
+  string email = 3;
+  string name = 4;
+  BitwardenEnvironment environment = 5;
+  // Five words derived from the account's public key; compare with other devices / admins.
+  repeated string fingerprint = 6;
+  int64 last_sync = 7;
+  bool premium = 8;
+  // The KDF is weaker than Bitwarden's current recommendation.
+  bool weak_kdf = 9;
+  bool email_verified = 10;
+  // Live updates from the server (notifications hub) are connected.
+  bool live_updates = 11;
+  // Current KDF (to prefill the encryption settings).
+  BitwardenKdf kdf = 12;
+  // The account has a master password (not SSO with trusted devices or Key Connector only).
+  bool has_master_password = 13;
+}
+
+// Login with device: asks a device where the account is logged in (a Bitwarden app, browser
+// extension, the web vault or Passw0rd) to approve this login, instead of the master password.
+// Only devices that logged in to the account before can ask.
+message BitwardenDeviceLoginRequest {
+  BitwardenEnvironment environment = 1;
+  string email = 2;
+}
+
+// Log in with a passkey saved for the server (no e-mail, password or two-step login). Windows
+// shows its passkey prompt, owned by `hwnd`. The result is `vault`, unlocked if the passkey is set
+// up for vault encryption (PRF) and the authenticator supports PRF, locked otherwise (the master
+// password unlocks it).
+message BitwardenPasskeyLoginRequest {
+  BitwardenEnvironment environment = 1;
+  uint64 hwnd = 2;
+}
+
+// Both devices show this phrase; the user approves only if they match.
+message DeviceApprovalChallenge {
+  repeated string fingerprint = 1;
+}
+
+// The account's pending login requests from other devices (the account must be unlocked).
+message ListLoginRequestsRequest {
+  string vault_id = 1;
+  // Only to see which requests are still pending (one may have been answered on another device
+  // meanwhile): the keys of the requests already shown stay as they were shown, so answering
+  // one still encrypts to the key whose phrase the user compared.
+  bool check_only = 2;
+}
+
+// SECRET-FREE.
+message LoginRequestInfo {
+  string id = 1;
+  // The kind of device, as the server names it ("Chrome", "Android", ...).
+  string device = 2;
+  string ip_address = 3;
+  // Unix milliseconds.
+  int64 created = 4;
+  repeated string fingerprint = 5;
+  // Unix milliseconds: the server no longer accepts an answer after this.
+  int64 expires = 6;
+}
+
+message LoginRequestList {
+  repeated LoginRequestInfo requests = 1;
+  // Approving asks Windows Hello to confirm (it is set up for this user).
+  bool windows_hello = 2;
+}
+
+// Approves (sends the account key, encrypted to the request's key) or denies a request that
+// ListLoginRequests returned. With Windows Hello set up, approving first shows the Hello prompt
+// (owned by `hwnd`, a window of Passw0rd); cancelling it leaves the request unanswered.
+message AnswerLoginRequestRequest {
+  string vault_id = 1;
+  string request_id = 2;
+  bool approve = 3;
+  uint64 hwnd = 4;
+}
+
+// Another device asks to log in to an unlocked account.
+message LoginRequestEvent {
+  string vault_id = 1;
+  string request_id = 2;
+}
+
+// ---- single sign-on ----
+
+// Single sign-on with the organization's identity provider. `identifier` is the organization's
+// SSO identifier; empty looks up the organization that claimed the domain of `email`.
+message BitwardenSsoLoginRequest {
+  BitwardenEnvironment environment = 1;
+  string identifier = 2;
+  string email = 3;
+}
+
+// Open `url` in the browser, then continue with `wait_for_sso`. The browser comes back to a
+// listener on localhost (ports 8065 to 8070).
+message SsoChallenge {
+  string url = 1;
+}
+
+// A member single sign-on just created chooses a master password (`set_password`).
+message SetPasswordChallenge {
+  MasterPasswordPolicy policy = 1;
+}
+
+// SECRET-BEARING: the new master password, read from the secure input buffer.
+message SetPasswordAnswer {
+  SecureInputRef password = 1;
+  string hint = 2;
+}
+
+// Trusted devices: this device is not trusted yet. The user picks how it gets the key; each
+// flag says whether that way is offered.
+message DeviceTrustChallenge {
+  bool other_device = 1;
+  bool admin = 2;
+  bool master_password = 3;
+}
+
+enum DeviceTrustMethod {
+  DEVICE_TRUST_METHOD_UNSPECIFIED = 0;
+  DEVICE_TRUST_METHOD_OTHER_DEVICE = 1;
+  DEVICE_TRUST_METHOD_ADMIN = 2;
+  DEVICE_TRUST_METHOD_MASTER_PASSWORD = 3;
+}
+
+message DeviceTrustAnswer {
+  DeviceTrustMethod method = 1;
+  // Trust this device once unlocked, so the next SSO login here unlocks by itself.
+  bool remember = 2;
+}
+
+// Key Connector: a new member confirms the organization's Key Connector (`confirm_key_connector`)
+// before the account's key goes there.
+message KeyConnectorChallenge {
+  string host = 1;
+}
+
+// ---- Account settings (M8) ---------------------------------------------------------------------
+// Each ends every session of the account, including this one: Passw0rd logs the account out
+// afterwards and the user logs in again, as in the web vault.
+
+message BitwardenKdf {
+  // 0: PBKDF2-SHA256, 1: Argon2id.
+  uint32 kind = 1;
+  uint32 iterations = 2;
+  uint32 memory_mib = 3;
+  uint32 parallelism = 4;
+}
+
+message ChangeMasterPasswordRequest {
+  string vault_id = 1;
+  SecureInputRef current_password = 2;
+  // To change only the KDF, repeat the current password here.
+  SecureInputRef new_password = 3;
+  string hint = 4;
+  // Set to change the KDF (with the same or a new password).
+  BitwardenKdf kdf = 5;
+}
+
+message DeauthorizeSessionsRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+}
+
+message DeleteAccountRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+}
+
+// Self-hosted servers: Passw0rd remembers the root certificate each server's chain ended at the
+// first time and refuses a chain that ends at another one (someone may be intercepting the
+// connection), until the user accepts it. Renewals keep the root.
+message ListServerRootChangesRequest {}
+
+message ServerRootChange {
+  // The account's vault id and e-mail.
+  string vault_id = 1;
+  string account = 2;
+  string host = 3;
+  // The new root's name and the SHA-256 of its public key (AB:CD:…).
+  string subject = 4;
+  string fingerprint = 5;
+  // The remembered root's name.
+  string previous_subject = 6;
+}
+
+message ServerRootChangeList {
+  repeated ServerRootChange changes = 1;
+}
+
+// The user accepts the account's refused root; it replaces the remembered one. With Windows Hello set
+// up, Hello confirms over `hwnd` first: the program that planted a root could press the button.
+message TrustServerRootRequest {
+  string vault_id = 1;
+  uint64 hwnd = 2;
+}

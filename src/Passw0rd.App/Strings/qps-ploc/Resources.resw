@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AppTitle.Title" xml:space="preserve">
+    <value>[Þåššŵ0ŕð !!!]</value>
+  </data>
+  <data name="NavVault.Content" xml:space="preserve">
+    <value>[Ṽåûļţ !!]</value>
+  </data>
+  <data name="VaultEmptyTitle.Text" xml:space="preserve">
+    <value>[Ñö ṽåûļţ öþéñ !!!!]</value>
+  </data>
+  <data name="VaultEmptyBody.Text" xml:space="preserve">
+    <value>[Ļöçåļ ṽåûļţš, ĶééÞåšš ƒîļéš åñð Ɓîţŵåŕðéñ åççöûñţš ŵîļļ åþþéåŕ ĥéŕé. !!!!!!!!!!!!!!!!!!!!!]</value>
+  </data>
+  <data name="AboutTitle.Text" xml:space="preserve">
+    <value>[Åƀöûţ Þåššŵ0ŕð !!!!!]</value>
+  </data>
+  <data name="AboutAppVersion.Text" xml:space="preserve">
+    <value>[Åþþ ṽéŕšîöñ !!!!]</value>
+  </data>
+  <data name="AboutLicenseHeader.Text" xml:space="preserve">
+    <value>[Ļîçéñšé !!!]</value>
+  </data>
+  <data name="AboutLicenseText.Text" xml:space="preserve">
+    <value>[Þåššŵ0ŕð îš ƒŕéé šöƒţŵåŕé: ýöû çåñ ŕéðîšţŕîƀûţé îţ åñð/öŕ ɱöðîƒý îţ ûñðéŕ ţĥé ţéŕɱš öƒ ţĥé ĜÑÛ Ĝéñéŕåļ Þûƀļîç Ļîçéñšé, ṽéŕšîöñ 3. Îţ çöɱéš ŵîţĥ åƀšöļûţéļý ñö ŵåŕŕåñţý. !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!]</value>
+  </data>
+  <data name="AboutLicenseLink.Content" xml:space="preserve">
+    <value>[ĜÑÛ Ĝéñéŕåļ Þûƀļîç Ļîçéñšé, ṽéŕšîöñ 3 !!!!!!!!!!!!]</value>
+  </data>
+  <data name="AboutCoreVersion.Text" xml:space="preserve">
+    <value>[Çöŕé ṽéŕšîöñ !!!!]</value>
+  </data>
+  <data name="AboutCoreTarget.Text" xml:space="preserve">
+    <value>[Çöŕé ţåŕĝéţ !!!!]</value>
+  </data>
+  <data name="AboutCrypto.Text" xml:space="preserve">
+    <value>[Çŕýþţö þŕöṽîðéŕš !!!!!]</value>
+  </data>
+  <data name="AboutLatency.Text" xml:space="preserve">
+    <value>[Çöŕé ŕöûñð ţŕîþ !!!!!]</value>
+  </data>
+  <data name="AboutCapture.Text" xml:space="preserve">
+    <value>[Šçŕééñ çåþţûŕé ƀļöçķéð !!!!!!!]</value>
+  </data>
+  <data name="AboutHardeningHeader.Text" xml:space="preserve">
+    <value>[Þŕöçéšš ĥåŕðéñîñĝ !!!!!!]</value>
+  </data>
+  <data name="AboutRefresh.Content" xml:space="preserve">
+    <value>[Ŕéƒŕéšĥ !!!]</value>
+  </data>
+</root>

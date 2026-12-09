@@ -1,0 +1,81 @@
+// Vault health and breach reports (computed in memory, never stored).
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/items.proto";
+
+message HealthReportRequest {
+  string vault_id = 1;
+  // Ask Have I Been Pwned's range API (only 5 characters of each password's SHA-1 leave).
+  bool check_exposed = 2;
+  // Download 2fa.directory's list of sites that support two-step login.
+  bool check_two_factor = 3;
+}
+
+enum HealthIssueKind {
+  HEALTH_ISSUE_KIND_WEAK = 0;
+  HEALTH_ISSUE_KIND_REUSED = 1;
+  HEALTH_ISSUE_KIND_EXPOSED = 2;
+  HEALTH_ISSUE_KIND_OLD = 3;
+  HEALTH_ISSUE_KIND_INSECURE_URI = 4;
+  HEALTH_ISSUE_KIND_MISSING_TWO_FACTOR = 5;
+  // KeePass databases and Passw0rd vaults: past its expiry date (value: days ago), or reaching it
+  // within 30 days (value: days left), as KeePassXC's health check reports.
+  HEALTH_ISSUE_KIND_EXPIRED = 6;
+  HEALTH_ISSUE_KIND_EXPIRING = 7;
+}
+
+message HealthIssue {
+  HealthIssueKind kind = 1;
+  // Weak: zxcvbn score (0-2). Reused: items sharing the password. Exposed: times seen in
+  // breaches. Old: days since the password changed.
+  uint64 value = 2;
+  // Insecure URI: the address. Missing two-step login: the domain.
+  string detail = 3;
+}
+
+message HealthEntry {
+  ItemSummary item = 1;
+  repeated HealthIssue issues = 2;
+}
+
+message HealthReport {
+  repeated HealthEntry entries = 1;
+  // Logins with a password that were checked.
+  uint32 checked = 2;
+  uint32 weak = 3;
+  uint32 reused = 4;
+  uint32 exposed = 5;
+  uint32 old = 6;
+  uint32 insecure = 7;
+  uint32 missing_two_factor = 8;
+  // Why a check was skipped (offline, ...).
+  repeated string notes = 9;
+  uint32 expired = 10;
+  uint32 expiring = 11;
+}
+
+// Bitwarden accounts with premium: breaches the e-mail address appears in.
+message BreachReportRequest {
+  string vault_id = 1;
+  // Empty: the account's e-mail address.
+  string username = 2;
+}
+
+message Breach {
+  string title = 1;
+  string domain = 2;
+  string breach_date = 3;
+  uint64 pwn_count = 4;
+  // Plain text (HTML removed).
+  string description = 5;
+  repeated string data_classes = 6;
+}
+
+message BreachReport {
+  string username = 1;
+  repeated Breach breaches = 2;
+}

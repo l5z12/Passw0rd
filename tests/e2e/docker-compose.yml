@@ -1,0 +1,85 @@
+# Local Bitwarden-compatible servers for end-to-end tests (see tests/e2e/README.md).
+#
+#   docker compose -f tests/e2e/docker-compose.yml up -d vaultwarden
+#   $env:PASSW0RD_E2E_SERVER = "http://localhost:18080"
+#   cargo test -p passw0rd-bitwarden --test server -- --include-ignored
+#
+# Data is throwaway: the containers keep it in an anonymous volume.
+name: passw0rd-e2e
+
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    ports:
+      - "127.0.0.1:18080:80"
+    environment:
+      DOMAIN: "http://localhost:18080"
+      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_VERIFY: "false"
+      INVITATIONS_ALLOWED: "true"
+      # Organizations keep event logs (the events e2e test reads them back).
+      ORG_EVENTS_ENABLED: "true"
+      # Test accounts use fast KDF settings; allow them.
+      PASSWORD_ITERATIONS: "600000"
+      LOGIN_RATELIMIT_MAX_BURST: "1000"
+      LOGIN_RATELIMIT_SECONDS: "1"
+      ADMIN_RATELIMIT_MAX_BURST: "1000"
+      UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000"
+      UNAUTHENTICATED_RATELIMIT_SECONDS: "1"
+      LOG_LEVEL: "warn"
+      I_REALLY_WANT_VOLATILE_STORAGE: "true"
+      # Mail goes to the mailpit catcher (codes for e-mail two-step login).
+      SMTP_HOST: "mailpit"
+      SMTP_PORT: "1025"
+      SMTP_SECURITY: "off"
+      SMTP_FROM: "vaultwarden@example.com"
+      # SSO through the mock OpenID provider below. Vaultwarden reaches it as `oidc`; the tests,
+      # standing in for the browser, reach it on localhost:18090.
+      SSO_ENABLED: "true"
+      SSO_AUTHORITY: "http://oidc:8080/default"
+      SSO_CLIENT_ID: "vaultwarden"
+      SSO_CLIENT_SECRET: "passw0rd-e2e"
+      SSO_SIGNUPS_MATCH_EMAIL: "true"
+    depends_on:
+      - mailpit
+      - oidc
+
+  # A mock OpenID Connect provider for SSO tests. Its login form takes any user name and the
+  # claims to put in the ID token (the tests post the e-mail address of the test account).
+  oidc:
+    image: ghcr.io/navikt/mock-oauth2-server:6.1.4
+    ports:
+      - "127.0.0.1:18090:8080"
+    environment:
+      JSON_CONFIG: '{"interactiveLogin": true}'
+
+  # Catches e-mail sent by the test servers; API on http://localhost:18025/api/v1.
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "127.0.0.1:18025:8025"
+
+  # The official Bitwarden server (single-container "lite" build, SQLite). Placeholder
+  # installation id/key: fine for local tests (no push relay, no licensing).
+  bitwarden:
+    image: ghcr.io/bitwarden/lite:latest
+    ports:
+      - "127.0.0.1:18081:8080"
+    environment:
+      BW_DOMAIN: "localhost"
+      BW_DB_PROVIDER: "sqlite"
+      BW_DB_FILE: "/etc/bitwarden/vault.db"
+      BW_INSTALLATION_ID: "00000000-0000-0000-0000-000000000001"
+      BW_INSTALLATION_KEY: "passw0rd-e2e-placeholder"
+      BW_ENABLE_SSL: "false"
+      globalSettings__disableUserRegistration: "false"
+      globalSettings__baseServiceUri__vault: "http://localhost:18081"
+      # Mail to the mailpit catcher; sign-up tokens returned directly (no verification mail).
+      globalSettings__enableEmailVerification: "false"
+      globalSettings__mail__replyToEmail: "bitwarden@example.com"
+      globalSettings__mail__smtp__host: "mailpit"
+      globalSettings__mail__smtp__port: "1025"
+      globalSettings__mail__smtp__ssl: "false"
+      globalSettings__mail__smtp__startTls: "false"
+    depends_on:
+      - mailpit

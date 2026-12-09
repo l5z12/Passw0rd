@@ -1,0 +1,53 @@
+/* The options page: a Windows 11 settings page (the app's Settings page uses the same
+   CommunityToolkit SettingsCard look and spacing).
+   SPDX-License-Identifier: GPL-3.0-only */
+
+.page-body {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 24px 36px 36px;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+.page-header .title { margin-bottom: 2px; }
+
+.section-header:first-of-type { margin-top: 20px; }
+
+.settings-card.nested { padding-left: 58px; min-height: 56px; }
+.settings-card .content .code { font-size: 16px; font-weight: 600; letter-spacing: 1px; user-select: all; }
+
+.shortcuts { display: grid; gap: 2px; margin-top: 2px; }
+.shortcuts .shortcut { display: flex; gap: 8px; }
+.shortcuts kbd {
+  padding: 0 5px;
+  border: 1px solid var(--stroke);
+  border-bottom-color: var(--stroke-2);
+  border-radius: var(--radius);
+  background: var(--control);
+  color: var(--text);
+  font: 12px/18px var(--font);
+}
+
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 4px;
+  background: var(--text-3);
+  vertical-align: 1px;
+}
+.status-dot.ok { background: var(--success); }
+.status-dot.warn { background: var(--caution); }
+.status-dot.bad { background: var(--critical); }
+
+@media (max-width: 640px) {
+  .page-body { padding: 16px; }
+  .settings-card { flex-wrap: wrap; }
+  .settings-card > .content { width: 100%; justify-content: flex-end; }
+}

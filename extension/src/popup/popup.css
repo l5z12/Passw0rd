@@ -1,0 +1,122 @@
+/* The toolbar popup and the side panel (the same page; panel.html is built from popup.html).
+   SPDX-License-Identifier: GPL-3.0-only */
+
+body[data-surface="popup"] { width: 380px; min-height: 200px; max-height: 600px; }
+body[data-surface="panel"] { min-height: 100vh; display: flex; flex-direction: column; }
+
+.titlebar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 14px;
+}
+.titlebar img { flex: none; }
+.titlebar .titles { flex: 1; min-width: 0; line-height: 18px; }
+.titlebar h1 { font-size: 13px; line-height: 18px; }
+.titlebar p { line-height: 15px; }
+
+main { padding: 0 12px 12px; }
+body[data-surface="panel"] main { flex: 1; display: flex; flex-direction: column; }
+
+.center { display: grid; place-items: center; min-height: 160px; }
+
+.page { display: grid; gap: 16px; padding: 8px 4px 4px; }
+
+.hero { display: grid; justify-items: center; gap: 6px; text-align: center; padding-top: 8px; }
+.hero-icon { font-size: 32px; color: var(--accent); margin-bottom: 4px; }
+.hero .subtitle { font-size: 18px; line-height: 24px; }
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.page > .actions { justify-content: center; }
+.page > .actions .btn { min-width: 120px; }
+
+.code-card { padding: 14px 12px; text-align: center; }
+.code {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: 1.5px;
+  user-select: all;
+}
+
+.waiting { display: flex; align-items: center; justify-content: center; gap: 10px; text-align: left; }
+.declined { text-align: center; color: var(--caution); }
+
+/* ---------- Vault ---------- */
+
+.vault { display: flex; flex-direction: column; gap: 4px; }
+body[data-surface="panel"] .vault { flex: 1; }
+
+.search-row { padding: 2px 0 6px; }
+
+.tip, .flash { margin-bottom: 6px; }
+.tip .infobar, .flash .infobar { padding: 10px 12px; }
+
+.list-head { display: flex; align-items: center; gap: 4px; }
+.list-head .list-header { flex: 1; min-width: 0; }
+
+.list-header {
+  padding: 6px 4px 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.logins {
+  max-height: 300px;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+body[data-surface="panel"] .logins { flex: 1; max-height: none; }
+
+.login { position: relative; min-height: 52px; padding: 6px 8px 6px 12px; }
+.login .texts { flex: 1; min-width: 0; display: grid; }
+.login .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.login .user { overflow: hidden; color: var(--text-2); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.login .other { color: var(--caution); font-size: 12px; line-height: 16px; }
+.login .trail { flex: none; display: flex; align-items: center; gap: 4px; color: var(--text-2); }
+.login .trail .tag { max-width: 96px; }
+.login .trail .glyph.mark { font-size: 14px; padding: 0 2px; }
+.login .row-actions { display: none; }
+.login:hover .row-actions, .login.selected .row-actions, .login:focus-within .row-actions { display: flex; }
+.login[aria-disabled="true"] .name { color: var(--text-disabled); }
+
+.confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 4px 6px 48px;
+}
+.confirm .caption { flex: 1; color: var(--text-2); }
+
+.empty { display: grid; justify-items: start; gap: 10px; padding: 8px 4px 12px; }
+
+/* ---------- Generator (an expander card) ---------- */
+
+.generator { margin-top: 8px; }
+.generator summary { list-style: none; }
+.generator summary::-webkit-details-marker { display: none; }
+.generator-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 56px;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  cursor: default;
+  user-select: none;
+}
+.generator-head:hover { background: var(--subtle-hover); }
+.generator-head .head-icon { font-size: 18px; }
+.generator-head .head-text { flex: 1; display: grid; }
+.generator-head .chevron { font-size: 12px; transition: transform 0.15s; }
+.generator[open] .generator-head .chevron { transform: rotate(180deg); }
+.generator[open] .generator-head { border-bottom: 1px solid var(--card-stroke); border-radius: var(--radius) var(--radius) 0 0; }
+.generator-body { display: grid; gap: 12px; padding: 12px 14px 14px; }
+.generated {
+  min-height: 22px;
+  font-size: 15px;
+  line-height: 22px;
+  user-select: all;
+}

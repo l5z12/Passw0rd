@@ -1,0 +1,115 @@
+// The browser extension (docs/BROWSER.md): the browser starts passw0rd-nmhost.exe, which relays
+// to the core over a per-user pipe. Extensions pair once (the user compares a code), then every
+// connection is mutually authenticated and encrypted end to end.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/model.proto";
+
+message EquivalentDomainSet {
+  repeated string domains = 1;
+}
+
+// Starts or stops serving extensions, and updates matching settings while running.
+message SetBrowserIntegrationRequest {
+  bool enabled = 1;
+  // For saved URIs that have no match setting of their own (DEFAULT means domain).
+  UriMatch default_uri_match = 2;
+  // The user's own equivalent domains (used with every vault, besides each Bitwarden account's).
+  repeated EquivalentDomainSet equivalent_domains = 3;
+  // Full path of passw0rd-nmhost.exe; only that program may connect. Empty: next to the app.
+  string host_path = 4;
+  // Tests only: serve this pipe name instead of the per-user one.
+  string pipe_name = 5;
+  // Tests only: pair without Windows Hello (as on a PC where Hello isn't set up), so test runs
+  // never show a Hello prompt. The app never sets it.
+  bool test_without_windows_hello = 6;
+  // Passwords and codes the extension asks to copy leave the clipboard after this many seconds
+  // (0: they stay), like the app's own copies.
+  uint32 clear_clipboard_after_seconds = 7;
+}
+
+message BrowserIntegrationStatusRequest {}
+
+message PairedBrowser {
+  string client_id = 1;
+  string name = 2;
+  // "chrome-extension://<id>/" or the Firefox extension id.
+  string origin = 3;
+  int64 paired_at = 4;
+  int64 last_used = 5;
+}
+
+message BrowserIntegrationStatus {
+  bool running = 1;
+  // Why it is not running.
+  string error = 2;
+  repeated PairedBrowser browsers = 3;
+}
+
+// Forgets a paired extension: it must pair again.
+message RemovePairedBrowserRequest {
+  string client_id = 1;
+}
+
+// With Windows Hello set up, approving shows the Hello prompt owned by `hwnd` (the pairing
+// window, which stays open meanwhile) and returns once the user has answered it; cancelling it
+// or a failure leaves the browser unpaired and returns the error.
+message AnswerBrowserPairingRequest {
+  string request_id = 1;
+  bool approve = 2;
+  uint64 hwnd = 3;
+}
+
+// An extension asks to pair. Show `code`; the extension shows the same one. Answer with
+// AnswerBrowserPairing within two minutes.
+message BrowserPairingEvent {
+  string request_id = 1;
+  string code = 2;
+  string name = 3;
+  string origin = 4;
+  // Approving also needs Windows Hello (which signs the pairing). False when Hello isn't set
+  // up: then any program running as the user could approve, and the window says so.
+  bool windows_hello = 5;
+}
+
+// The list of paired browsers changed in the background (an extension was just paired), so a
+// shown list should ask for BrowserIntegrationStatus again.
+message PairedBrowsersChangedEvent {}
+
+// The extension asks to bring Passw0rd to the front: "unlock" (to unlock a vault), "view" (open
+// the login vault_id/item_id), "new_login" (start a new login for url, named name).
+message ShowWindowEvent {
+  string reason = 1;
+  string vault_id = 2;
+  string item_id = 3;
+  string url = 4;
+  string name = 5;
+}
+
+// The browser asked for more different logins in a short time than people fill by hand (more
+// than 5 in 10 minutes, or 20 in a day): another program could be using a stolen copy of the
+// extension's key to collect passwords. The fill waits until the user allows more with
+// AnswerBrowserFillLimit (Windows Hello confirms, when set up), or for two minutes at most.
+message BrowserFillLimitEvent {
+  string request_id = 1;
+  // The paired extension's name.
+  string browser = 2;
+  // Different logins filled in the last 10 minutes and the last 24 hours.
+  uint32 recent = 3;
+  uint32 today = 4;
+  // The login asked for now.
+  string item_name = 5;
+  bool windows_hello = 6;
+}
+
+// Allowing starts the counts again. With Windows Hello set up, it first shows the Hello prompt
+// owned by `hwnd` (a window of Passw0rd); cancelling it refuses the fill.
+message AnswerBrowserFillLimitRequest {
+  string request_id = 1;
+  bool allow = 2;
+  uint64 hwnd = 3;
+}

@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Passw0rd.App.Views.UnlockPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Passw0rd.App.Controls"
+    xmlns:views="using:Passw0rd.App.Views"
+    xmlns:proto="using:Passw0rd.Core.Protocol">
+
+    <Page.Resources>
+        <!-- Like the vault menu: the provider's icon, and same-named files get their folder. -->
+        <DataTemplate x:Key="VaultNameTemplate" x:DataType="proto:VaultInfo">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <FontIcon Glyph="{x:Bind views:ShellPage.ProviderGlyph(Kind)}" FontSize="14" VerticalAlignment="Center" />
+                <TextBlock Text="{x:Bind views:ShellPage.ListName(Name, Kind, Path)}" VerticalAlignment="Center" />
+            </StackPanel>
+        </DataTemplate>
+    </Page.Resources>
+
+    <ScrollViewer>
+        <!--
+            Centred column up to 400 wide. MaxWidth + Stretch would centre on the content's measured
+            width (a wrapped line is narrower than the column) and land a few pixels right of centre;
+            the heavily weighted middle star column takes its MaxWidth and the sides split the rest.
+        -->
+        <Grid Margin="32,48" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="1000*" MaxWidth="400" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Identity and links centred; inputs and buttons full width. -->
+            <StackPanel Grid.Column="1">
+                <!--
+                    Who is locked. The name stays on one line: an e-mail address has no break opportunities,
+                    so wrapping split it mid-word. A name too long for the column trims (full text in a tooltip).
+                -->
+                <FontIcon Glyph="&#xE72E;" FontSize="40" HorizontalAlignment="Center" Foreground="{ThemeResource Passw0rdBrandBrush}" />
+                <TextBlock
+                    x:Name="VaultName"
+                    Margin="0,16,0,0"
+                    Style="{StaticResource TitleTextBlockStyle}"
+                    AutomationProperties.HeadingLevel="Level1"
+                    TextWrapping="NoWrap"
+                    TextTrimming="CharacterEllipsis"
+                    TextAlignment="Center"
+                    IsTextTrimmedChanged="OnNameTrimmedChanged" />
+                <TextBlock
+                    x:Name="VaultPath"
+                    Margin="0,4,0,0"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap"
+                    TextAlignment="Center" />
+
+                <StackPanel Margin="0,28,0,0" Spacing="12">
+                    <!-- The secure-desktop button shares the field's row: it is another way to type the same password. -->
+                    <Grid x:Name="SecretRow">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <controls:SecureInputBox x:Name="Secret" Submitted="OnSubmitted" />
+                        <Button
+                            x:Name="SecureDesktopButton"
+                            Grid.Column="1"
+                            Margin="8,0,0,0"
+                            Style="{StaticResource FieldIconButtonStyle}"
+                            Click="OnSecureDesktop"
+                            ToolTipService.ToolTip="Type it on the secure desktop, where keyloggers on your desktop can't see what you type"
+                            AutomationProperties.Name="Type it on the secure desktop">
+                            <FontIcon Glyph="&#xE765;" FontSize="16" />
+                        </Button>
+                    </Grid>
+
+                    <!-- KeePass databases: what else the key needs. -->
+                    <StackPanel x:Name="KeePassOptions" Spacing="8" Visibility="Collapsed">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="KeyFileBox" Header="Key file" PlaceholderText="None" IsReadOnly="True" />
+                            <Button Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowseKeyFile" />
+                            <Button
+                                x:Name="ClearKeyFileButton"
+                                Grid.Column="2"
+                                Margin="4,0,0,0"
+                                VerticalAlignment="Bottom"
+                                Click="OnClearKeyFile"
+                                ToolTipService.ToolTip="No key file"
+                                AutomationProperties.Name="No key file">
+                                <FontIcon Glyph="&#xE711;" FontSize="14" />
+                            </Button>
+                        </Grid>
+                        <ComboBox x:Name="YubiKeyBox" Header="YubiKey" HorizontalAlignment="Stretch">
+                            <x:String>No YubiKey</x:String>
+                            <x:String>Slot 1 (challenge-response)</x:String>
+                            <x:String>Slot 2 (challenge-response)</x:String>
+                        </ComboBox>
+                    </StackPanel>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="UnlockButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnUnlock">
+                            <TextBlock x:Uid="UnlockButton" Text="Unlock" />
+                        </Button>
+                        <Button x:Name="HelloButton" Grid.Column="1" Margin="8,0,0,0" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello">
+                            <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                                <FontIcon Glyph="&#xEB68;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                                <TextBlock Text="Windows Hello" Style="{StaticResource IconLabelTextStyle}" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="HardwareButton" Grid.Column="2" Margin="8,0,0,0" Visibility="Collapsed" Click="OnHardwareKey" ToolTipService.ToolTip="Unlock with your hardware key">
+                            <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                                <FontIcon Glyph="&#xE8D7;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                                <TextBlock x:Name="HardwareButtonText" Text="Security key" Style="{StaticResource IconLabelTextStyle}" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                    <ProgressBar x:Name="Busy" IsIndeterminate="True" Visibility="Collapsed" />
+                    <TextBlock
+                        x:Name="TouchHint"
+                        Text="Touch your key if it flashes, or follow the Windows prompt."
+                        Visibility="Collapsed"
+                        TextAlignment="Center"
+                        Style="{StaticResource CaptionTextBlockStyle}"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <!-- A closed InfoBar still takes a spacing slot; collapse it with IsOpen. -->
+                    <InfoBar x:Name="Error" Severity="Error" IsClosable="False" Visibility="{x:Bind Error.IsOpen, Mode=OneWay}" />
+
+                    <StackPanel x:Name="LinkRow" Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                        <HyperlinkButton x:Name="UsePasswordLink" Content="Use master password" Click="OnUsePassword" Visibility="Collapsed" />
+                        <HyperlinkButton x:Name="UsePinLink" Content="Use PIN" Click="OnUsePin" Visibility="Collapsed" />
+                        <HyperlinkButton x:Name="UseRecoveryLink" Content="Use recovery key" Click="OnUseRecovery" />
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Vault switching, apart from the unlock form. -->
+                <Border Height="1" Margin="0,28,0,20" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                    <ComboBox x:Name="VaultPicker" MinWidth="200" ItemTemplate="{StaticResource VaultNameTemplate}" SelectionChanged="OnVaultPicked" Visibility="Collapsed" AutomationProperties.Name="Vault" />
+                    <DropDownButton Content="Other vaults">
+                        <DropDownButton.Flyout>
+                            <MenuFlyout Placement="Bottom">
+                                <MenuFlyoutItem Text="Open a vault file…" Click="OnOpenOther">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="Create a new vault…" Click="OnCreateOther">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE710;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="Log in to Bitwarden…" Click="OnBitwardenLogin">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE753;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="CloseItem" Text="Close this vault" Click="OnCloseVault">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                            </MenuFlyout>
+                        </DropDownButton.Flyout>
+                    </DropDownButton>
+                </StackPanel>
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</Page>

@@ -1,0 +1,18 @@
+[package]
+name = "passw0rd-ssh"
+description = "SSH keys (OpenSSH format, signing with aws-lc-rs) and the ssh-agent protocol for Passw0rd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+passw0rd-crypto.workspace = true
+ssh-key = { version = "0.6", default-features = false, features = ["alloc", "std", "encryption", "ecdsa"] }
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

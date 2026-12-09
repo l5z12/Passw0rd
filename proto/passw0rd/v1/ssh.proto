@@ -1,0 +1,64 @@
+// Passw0rd's SSH agent (\.\pipe\openssh-ssh-agent, the pipe Windows' OpenSSH client uses).
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+message SetSshAgentRequest {
+  bool enable = 1;
+}
+
+message SshAgentStatus {
+  bool running = 1;
+  // Why it is not running (the Windows OpenSSH agent service holds the pipe, ...).
+  string error = 2;
+  // SSH keys in unlocked vaults that the agent offers.
+  uint32 keys = 3;
+}
+
+// A program asks to use a key. Answer with AnswerSshRequest within a minute.
+message SshRequestEvent {
+  string request_id = 1;
+  string key_name = 2;
+  string vault_name = 3;
+  string fingerprint = 4;
+  // The program asking (full path), and its process id.
+  string client = 5;
+  uint32 client_pid = 6;
+  // Approving asks Windows Hello to confirm (it is set up for this user).
+  bool windows_hello = 7;
+  // The server the program signs in to, when it said (OpenSSH 8.9+ proves it with the server's
+  // host key): its names in known_hosts, or "an unknown server (SHA256:...)". Empty if unknown.
+  string server = 8;
+  // The user name it signs in as there.
+  string user = 9;
+  // When the agent was forwarded: the server the request comes through.
+  string forwarded_through = 10;
+  // The key asks every time (KeeAgent's "confirm each use"): no remembered approval.
+  bool always_ask = 11;
+}
+
+// With windows_hello, approving shows the Windows Hello prompt, owned by `hwnd` (a window of
+// Passw0rd), and answers once the user has confirmed it; cancelling it denies the request.
+message AnswerSshRequestRequest {
+  string request_id = 1;
+  bool approve = 2;
+  // Approve this key for this program for that many minutes without asking (0: just this once).
+  uint32 remember_minutes = 3;
+  uint64 hwnd = 4;
+}
+
+message GenerateSshKeyRequest {
+  // Usually user@host.
+  string comment = 1;
+}
+
+// SECRET-BEARING: the new private key, for the item editor.
+message GeneratedSshKey {
+  string private_key = 1;
+  string public_key = 2;
+  string fingerprint = 3;
+}
+
+message SshAgentStatusRequest {}

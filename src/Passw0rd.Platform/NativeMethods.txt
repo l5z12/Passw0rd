@@ -1,0 +1,16 @@
+SetWindowDisplayAffinity
+GetWindowDisplayAffinity
+WINDOW_DISPLAY_AFFINITY
+GetLastInputInfo
+LASTINPUTINFO
+GetTickCount64
+WTSRegisterSessionNotification
+WTSUnRegisterSessionNotification
+SetWindowSubclass
+RemoveWindowSubclass
+DefSubclassProc
+WM_WTSSESSION_CHANGE
+WM_POWERBROADCAST
+WTS_SESSION_LOCK
+PBT_APMSUSPEND
+NOTIFY_FOR_THIS_SESSION

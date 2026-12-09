@@ -1,0 +1,403 @@
+// Vault lifecycle: create / open / unlock / lock, device-local unlock methods.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/policy.proto";
+
+enum VaultKind {
+  VAULT_KIND_UNSPECIFIED = 0;
+  VAULT_KIND_LOCAL = 1;
+  VAULT_KIND_KDBX = 2;
+  VAULT_KIND_BITWARDEN = 3;
+}
+
+// Reference to text typed into a SecureInput buffer (p0_secure_input_*). The text itself never
+// crosses the FFI and is never a .NET string.
+message SecureInputRef {
+  uint64 id = 1;
+}
+
+message VaultInfo {
+  string id = 1;
+  VaultKind kind = 2;
+  string name = 3;
+  string path = 4;
+  bool unlocked = 5;
+  bool pin_enabled = 6;
+  bool hello_enabled = 7;
+  uint32 item_count = 8;
+  int64 last_saved = 9;
+  uint64 generation = 10;
+  // The file is older than a version this device has already seen (possible rollback).
+  bool rollback_detected = 11;
+  // Bitwarden accounts: e-mail address and server host shown in the vault switcher.
+  string account_email = 12;
+  string server = 13;
+  int64 last_sync = 14;
+  // The last sync attempt failed (offline, server down); cached data is shown.
+  bool offline = 15;
+  // Bitwarden accounts: live updates from the server are connected.
+  bool live_updates = 16;
+  // Bitwarden accounts: what the organization policies allow (also while locked).
+  AccountPolicy policy = 17;
+  // Local files: the format ("Passw0rd vault", "KeePass KDBX 4.1").
+  string format = 18;
+  // KeePass databases unlocked with a YubiKey (quick unlock still needs it).
+  bool hardware_key = 19;
+  // Device-local unlock with a hardware key is on.
+  bool hardware_unlock_enabled = 20;
+  HardwareKind hardware_unlock_kind = 21;
+  // .pw0vault files: hardware key slots, and whether one is needed to open the file.
+  repeated HardwareSlot hardware_slots = 22;
+  bool requires_hardware_key = 23;
+  // Where the PIN unlock record is kept (when pin_enabled).
+  PinStorage pin_storage = 24;
+  // .pw0vault files: the master password opens the file only on this PC (with a secret its TPM
+  // keeps); the recovery key opens it anywhere. Available when this PC has a usable TPM.
+  bool device_bound = 25;
+  bool device_binding_available = 26;
+  // Bitwarden accounts, while offline: when the account went offline (ms since the epoch) and the
+  // error of the last request that failed.
+  int64 offline_since = 27;
+  string offline_error = 28;
+  // KeePass databases whose recycle bin is turned off: deleting an item deletes it for good.
+  bool recycle_bin_disabled = 29;
+}
+
+// Ties a .pw0vault file to this PC (bound) or undoes it, after checking the master password.
+message SetDeviceBindingRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+  bool bound = 3;
+}
+
+enum PinStorage {
+  PIN_STORAGE_UNSPECIFIED = 0;
+  // Only in memory until Passw0rd closes.
+  PIN_STORAGE_MEMORY = 1;
+  // Saved, with its secret in this PC's TPM: wrong guesses count towards the TPM's lockout.
+  PIN_STORAGE_TPM = 2;
+  // Saved without a TPM: a short PIN could be guessed offline from a copy of the record.
+  PIN_STORAGE_SOFTWARE = 3;
+}
+
+message ListVaultsRequest {}
+
+message VaultList {
+  repeated VaultInfo vaults = 1;
+}
+
+enum VaultFormat {
+  // Passw0rd's own .pw0vault.
+  VAULT_FORMAT_PW0VAULT = 0;
+  // KeePass KDBX 4.1 (AES-256, Argon2id), readable by KeePass, KeePassXC and their ports.
+  VAULT_FORMAT_KDBX = 1;
+}
+
+enum HardwareKind {
+  // YubiKey HMAC-SHA1 challenge-response (the default for KeePass databases).
+  HARDWARE_KIND_YUBIKEY = 0;
+  // A FIDO2 security key with the PRF (hmac-secret) extension, through Windows.
+  HARDWARE_KIND_FIDO2 = 1;
+}
+
+// A hardware key: a YubiKey challenge-response slot (KeePassXC-compatible for KeePass
+// databases), or a FIDO2 security key.
+message HardwareKeyRef {
+  // YubiKey: the key's serial number; 0 = the only one connected.
+  uint32 serial = 1;
+  // YubiKey: 1 or 2.
+  uint32 slot = 2;
+  HardwareKind kind = 3;
+}
+
+// A hardware key slot of a .pw0vault file.
+message HardwareSlot {
+  HardwareKind kind = 1;
+  uint32 serial = 2;
+  uint32 slot = 3;
+}
+
+// Device-local: unlock with a hardware key instead of the master password (like Windows Hello).
+message SetHardwareUnlockRequest {
+  string vault_id = 1;
+  bool enable = 2;
+  HardwareKeyRef key = 3;
+  // Owner window for the Windows security key prompt.
+  uint64 hwnd = 4;
+}
+
+// .pw0vault files: add a hardware key slot (master password + key). With `require`, the password
+// alone stops opening the vault; the recovery key still does.
+message AddVaultHardwareKeyRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+  HardwareKeyRef key = 3;
+  bool require = 4;
+  uint64 hwnd = 5;
+}
+
+// .pw0vault files: remove hardware slot `index` (VaultInfo.hardware_slots order).
+message RemoveVaultHardwareKeyRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+  uint32 index = 3;
+}
+
+message CreateLocalVaultRequest {
+  string path = 1;
+  string name = 2;
+  // May be empty for a KeePass database that uses a key file.
+  SecureInputRef password = 3;
+  VaultFormat format = 4;
+  // KeePass databases: a key file that must be presented too (empty = none).
+  string key_file_path = 5;
+  // KeePass databases: a YubiKey that must answer too.
+  HardwareKeyRef hardware_key = 6;
+  // KeePass databases: how long opening should take here, as KeePassXC benchmarks new databases
+  // (100 to 5000 ms; 0 = KeePassXC's default, 1 s).
+  uint32 kdbx_decryption_time_ms = 7;
+}
+
+// SECRET-BEARING: contains the recovery key, shown to the user exactly once.
+message CreatedVault {
+  VaultInfo vault = 1;
+  string recovery_key = 2;
+}
+
+// The answer to ChangeVaultPasswordRequest. SECRET-BEARING: a .pw0vault file gets a new vault key
+// with a new password, so copies and backups the old password opens show nothing saved since. A
+// vault that had a recovery key gets a new one (the old one stops working), shown to the user
+// exactly once. PIN, Windows Hello and hardware-key unlock of the vault are turned off on this
+// device (they held the old key); other devices need the new password. KeePass databases: empty.
+message PasswordChanged {
+  VaultInfo vault = 1;
+  string recovery_key = 2;
+}
+
+message OpenLocalVaultRequest {
+  string path = 1;
+}
+
+message UnlockVaultRequest {
+  string vault_id = 1;
+  oneof method {
+    SecureInputRef password = 2;
+    SecureInputRef recovery_key = 3;
+    SecureInputRef pin = 4;
+    bool windows_hello = 5;
+    // The device-local hardware key (SetHardwareUnlockRequest).
+    bool hardware_unlock = 9;
+  }
+  // Owner window for system prompts (Windows Hello).
+  uint64 hwnd = 6;
+  // KeePass databases: the key file to present with the password (the password may be empty).
+  string key_file_path = 7;
+  // KeePass databases: the YubiKey to challenge.
+  HardwareKeyRef hardware_key = 8;
+}
+
+// Empty vault_id locks every vault.
+message LockVaultRequest {
+  string vault_id = 1;
+}
+
+message CloseVaultRequest {
+  string vault_id = 1;
+}
+
+message RenameVaultRequest {
+  string vault_id = 1;
+  string name = 2;
+}
+
+message ChangeVaultPasswordRequest {
+  string vault_id = 1;
+  SecureInputRef new_password = 2;
+  // KeePass databases: keep the current password and change only the key file / hardware key.
+  bool keep_password = 3;
+  // KeePass databases: a new key file ("" keeps the current one unless remove_key_file).
+  string key_file_path = 4;
+  bool remove_key_file = 5;
+  // KeePass databases: a new hardware key (unset keeps the current one unless
+  // remove_hardware_key).
+  HardwareKeyRef hardware_key = 6;
+  bool remove_hardware_key = 7;
+}
+
+// Writes a new random KeePass key file (XML v2.0). Fails if the file exists.
+message GenerateKeyFileRequest {
+  string path = 1;
+}
+
+message ListHardwareKeysRequest {}
+
+message HardwareKey {
+  uint32 serial = 1;
+  // "YubiKey 5", firmware version, ...
+  string name = 2;
+  // Slots set up for HMAC-SHA1 challenge-response (1, 2).
+  repeated uint32 slots = 3;
+}
+
+message HardwareKeyList {
+  repeated HardwareKey keys = 1;
+  // Why the list may be incomplete (no access to the key, ...).
+  string detail = 2;
+}
+
+// persist=false keeps the PIN only until the app exits (master password required after restart).
+message SetPinRequest {
+  string vault_id = 1;
+  SecureInputRef pin = 2;
+  bool persist = 3;
+}
+
+message DisablePinRequest {
+  string vault_id = 1;
+}
+
+message SetHelloRequest {
+  string vault_id = 1;
+  bool enable = 2;
+  uint64 hwnd = 3;
+}
+
+message HelloStatusRequest {}
+
+message HelloStatus {
+  bool available = 1;
+  string detail = 2;
+  // Approvals (SSH, login requests, export, transfer, passkeys) ask Windows Hello to confirm.
+  bool confirms_approvals = 3;
+}
+
+message RegenerateRecoveryKeyRequest {
+  string vault_id = 1;
+}
+
+// SECRET-BEARING.
+message RecoveryKey {
+  string recovery_key = 1;
+}
+
+// Re-read the file from disk and merge external changes (another device, a sync client).
+message SyncVaultRequest {
+  string vault_id = 1;
+}
+
+enum LockReason {
+  LOCK_REASON_UNSPECIFIED = 0;
+  LOCK_REASON_USER = 1;
+  LOCK_REASON_IDLE = 2;
+  LOCK_REASON_SYSTEM_LOCK = 3;
+  LOCK_REASON_SLEEP = 4;
+  LOCK_REASON_MINIMIZE = 5;
+}
+
+message VaultLockedEvent {
+  string vault_id = 1;
+}
+
+message VaultChangedEvent {
+  string vault_id = 1;
+  // Items/folders changed by a merge with the file on disk.
+  bool merged_external_changes = 2;
+}
+
+// Re-prompt for items marked "ask for master password": checks the password without changing state.
+message VerifyPasswordRequest {
+  string vault_id = 1;
+  SecureInputRef password = 2;
+}
+
+// A vault's status changed without a request from the shell (background sync finished or failed,
+// the server logged the account out).
+message VaultStatusEvent {
+  VaultInfo vault = 1;
+  // The account was logged out remotely (password change, deauthorized session).
+  bool logged_out = 2;
+  // Human-readable reason for a failed background sync, if any.
+  string message = 3;
+}
+
+// Switches the screen to a desktop of Passw0rd's own (keyboard hooks and key polling on the
+// user's desktop don't see it; nobody may hook it), asks for the password there, switches back,
+// and puts what the user typed into a new SecureInput buffer, which the shell passes to an unlock
+// request and frees afterwards. ERROR_CODE_CANCELLED if the user cancels or leaves it alone for
+// two minutes. (Field 1 was the owner window of Windows' credential prompt, which can't be used:
+// it returns passwords only Windows can decrypt.)
+message PromptSecureDesktopRequest {
+  reserved 1;
+  string caption = 2;
+  string message = 3;
+  // Dark colors (the app's current theme).
+  bool dark = 4;
+}
+
+message SecureDesktopInput {
+  SecureInputRef input = 1;
+}
+
+// ---- KeePass encryption settings (KeePassXC's "Encryption Settings") ---------------------------
+
+enum KdbxCipher {
+  KDBX_CIPHER_AES256 = 0;
+  KDBX_CIPHER_TWOFISH = 1;
+  KDBX_CIPHER_CHACHA20 = 2;
+}
+
+enum KdbxKdf {
+  KDBX_KDF_ARGON2ID = 0;
+  KDBX_KDF_ARGON2D = 1;
+  KDBX_KDF_AES = 2;
+}
+
+// How a KeePass database is encrypted. Read while it is unlocked.
+message KdbxEncryption {
+  KdbxCipher cipher = 1;
+  KdbxKdf kdf = 2;
+  // AES-KDF rounds or Argon2 passes.
+  uint64 rounds = 3;
+  // Argon2 only.
+  uint32 memory_mib = 4;
+  uint32 parallelism = 5;
+  // The decryption time chosen in Passw0rd or KeePassXC (KeePassXC's
+  // KPXC_DECRYPTION_TIME_PREFERENCE); 0 when the parameters were set by hand or elsewhere.
+  uint32 decryption_time_ms = 6;
+  bool compressed = 7;
+  // The file's KDBX version as last read ("4.1", "3.1"); Passw0rd saves 4.1.
+  string format_version = 8;
+}
+
+message GetKdbxEncryptionRequest {
+  string vault_id = 1;
+}
+
+// Changes and saves a KeePass database's encryption. Answers with the new KdbxEncryption.
+message SetKdbxEncryptionRequest {
+  string vault_id = 1;
+  oneof change {
+    // KeePassXC's basic mode: keeps the cipher and the KDF with its memory and lanes, and
+    // measures the rounds that take this long here (100 to 5000 ms).
+    uint32 decryption_time_ms = 2;
+    // Advanced: exactly these settings (decryption_time_ms and format_version are ignored).
+    KdbxEncryption settings = 3;
+  }
+}
+
+// How many rounds take `decryption_time_ms` on this PC with these parameters (KeePassXC's
+// "Benchmark" button). No vault needed.
+message BenchmarkKdbxKdfRequest {
+  KdbxKdf kdf = 1;
+  uint32 memory_mib = 2;
+  uint32 parallelism = 3;
+  uint32 decryption_time_ms = 4;
+}
+
+message KdbxKdfBenchmark {
+  uint64 rounds = 1;
+}

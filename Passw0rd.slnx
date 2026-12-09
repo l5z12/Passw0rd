@@ -1,0 +1,60 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Passw0rd.Core/Passw0rd.Core.csproj" />
+    <Project Path="src/Passw0rd.Platform/Passw0rd.Platform.csproj" />
+    <Project Path="src/Passw0rd.App/Passw0rd.App.csproj">
+      <Platform Solution="*|Any CPU" Project="x64" />
+      <Deploy />
+    </Project>
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Passw0rd.Core.Tests/Passw0rd.Core.Tests.csproj" />
+    <Project Path="tests/Passw0rd.UITests/Passw0rd.UITests.csproj" />
+  </Folder>
+  <Folder Name="/proto/">
+    <File Path="proto/passw0rd/v1/bitwarden.proto" />
+    <File Path="proto/passw0rd/v1/browser.proto" />
+    <File Path="proto/passw0rd/v1/health.proto" />
+    <File Path="proto/passw0rd/v1/icons.proto" />
+    <File Path="proto/passw0rd/v1/interchange.proto" />
+    <File Path="proto/passw0rd/v1/items.proto" />
+    <File Path="proto/passw0rd/v1/model.proto" />
+    <File Path="proto/passw0rd/v1/passkey.proto" />
+    <File Path="proto/passw0rd/v1/policy.proto" />
+    <File Path="proto/passw0rd/v1/rpc.proto" />
+    <File Path="proto/passw0rd/v1/send.proto" />
+    <File Path="proto/passw0rd/v1/ssh.proto" />
+    <File Path="proto/passw0rd/v1/system.proto" />
+    <File Path="proto/passw0rd/v1/tools.proto" />
+    <File Path="proto/passw0rd/v1/vault.proto" />
+  </Folder>
+  <Folder Name="/build/">
+    <File Path="build/cargo.targets" />
+    <File Path="build/extension.ps1" />
+    <File Path="build/pseudo-loc.ps1" />
+    <File Path="build/sign/new-dev-cert.ps1" />
+  </Folder>
+  <Folder Name="/tools/">
+    <File Path="tools/binskim.ps1" />
+    <File Path="tools/capture-window.ps1" />
+    <File Path="tools/gen-crypto-vectors.ps1" />
+    <File Path="tools/generate-assets.ps1" />
+  </Folder>
+  <Folder Name="/docs/">
+    <File Path="docs/BROWSER.md" />
+    <File Path="docs/COVERAGE.md" />
+    <File Path="docs/FORMAT-pw0vault.md" />
+    <File Path="docs/THREAT_MODEL.md" />
+    <File Path=".github/workflows/ci.yml" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+    <File Path="nuget.config" />
+    <File Path=".editorconfig" />
+    <File Path="README.md" />
+    <File Path="SECURITY.md" />
+  </Folder>
+</Solution>

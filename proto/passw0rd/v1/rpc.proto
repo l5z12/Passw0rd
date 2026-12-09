@@ -1,0 +1,287 @@
+// FFI envelope between the C# shell and the Rust core (passw0rd_core.dll).
+//
+// Rules:
+//  * Long-lived vault secrets (master password, PIN, recovery key input, keys) never appear in
+//    messages; they are typed into SecureInput buffers and referenced by SecureInputRef.
+//  * Messages marked SECRET-BEARING carry item secrets the user explicitly asked to see or edit.
+//    The core zeroizes every encoded buffer after use.
+//  * Field numbers are append-only; never reuse a removed number.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/bitwarden.proto";
+import "passw0rd/v1/browser.proto";
+import "passw0rd/v1/health.proto";
+import "passw0rd/v1/icons.proto";
+import "passw0rd/v1/interchange.proto";
+import "passw0rd/v1/items.proto";
+import "passw0rd/v1/passkey.proto";
+import "passw0rd/v1/send.proto";
+import "passw0rd/v1/ssh.proto";
+import "passw0rd/v1/system.proto";
+import "passw0rd/v1/tools.proto";
+import "passw0rd/v1/vault.proto";
+
+// One call from the shell into the core. Exactly one op is set.
+message Request {
+  oneof op {
+    PingRequest ping = 1;
+    GetCoreInfoRequest get_core_info = 2;
+
+    ListVaultsRequest list_vaults = 10;
+    CreateLocalVaultRequest create_local_vault = 11;
+    OpenLocalVaultRequest open_local_vault = 12;
+    UnlockVaultRequest unlock_vault = 13;
+    LockVaultRequest lock_vault = 14;
+    CloseVaultRequest close_vault = 15;
+    ChangeVaultPasswordRequest change_vault_password = 16;
+    SetPinRequest set_pin = 17;
+    DisablePinRequest disable_pin = 18;
+    SetHelloRequest set_hello = 19;
+    RegenerateRecoveryKeyRequest regenerate_recovery_key = 20;
+    RenameVaultRequest rename_vault = 21;
+    SyncVaultRequest sync_vault = 22;
+    HelloStatusRequest hello_status = 23;
+    VerifyPasswordRequest verify_password = 24;
+    GenerateKeyFileRequest generate_key_file = 25;
+    ListHardwareKeysRequest list_hardware_keys = 26;
+    SetHardwareUnlockRequest set_hardware_unlock = 27;
+    AddVaultHardwareKeyRequest add_vault_hardware_key = 28;
+    RemoveVaultHardwareKeyRequest remove_vault_hardware_key = 29;
+
+    ListItemsRequest list_items = 30;
+    GetItemRequest get_item = 31;
+    SaveItemRequest save_item = 32;
+    DeleteItemRequest delete_item = 33;
+    RestoreItemRequest restore_item = 34;
+    EmptyTrashRequest empty_trash = 35;
+    SetFavoriteRequest set_favorite = 36;
+    SaveFolderRequest save_folder = 37;
+    DeleteFolderRequest delete_folder = 38;
+    RevealFieldRequest reveal_field = 39;
+    CopyFieldRequest copy_field = 40;
+    GetTotpRequest get_totp = 41;
+    CopyTextRequest copy_text = 42;
+    AddAttachmentRequest add_attachment = 43;
+    ExportAttachmentRequest export_attachment = 44;
+    ShareItemRequest share_item = 45;
+    SetItemCollectionsRequest set_item_collections = 46;
+    DeleteAttachmentRequest delete_attachment = 47;
+    ArchiveItemRequest archive_item = 48;
+    ListReferencesRequest list_references = 49;
+
+    GenerateRequest generate = 50;
+    GeneratorHistoryRequest generator_history = 51;
+    ClearGeneratorHistoryRequest clear_generator_history = 52;
+
+    BitwardenLoginRequest bitwarden_login = 60;
+    BitwardenLoginContinueRequest bitwarden_login_continue = 61;
+    BitwardenSendCodeRequest bitwarden_send_code = 62;
+    BitwardenCancelLoginRequest bitwarden_cancel_login = 63;
+    BitwardenLogoutRequest bitwarden_logout = 64;
+    BitwardenAccountRequest bitwarden_account = 65;
+    BitwardenDeviceLoginRequest bitwarden_device_login = 66;
+    ListLoginRequestsRequest list_login_requests = 67;
+    AnswerLoginRequestRequest answer_login_request = 68;
+    BitwardenPasskeyLoginRequest bitwarden_passkey_login = 69;
+    BitwardenSsoLoginRequest bitwarden_sso_login = 59;
+
+    ListSendsRequest list_sends = 70;
+    GetSendRequest get_send = 71;
+    SaveSendRequest save_send = 72;
+    DeleteSendRequest delete_send = 73;
+    RemoveSendPasswordRequest remove_send_password = 74;
+    CopySendLinkRequest copy_send_link = 75;
+    OpenSendLinkRequest open_send_link = 76;
+    SaveReceivedSendFileRequest save_received_send_file = 77;
+
+    PasskeyBeginRequest passkey_begin = 80;
+    PasskeyChoicesRequest passkey_choices = 81;
+    PasskeyVerifyUserRequest passkey_verify_user = 82;
+    PasskeyFinishRequest passkey_finish = 83;
+    PasskeyCancelRequest passkey_cancel = 84;
+    PasskeyProviderStatusRequest passkey_provider_status = 85;
+    PasskeyProviderRegisterRequest passkey_provider_register = 86;
+    PasskeyAutofillRequest passkey_autofill = 87;
+
+    ListImportFormatsRequest list_import_formats = 90;
+    ImportRequest import = 91;
+    ExportRequest export = 92;
+    CopyItemJsonRequest copy_item_json = 93;
+    TransferItemsRequest transfer_items = 94;
+
+    HealthReportRequest health_report = 95;
+    BreachReportRequest breach_report = 96;
+
+    SetSshAgentRequest set_ssh_agent = 100;
+    SshAgentStatusRequest ssh_agent_status = 101;
+    AnswerSshRequestRequest answer_ssh_request = 102;
+    GenerateSshKeyRequest generate_ssh_key = 103;
+
+    ChangeMasterPasswordRequest change_master_password = 120;
+    DeauthorizeSessionsRequest deauthorize_sessions = 121;
+    DeleteAccountRequest delete_account = 122;
+
+    GetIconsRequest get_icons = 110;
+    ClearIconCacheRequest clear_icon_cache = 111;
+
+    SetBrowserIntegrationRequest set_browser_integration = 130;
+    BrowserIntegrationStatusRequest browser_integration_status = 131;
+    RemovePairedBrowserRequest remove_paired_browser = 132;
+    AnswerBrowserPairingRequest answer_browser_pairing = 133;
+    AnswerBrowserFillLimitRequest answer_browser_fill_limit = 134;
+
+    SignSettingsRequest sign_settings = 140;
+    VerifySettingsRequest verify_settings = 141;
+    ListRefusedDllsRequest list_refused_dlls = 142;
+    OpenLinkRequest open_link = 143;
+    SetHardeningOptOutsRequest set_hardening_opt_outs = 144;
+    AllowMoreSecretsRequest allow_more_secrets = 145;
+    ListServerRootChangesRequest list_server_root_changes = 146;
+    TrustServerRootRequest trust_server_root = 147;
+    PromptSecureDesktopRequest prompt_secure_desktop = 148;
+    SetDeviceBindingRequest set_device_binding = 149;
+    GetKdbxEncryptionRequest get_kdbx_encryption = 150;
+    SetKdbxEncryptionRequest set_kdbx_encryption = 151;
+    BenchmarkKdbxKdfRequest benchmark_kdbx_kdf = 152;
+  }
+}
+
+// The core's answer. Either `error` or the result matching the request op is set.
+message Response {
+  oneof result {
+    Error error = 1;
+    PingResponse ping = 2;
+    CoreInfo core_info = 3;
+    Ok ok = 4;
+
+    VaultList vault_list = 10;
+    CreatedVault created_vault = 11;
+    VaultInfo vault = 12;
+    RecoveryKey recovery_key = 13;
+    HelloStatus hello_status = 14;
+    HardwareKeyList hardware_key_list = 15;
+
+    ItemList item_list = 30;
+    ItemDetail item_detail = 31;
+    ItemSaved item_saved = 32;
+    FolderSaved folder_saved = 33;
+    RevealedField revealed_field = 34;
+    TotpCode totp = 35;
+    ItemReferences item_references = 36;
+
+    Generated generated = 50;
+    GeneratorHistory generator_history = 51;
+
+    BitwardenLoginResult bitwarden_login = 60;
+    BitwardenAccount bitwarden_account = 61;
+    LoginRequestList login_request_list = 62;
+
+    SendList send_list = 70;
+    SendDetail send_detail = 71;
+    SendSaved send_saved = 72;
+    ReceivedSend received_send = 73;
+
+    PasskeyRequest passkey_request = 80;
+    PasskeyResponse passkey_response = 81;
+    PasskeyProviderStatus passkey_provider_status = 82;
+
+    ImportFormatList import_format_list = 90;
+    ImportResult import_result = 91;
+    ExportResult export_result = 92;
+    TransferResult transfer_result = 93;
+
+    HealthReport health_report = 95;
+    BreachReport breach_report = 96;
+
+    SshAgentStatus ssh_agent_status = 100;
+    GeneratedSshKey generated_ssh_key = 101;
+
+    IconList icon_list = 110;
+
+    BrowserIntegrationStatus browser_integration_status = 130;
+
+    SettingsSignature settings_signature = 140;
+    SettingsCheck settings_check = 141;
+    RefusedDllList refused_dll_list = 142;
+    ServerRootChangeList server_root_change_list = 146;
+    SecureDesktopInput secure_desktop_input = 148;
+    PasswordChanged password_changed = 149;
+    KdbxEncryption kdbx_encryption = 150;
+    KdbxKdfBenchmark kdbx_kdf_benchmark = 152;
+  }
+}
+
+// Success with no payload.
+message Ok {}
+
+// Unsolicited notification from the core to the shell (sync push, lock state, ...).
+message Event {
+  oneof event {
+    LogEvent log = 1;
+    VaultLockedEvent vault_locked = 2;
+    VaultChangedEvent vault_changed = 3;
+    VaultStatusEvent vault_status = 4;
+    LoginRequestEvent login_request = 5;
+    SshRequestEvent ssh_request = 6;
+    BrowserPairingEvent browser_pairing = 7;
+    ShowWindowEvent show_window = 8;
+    BrowserFillLimitEvent browser_fill_limit = 9;
+    PairedBrowsersChangedEvent paired_browsers_changed = 10;
+    PromptExpiredEvent prompt_expired = 11;
+  }
+}
+
+// A question shown to the user (SshRequestEvent, BrowserPairingEvent, BrowserFillLimitEvent) ended
+// unanswered: it timed out. Answering it does nothing now, so its window should close.
+message PromptExpiredEvent {
+  string request_id = 1;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INTERNAL = 1;
+  ERROR_CODE_INVALID_ARGUMENT = 2;
+  ERROR_CODE_NOT_INITIALIZED = 3;
+  ERROR_CODE_DECODE = 4;
+  ERROR_CODE_UNSUPPORTED = 5;
+  ERROR_CODE_CANCELLED = 6;
+  // Wrong password / PIN / recovery key, or a corrupted / tampered file.
+  ERROR_CODE_AUTHENTICATION_FAILED = 7;
+  ERROR_CODE_NOT_FOUND = 8;
+  ERROR_CODE_LOCKED = 9;
+  ERROR_CODE_IO = 10;
+  ERROR_CODE_ALREADY_EXISTS = 11;
+  ERROR_CODE_CORRUPT = 12;
+  // Too many wrong PIN attempts; the PIN was disabled.
+  ERROR_CODE_PIN_DISABLED = 13;
+  ERROR_CODE_CONFLICT = 14;
+  // A Bitwarden server refused the request; the message is the server's.
+  ERROR_CODE_SERVER = 15;
+  // The server could not be reached (offline, DNS, TLS, timeout).
+  ERROR_CODE_NETWORK = 16;
+  // The Bitwarden session ended; log in again.
+  ERROR_CODE_LOGGED_OUT = 17;
+  // The account may not do this (organization permissions).
+  ERROR_CODE_PERMISSION_DENIED = 18;
+  // Secrets from many different items were copied or shown in a short time; the shell asks the
+  // user and sends AllowMoreSecretsRequest, then repeats the request.
+  ERROR_CODE_SECRET_LIMIT = 19;
+  // A self-hosted server's certificate chain ended at another root certificate than the one
+  // Passw0rd remembered; ListServerRootChangesRequest shows it, TrustServerRootRequest accepts it.
+  ERROR_CODE_SERVER_ROOT_CHANGED = 20;
+}
+
+message Error {
+  ErrorCode code = 1;
+  // Human-readable, never contains secret material.
+  string message = 2;
+}
+
+// Opaque reference to a secret held in Rust locked memory.
+message SecretHandle {
+  uint64 id = 1;
+}

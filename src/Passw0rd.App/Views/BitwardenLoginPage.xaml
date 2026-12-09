@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Passw0rd.App.Views.BitwardenLoginPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Passw0rd.App.Controls">
+
+    <ScrollViewer>
+        <!-- Centred column up to 420 wide; see UnlockPage.xaml for why this is a star grid. -->
+        <Grid Margin="32,48" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="1000*" MaxWidth="420" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="1" Spacing="14">
+                <FontIcon Glyph="&#xE753;" FontSize="44" HorizontalAlignment="Center" Foreground="{ThemeResource Passw0rdBrandBrush}" />
+                <TextBlock x:Name="Heading" Text="Log in to Bitwarden" Style="{StaticResource TitleTextBlockStyle}" AutomationProperties.HeadingLevel="Level1" TextAlignment="Center" TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="Subheading"
+                    Text="Works with bitwarden.com, bitwarden.eu and self-hosted Bitwarden or Vaultwarden servers."
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextAlignment="Center"
+                    TextWrapping="Wrap" />
+
+                <!-- Step 1: server, e-mail, master password -->
+                <StackPanel x:Name="CredentialsPanel" Spacing="14">
+                    <ComboBox x:Name="ServerBox" Header="Server" HorizontalAlignment="Stretch" SelectionChanged="OnServerChanged" AutomationProperties.Name="Server">
+                        <x:String>bitwarden.com</x:String>
+                        <x:String>bitwarden.eu</x:String>
+                        <x:String>Self-hosted</x:String>
+                    </ComboBox>
+                    <TextBox x:Name="ServerUrl" Header="Server URL" PlaceholderText="https://vault.example.com" Visibility="Collapsed" InputScope="Url" />
+                    <Expander x:Name="CustomUrls" Header="Custom service URLs (optional)" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="10">
+                            <TextBox x:Name="WebVaultUrl" Header="Web vault" PlaceholderText="https://vault.example.com" InputScope="Url" />
+                            <TextBox x:Name="ApiUrl" Header="API" PlaceholderText="https://vault.example.com/api" InputScope="Url" />
+                            <TextBox x:Name="IdentityUrl" Header="Identity" PlaceholderText="https://vault.example.com/identity" InputScope="Url" />
+                            <TextBox x:Name="NotificationsUrl" Header="Notifications" PlaceholderText="https://vault.example.com/notifications" InputScope="Url" />
+                            <TextBox x:Name="IconsUrl" Header="Icons" PlaceholderText="https://vault.example.com/icons" InputScope="Url" />
+                        </StackPanel>
+                    </Expander>
+                    <TextBox x:Name="EmailBox" Header="Email address" InputScope="EmailSmtpAddress" KeyDown="OnEmailKeyDown" />
+                    <controls:SecureInputBox x:Name="Password" Header="Master password" Submitted="OnPasswordSubmitted" />
+                    <Button x:Name="LoginButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnLogin">
+                        <TextBlock Text="Log in" />
+                    </Button>
+                    <Button x:Name="DeviceLoginButton" HorizontalAlignment="Stretch" Click="OnDeviceLogin" AutomationProperties.Name="Log in with device">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE8EA;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Log in with device" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="PasskeyLoginButton" HorizontalAlignment="Stretch" Click="OnPasskeyLogin" AutomationProperties.Name="Log in with passkey"
+                            ToolTipService.ToolTip="Use a passkey you saved for this server in the Bitwarden web vault (Settings › Security › Log in with passkey). No e-mail or password needed.">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE8D7;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Log in with passkey" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="SsoButton" HorizontalAlignment="Stretch" Click="OnSso" AutomationProperties.Name="Use single sign-on"
+                            ToolTipService.ToolTip="Log in with your organization's identity provider (enterprise single sign-on).">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE716;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Use single sign-on" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Single sign-on: the organization, then the browser -->
+                <StackPanel x:Name="SsoPanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock TextWrapping="Wrap" Text="Log in with your organization's identity provider. Your browser opens to finish, then comes back here." />
+                    <TextBox x:Name="SsoIdentifierBox" Header="SSO identifier" PlaceholderText="Empty: found from your e-mail address" KeyDown="OnSsoIdentifierKeyDown" />
+                    <Button x:Name="SsoContinueButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnSsoContinue">
+                        <TextBlock Text="Continue in the browser" />
+                    </Button>
+                    <StackPanel x:Name="SsoWaiting" Spacing="10" Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <ProgressRing x:Name="SsoRing" IsActive="False" Width="20" Height="20" />
+                            <TextBlock Text="Waiting for you to finish in your browser…" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <HyperlinkButton Content="Open the login page again" Click="OnSsoReopen" Padding="0" />
+                    </StackPanel>
+                    <HyperlinkButton Content="Log in with the master password instead" Click="OnUsePassword" Padding="0" />
+                </StackPanel>
+
+                <!-- Single sign-on, new member: choose a master password -->
+                <StackPanel x:Name="SetPasswordPanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock TextWrapping="Wrap" Text="Choose a master password. It encrypts your vault, and nobody (your organization included) can recover it if you forget it." />
+                    <TextBlock x:Name="PolicyText" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <controls:SecureInputBox x:Name="NewPassword" Header="Master password" />
+                    <controls:SecureInputBox x:Name="ConfirmPassword" Header="Confirm master password" Submitted="OnSetPasswordSubmitted" />
+                    <TextBox x:Name="HintBox" Header="Master password hint (optional)" MaxLength="50" />
+                    <Button x:Name="SetPasswordButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnSetPassword">
+                        <TextBlock Text="Set master password" />
+                    </Button>
+                </StackPanel>
+
+                <!-- Single sign-on, trusted devices: this device isn't trusted yet -->
+                <StackPanel x:Name="DeviceTrustPanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock TextWrapping="Wrap" Text="Your organization uses trusted devices, and this device isn't trusted yet. Choose how to unlock your vault this time." />
+                    <CheckBox x:Name="TrustDeviceBox" Content="Remember this device (unlock without asking next time)" IsChecked="True" />
+                    <Button x:Name="TrustOtherDeviceButton" HorizontalAlignment="Stretch" Click="OnTrustOtherDevice">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE8EA;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Approve from your other device" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="TrustAdminButton" HorizontalAlignment="Stretch" Click="OnTrustAdmin">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE716;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Request admin approval" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="TrustPasswordButton" HorizontalAlignment="Stretch" Click="OnTrustPassword">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE72E;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Use the master password" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Single sign-on, Key Connector: confirm the organization's server -->
+                <StackPanel x:Name="KeyConnectorPanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock TextWrapping="Wrap" Text="Your organization keeps your vault's key on its own Key Connector server. Continue only if you recognize its address:" />
+                    <TextBlock x:Name="KeyConnectorHost" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                    <Button x:Name="KeyConnectorButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnConfirmKeyConnector">
+                        <TextBlock Text="Continue" />
+                    </Button>
+                </StackPanel>
+
+                <!-- Log in with device, or trusted devices: waiting for another device or an admin to approve -->
+                <StackPanel x:Name="ApprovalPanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock x:Name="ApprovalText" TextWrapping="Wrap" />
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="Fingerprint phrase" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                        <TextBlock x:Name="ApprovalFingerprint" AutomationProperties.AutomationId="ApprovalFingerprint" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                        <TextBlock Text="Approve only if the other device shows the same phrase." Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <ProgressRing x:Name="ApprovalRing" IsActive="False" Width="20" Height="20" />
+                        <TextBlock Text="Waiting for approval…" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <HyperlinkButton x:Name="ResendLink" Content="Send the request again" Click="OnResendRequest" Padding="0" />
+                    <HyperlinkButton Content="Log in with the master password instead" Click="OnUsePassword" Padding="0" />
+                </StackPanel>
+
+                <!-- Step 2: two-step login -->
+                <StackPanel x:Name="TwoFactorPanel" Spacing="14" Visibility="Collapsed">
+                    <ComboBox x:Name="ProviderBox" Header="Two-step login method" HorizontalAlignment="Stretch" SelectionChanged="OnProviderChanged" />
+                    <TextBlock x:Name="ProviderHelp" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Button x:Name="DuoButton" HorizontalAlignment="Stretch" Click="OnOpenDuo" Visibility="Collapsed">
+                        <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                            <FontIcon Glyph="&#xE8A7;" Style="{StaticResource IconLabelGlyphStyle}" />
+                            <TextBlock Text="Open Duo in your browser" Style="{StaticResource IconLabelTextStyle}" />
+                        </StackPanel>
+                    </Button>
+                    <TextBox x:Name="CodeBox" Header="Code" KeyDown="OnCodeKeyDown" />
+                    <HyperlinkButton x:Name="SendEmailLink" Content="Send the code again" Click="OnSendEmail" Visibility="Collapsed" />
+                    <CheckBox x:Name="RememberBox" Content="Remember this device (no code for 30 days)" />
+                    <Button x:Name="ContinueButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnContinue">
+                        <TextBlock Text="Continue" />
+                    </Button>
+                </StackPanel>
+
+                <!-- Step 3: new-device verification -->
+                <StackPanel x:Name="NewDevicePanel" Spacing="14" Visibility="Collapsed">
+                    <TextBlock x:Name="NewDeviceText" TextWrapping="Wrap" />
+                    <TextBox x:Name="DeviceCodeBox" Header="Verification code" KeyDown="OnDeviceCodeKeyDown" />
+                    <HyperlinkButton Content="Send a new code" Click="OnResendDeviceCode" />
+                    <Button x:Name="VerifyButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnVerifyDevice">
+                        <TextBlock Text="Continue" />
+                    </Button>
+                </StackPanel>
+
+                <ProgressBar x:Name="Busy" IsIndeterminate="True" Visibility="Collapsed" />
+                <InfoBar x:Name="Error" Severity="Error" IsClosable="False" />
+                <InfoBar x:Name="Notice" Severity="Informational" IsClosable="True" />
+                <HyperlinkButton x:Name="CancelLink" Content="Cancel" HorizontalAlignment="Center" Click="OnCancel" />
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</Page>

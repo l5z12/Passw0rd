@@ -1,0 +1,139 @@
+// FlaUI lookups return nullable elements; a missing element fails the test with a NullReferenceException
+// at the exact step, which is the desired outcome here.
+#nullable disable warnings
+
+using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
+using FlaUI.Core.Tools;
+using Passw0rd.Core;
+using Passw0rd.Core.Protocol;
+
+namespace Passw0rd.UITests;
+
+[Trait("Category", "UI")]
+// One collection: the app is single-instance, so UI tests must not run at the same time.
+[Collection("App")]
+public sealed class VaultUiTests : AppSession
+{
+    private const string MasterPassword = "ui-test master password 1";
+    private const string ItemPassword = "Ui-Test-Item-Pa55!";
+
+    /// <summary>Creates a vault with one item through the core, outside the app.</summary>
+    private static string CreateFixtureVault(string dir)
+    {
+        var path = Path.Combine(dir, "UiTest.pw0vault");
+        using var core = CoreClient.Initialize(new InitConfig { DataDir = Path.Combine(dir, "fixture-core"), AppVersion = "uitest" });
+        using var pw = new SecureInputBuffer();
+        foreach (var c in MasterPassword)
+            pw.Append(c);
+        var created = core.CreateLocalVaultAsync(path, "UI test vault", pw).GetAwaiter().GetResult();
+        core.SaveItemAsync(created.Vault.Id, new Item
+        {
+            Name = "Existing note",
+            Notes = "Created by the UI test fixture.",
+            SecureNote = new SecureNote(),
+        }, keepBlankSecrets: false).GetAwaiter().GetResult();
+        core.CloseVaultAsync(created.Vault.Id).GetAwaiter().GetResult();
+        return path;
+    }
+
+    [Fact]
+    public void Unlock_create_copy_reveal_and_lock() => Run(Scenario);
+
+    private void Scenario()
+    {
+        var vaultPath = CreateFixtureVault(Root);
+        var dataDir = Path.Combine(Root, "app-data");
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(dataDir, "settings.json"),
+            $$"""{ "RecentVaults": [ {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}} ], "LastVaultPath": {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}}, "AutoLockMinutes": 0, "ClipboardClearSeconds": 0 }""");
+
+        var window = Launch(dataDir);
+        var cf = Cf;
+
+        // Unlock page: the master password goes in through UI Automation's ValuePattern.
+        var secret = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock box");
+        Shot("01-unlock");
+        // Set right before submitting: keys typed into this window meanwhile would add to it.
+        secret.Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+
+        // Shell with the fixture item.
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "the vault shell", 30);
+        Wait(() => window.FindFirstDescendant(cf.ByName("Existing note")), "the fixture item");
+        Shot("02-unlocked");
+
+        // New login through the editor.
+        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("NewButton")), "Login").AsMenuItem().Invoke();
+        var name = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("NameBox")), "the name box");
+        name.Patterns.Value.Pattern.SetValue("Example account");
+        window.FindFirstDescendant(cf.ByName("Username").And(cf.ByControlType(ControlType.Edit))).Patterns.Value.Pattern.SetValue("alice@example.com");
+        window.FindFirstDescendant(cf.ByName("Password").And(cf.ByControlType(ControlType.Edit))).Patterns.Value.Pattern.SetValue(ItemPassword);
+        window.FindFirstDescendant(cf.ByName("Website").And(cf.ByControlType(ControlType.Edit))).Patterns.Value.Pattern.SetValue("example.com");
+        Shot("03-editor");
+        window.FindFirstDescendant(cf.ByName("Save").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+
+        // Detail view of the saved item.
+        var copy = Wait(() => window.FindFirstDescendant(cf.ByName("Copy Password")), "the saved item's detail view");
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("https://example.com")));
+        Shot("04-detail");
+
+        // Copy: the core writes the clipboard directly.
+        var previous = TextClipboard.Read();
+        try
+        {
+            copy.AsButton().Invoke();
+            var copied = Retry.WhileNull(() => TextClipboard.Read() == ItemPassword ? "ok" : null, TimeSpan.FromSeconds(5)).Result;
+            Assert.Equal("ok", copied);
+        }
+        finally
+        {
+            TextClipboard.Write(previous);
+        }
+
+        // Reveal shows the value; it is masked otherwise.
+        Assert.Null(window.FindFirstDescendant(cf.ByName(ItemPassword)));
+        window.FindFirstDescendant(cf.ByName("Show Password")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByName(ItemPassword)), "the revealed password");
+        Shot("05-revealed");
+
+        // Generator page renders and produces a value.
+        var generator = window.FindFirstDescendant(cf.ByName("Generator").And(cf.ByControlType(ControlType.ListItem)));
+        if (generator.Patterns.Invoke.IsSupported)
+            generator.Patterns.Invoke.Pattern.Invoke();
+        else
+            generator.Patterns.SelectionItem.Pattern.Select();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Very strong · 123 bits")), "a generated password", 10);
+        Shot("06-generator");
+
+        // Settings and About render.
+        Select(window.FindFirstDescendant(cf.ByName("Settings").And(cf.ByControlType(ControlType.ListItem))));
+        Wait(() => window.FindFirstDescendant(cf.ByName("Lock when minimized")), "the settings page");
+        Shot("07-settings");
+        // About opens from Settings, and Back returns there.
+        Wait(() => window.FindFirstDescendant(cf.ByName("About Passw0rd").And(cf.ByControlType(ControlType.Button))), "the About card").AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByName("aws-lc-rs, RustCrypto argon2")), "the about page");
+        Shot("08-about");
+        Wait(() => window.FindFirstDescendant(cf.ByName("Back to Settings").And(cf.ByControlType(ControlType.Button))), "About's back button").AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Lock when minimized")), "the settings page again");
+
+        // Lock: back to the unlock page, revealed value gone.
+        window.FindFirstDescendant(cf.ByName("Lock")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock page after locking");
+        Assert.Null(window.FindFirstDescendant(cf.ByName(ItemPassword)));
+        Shot("09-locked");
+
+        // Auto-lock trigger: with "lock when minimized" on, minimizing locks the vault.
+        window.FindFirstDescendant(cf.ByAutomationId("Secret")).Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "the vault shell after unlocking again", 30);
+        Select(window.FindFirstDescendant(cf.ByName("Settings").And(cf.ByControlType(ControlType.ListItem))));
+        var minimizeToggle = Wait(() => window.FindFirstDescendant(cf.ByName("Lock when minimized").And(cf.ByControlType(ControlType.Button))), "the minimize toggle");
+        minimizeToggle.Patterns.Toggle.Pattern.Toggle();
+        // The setting applies once its save (protected settings, signed when Hello is set up) is done.
+        Thread.Sleep(1500);
+        window.Patterns.Window.Pattern.SetWindowVisualState(WindowVisualState.Minimized);
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "auto-lock on minimize");
+        // Not restored: restoring would activate the window and take the keyboard from the user.
+    }
+}

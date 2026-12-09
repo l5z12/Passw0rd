@@ -1,0 +1,84 @@
+/* The suggestions under a login field: a Windows 11 flyout (WinUI MenuFlyout / AutoSuggestBox
+   list). The frame around it (shadow and rounded corners) is drawn by the content script.
+   SPDX-License-Identifier: GPL-3.0-only */
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+body { font-size: 14px; }
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--flyout-stroke);
+  border-radius: var(--radius-overlay);
+  background: var(--flyout);
+}
+
+.notice {
+  flex: none;
+  padding: 8px 12px 4px;
+  color: var(--text-2);
+}
+.notice.error { color: var(--critical); }
+
+.rows {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.row {
+  min-height: 48px;
+  padding: 4px 8px 4px 10px;
+  gap: 10px;
+}
+.row:hover { background: var(--subtle-hover); }
+.row.inert { cursor: default; }
+.row.inert:hover { background: transparent; }
+
+.row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  font-size: 16px;
+  color: var(--text-2);
+}
+.row-icon.accent {
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: 14px;
+}
+
+.row-text { flex: 1; min-width: 0; display: grid; }
+.row-text .line1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-text .line2 { overflow: hidden; color: var(--text-2); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.row-text .line2.password-text { color: var(--text); font-size: 13px; }
+
+.row .trail { flex: none; display: flex; align-items: center; gap: 2px; color: var(--text-2); }
+.row .trail .tag { max-width: 110px; }
+.row .trail .glyph { font-size: 14px; }
+/* View in Passw0rd: on the row under the pointer or picked with the arrow keys. */
+.row .trail .row-view { display: none; }
+.row:hover .trail .row-view, .row.selected .trail .row-view { display: inline-grid; }
+
+.row[aria-disabled="true"] .line1 { color: var(--text-disabled); }
+
+.footer {
+  flex: none;
+  padding: 4px;
+  border-top: 1px solid var(--divider);
+}
+.footer-row { min-height: 36px; }
+.footer-row .brand { flex: none; opacity: 0.9; }
+
+.busy .row { pointer-events: none; }

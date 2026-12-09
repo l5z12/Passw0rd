@@ -1,0 +1,23 @@
+[package]
+name = "passw0rd-vault"
+description = "Passw0rd local vaults: the .pw0vault format, vault sessions, item operations and merge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+passw0rd-crypto.workspace = true
+passw0rd-proto.workspace = true
+passw0rd-secmem.workspace = true
+passw0rd-tools.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

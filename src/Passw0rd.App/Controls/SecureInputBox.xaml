@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Passw0rd.App.Controls.SecureInputBox"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="True"
+    UseSystemFocusVisuals="False">
+
+    <StackPanel Spacing="8">
+        <TextBlock x:Name="HeaderText" Visibility="Collapsed" />
+        <Grid
+            x:Name="Frame"
+            MinHeight="32"
+            CornerRadius="{ThemeResource ControlCornerRadius}"
+            Background="{ThemeResource TextControlBackground}"
+            BorderBrush="{ThemeResource TextControlBorderBrush}"
+            BorderThickness="{ThemeResource TextControlBorderThemeThickness}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                x:Name="Placeholder"
+                Margin="11,5,8,6"
+                VerticalAlignment="Center"
+                Foreground="{ThemeResource TextControlPlaceholderForeground}" />
+            <TextBlock
+                x:Name="Bullets"
+                Margin="11,5,8,6"
+                VerticalAlignment="Center"
+                CharacterSpacing="80"
+                TextTrimming="None"
+                TextWrapping="NoWrap" />
+            <FontIcon
+                x:Name="CapsLockIcon"
+                Grid.Column="1"
+                Margin="0,0,10,0"
+                FontSize="14"
+                Glyph="&#xE84A;"
+                Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                Visibility="Collapsed"
+                ToolTipService.ToolTip="Caps Lock is on" />
+        </Grid>
+    </StackPanel>
+</UserControl>

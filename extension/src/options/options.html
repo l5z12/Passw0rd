@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Passw0rd settings</title>
+  <link rel="stylesheet" href="../styles/fluent.css">
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="page-body">
+    <header class="page-header">
+      <img src="../icons/icon-48.png" alt="" width="32" height="32">
+      <div>
+        <h1 class="title">Passw0rd</h1>
+        <p class="secondary">Fills logins from the Passw0rd desktop app. This extension keeps no passwords of its own.</p>
+      </div>
+    </header>
+
+    <h2 class="section-header">Connection</h2>
+    <div class="settings-group">
+      <div id="connection" class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xEA86;</span>
+        <div class="header">
+          <div id="connection-title">Checking Passw0rd…</div>
+          <div id="connection-detail" class="description"></div>
+        </div>
+        <div id="connection-actions" class="content"></div>
+      </div>
+      <div id="pair-card" class="card settings-card nested" hidden>
+        <span class="glyph" aria-hidden="true">&#xE71B;</span>
+        <div class="header">
+          <div>Pairing code</div>
+          <div class="description">Passw0rd shows a code when you pair. Approve only if it matches.</div>
+        </div>
+        <div class="content"><span id="pair-code" class="code mono"></span></div>
+      </div>
+      <div id="site-access" class="card settings-card" hidden>
+        <span class="glyph" aria-hidden="true">&#xE774;</span>
+        <div class="header">
+          <div>Access to websites</div>
+          <div class="description">Needed for suggestions under login fields. Passw0rd only looks for login fields; it reads nothing else.</div>
+        </div>
+        <div class="content"><button id="grant-sites" type="button" class="btn accent">Allow</button></div>
+      </div>
+    </div>
+
+    <h2 class="section-header">Autofill</h2>
+    <div class="settings-group">
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE8FD;</span>
+        <div class="header">
+          <div>Suggestions in login fields</div>
+          <div class="description">Your logins for the site, under the username, password and verification code fields. Choose with the arrow keys and Enter, or click.</div>
+        </div>
+        <div class="content">
+          <select id="inline-menu" class="combo" aria-label="Suggestions in login fields">
+            <option value="focus">When I select a field</option>
+            <option value="click">When I click a field or press Down</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+      </div>
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE8EC;</span>
+        <div class="header">
+          <div>Number of logins on the toolbar button</div>
+          <div class="description">How many logins Passw0rd has for the page you're on.</div>
+        </div>
+        <div class="content">
+          <label class="toggle"><span class="state">On</span><input id="badge" type="checkbox" role="switch" aria-label="Number of logins on the toolbar button"></label>
+        </div>
+      </div>
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE712;</span>
+        <div class="header">
+          <div>Passw0rd in the right-click menu</div>
+          <div class="description">Fill a login, suggest a strong password, or open Passw0rd from a page's right-click menu.</div>
+        </div>
+        <div class="content">
+          <label class="toggle"><span class="state">On</span><input id="context-menu" type="checkbox" role="switch" aria-label="Passw0rd in the right-click menu"></label>
+        </div>
+      </div>
+    </div>
+
+    <h2 class="section-header">Browser</h2>
+    <div class="settings-group">
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xEA18;</span>
+        <div class="header">
+          <div id="privacy-title">Use only Passw0rd for passwords</div>
+          <div id="privacy-detail" class="description">Turns off the browser's own offer to save passwords, so it doesn't compete with Passw0rd. Turning this off again gives the setting back to the browser.</div>
+        </div>
+        <div class="content">
+          <label class="toggle"><span class="state">Off</span><input id="privacy" type="checkbox" role="switch" aria-label="Use only Passw0rd for passwords"></label>
+        </div>
+      </div>
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE765;</span>
+        <div class="header">
+          <div>Keyboard shortcuts</div>
+          <div id="shortcuts" class="description shortcuts"></div>
+        </div>
+        <div class="content"><button id="change-shortcuts" type="button" class="btn">Change</button></div>
+      </div>
+    </div>
+
+    <h2 class="section-header">About</h2>
+    <div class="settings-group">
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE946;</span>
+        <div class="header">
+          <div>Passw0rd for <span id="browser-name">this browser</span></div>
+          <div id="version" class="description"></div>
+        </div>
+      </div>
+      <div class="card settings-card">
+        <span class="glyph" aria-hidden="true">&#xE72E;</span>
+        <div class="header">
+          <div>How it stays safe</div>
+          <div class="description">Every request goes to the Passw0rd app over an encrypted, paired connection, and the app decides what to answer: only logins saved for the site you're on are filled. Suggestions are drawn by the extension where the page can't read or click them. GNU GPL 3.0.</div>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

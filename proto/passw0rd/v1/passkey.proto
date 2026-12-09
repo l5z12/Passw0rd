@@ -1,0 +1,128 @@
+// Passw0rd as a passkey provider for Windows 11: browsers ask Windows, Windows asks Passw0rd.
+//
+// One request from Windows runs as: PasskeyBegin (the core checks Windows' signature and decodes
+// it) -> the app shows what it asks for, the user unlocks vaults (PasskeyChoices again) and
+// chooses -> PasskeyVerifyUser (Windows Hello) when the site wants the user verified and no
+// vault was unlocked meanwhile -> PasskeyFinish (the encoded answer for Windows) or
+// PasskeyCancel.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+enum PasskeyOperation {
+  PASSKEY_OPERATION_UNSPECIFIED = 0;
+  // Save a new passkey (CTAP authenticatorMakeCredential).
+  PASSKEY_OPERATION_CREATE = 1;
+  // Sign in with a passkey (CTAP authenticatorGetAssertion).
+  PASSKEY_OPERATION_SIGN_IN = 2;
+}
+
+// Windows' request, as the plugin COM call received it.
+message PasskeyBeginRequest {
+  PasskeyOperation operation = 1;
+  bytes encoded_request = 2;
+  bytes request_signature = 3;
+  // The request's transaction GUID ("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx").
+  string transaction_id = 4;
+}
+
+// The choices again (after the user unlocked a vault).
+message PasskeyChoicesRequest {
+  string request_id = 1;
+}
+
+// Verifies the user with Windows Hello for the request, in a prompt over `hwnd`.
+message PasskeyVerifyUserRequest {
+  string request_id = 1;
+  uint64 hwnd = 2;
+}
+
+message PasskeyFinishRequest {
+  string request_id = 1;
+  string vault_id = 2;
+  // Sign in: the item holding the passkey. Create: the login to add it to (empty: a new login).
+  string item_id = 3;
+}
+
+message PasskeyCancelRequest {
+  string request_id = 1;
+}
+
+// What a request asks for, and what the unlocked vaults have for it.
+message PasskeyRequest {
+  string request_id = 1;
+  PasskeyOperation operation = 2;
+  string rp_id = 3;
+  string rp_name = 4;
+  // Create: the account the passkey is for.
+  string user_name = 5;
+  string user_display_name = 6;
+  // The site asks to verify the user (Windows Hello or a vault's unlock secret).
+  bool user_verification = 7;
+  // The user was verified for this request already (Windows Hello, or a vault unlocked since it
+  // began).
+  bool user_verified = 8;
+  // Sign in: the passkeys for the site. Create: the logins for the site it can be added to.
+  repeated PasskeyChoice choices = 9;
+  // Create: an unlocked vault holds a passkey the site excludes (the user has one already).
+  PasskeyChoice excluded = 10;
+  // Vaults that are locked (they may hold more choices).
+  uint32 locked_vaults = 11;
+}
+
+message PasskeyChoice {
+  string vault_id = 1;
+  string vault_name = 2;
+  string item_id = 3;
+  string item_name = 4;
+  string user_name = 5;
+  // Create: this login has a passkey already; the new one replaces it.
+  bool has_passkey = 6;
+}
+
+// The answer for Windows (CTAP2 response bytes).
+message PasskeyResponse {
+  bytes encoded_response = 1;
+}
+
+message PasskeyProviderStatusRequest {}
+
+// Registers Passw0rd with Windows (or removes it).
+message PasskeyProviderRegisterRequest {
+  bool register = 1;
+  // SVG logos, base64-encoded.
+  string light_logo = 2;
+  string dark_logo = 3;
+}
+
+message PasskeyProviderStatus {
+  // This Windows has the passkey provider API.
+  bool available = 1;
+  // Passw0rd is registered with Windows.
+  bool registered = 2;
+  // The user turned Passw0rd on in Windows' passkey settings.
+  bool enabled = 3;
+}
+
+// Updates the passkeys Windows lists for autofill (names and IDs, no keys). Without `enabled`,
+// the list is emptied.
+message PasskeyAutofillRequest {
+  bool enabled = 1;
+}
+
+// The autofill list as stored between runs (DPAPI-sealed in the data folder).
+message PasskeyIndex {
+  repeated PasskeyIndexEntry entries = 1;
+}
+
+message PasskeyIndexEntry {
+  string vault_id = 1;
+  bytes credential_id = 2;
+  string rp_id = 3;
+  string rp_name = 4;
+  bytes user_id = 5;
+  string user_name = 6;
+  string user_display_name = 7;
+}

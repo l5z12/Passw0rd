@@ -1,0 +1,106 @@
+{
+  "manifest_version": 3,
+  "name": "Passw0rd",
+  "version": "0.1.0",
+  "description": "Fill logins from the Passw0rd desktop app: suggestions in login fields, the right-click menu and the toolbar.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "passw0rd@passw0rd.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "scripting",
+    "activeTab",
+    "menus",
+    "notifications",
+    "webNavigation"
+  ],
+  "optional_permissions": [
+    "privacy"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "scripts": [
+      "background/background.js"
+    ],
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Passw0rd",
+    "default_icon": {
+      "16": "icons/icon-24.png",
+      "32": "icons/icon-48.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-256.png"
+    }
+  },
+  "sidebar_action": {
+    "default_panel": "popup/panel.html",
+    "default_title": "Passw0rd",
+    "default_icon": "icons/icon-48.png",
+    "open_at_install": false
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon-24.png",
+    "32": "icons/icon-48.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-256.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/classify.js",
+        "content/autofill.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "menu/menu.html",
+        "icons/icon-48.png"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ],
+  "commands": {
+    "fill-login": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L"
+      },
+      "description": "Fill the login for the selected field, or show the suggestions"
+    },
+    "generate-password": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+9"
+      },
+      "description": "Suggest a strong password for the selected field"
+    },
+    "_execute_action": {
+      "description": "Open Passw0rd"
+    },
+    "_execute_sidebar_action": {
+      "description": "Open the Passw0rd sidebar"
+    }
+  }
+}

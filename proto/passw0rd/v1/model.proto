@@ -1,0 +1,268 @@
+// Unified vault data model. It is the FFI shape *and* the encrypted body of .pw0vault files, so it
+// follows protobuf evolution rules strictly: append-only field numbers, never reuse, never retype.
+//
+// The model is a superset of the Bitwarden cipher model; data only KeePass files carry (custom
+// icons, auto-type, tags, ...) is kept losslessly in `extensions`.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+enum ItemType {
+  ITEM_TYPE_UNSPECIFIED = 0;
+  ITEM_TYPE_LOGIN = 1;
+  ITEM_TYPE_SECURE_NOTE = 2;
+  ITEM_TYPE_CARD = 3;
+  ITEM_TYPE_IDENTITY = 4;
+  ITEM_TYPE_SSH_KEY = 5;
+  ITEM_TYPE_BANK_ACCOUNT = 6;
+  ITEM_TYPE_DRIVERS_LICENSE = 7;
+  ITEM_TYPE_PASSPORT = 8;
+}
+
+enum UriMatch {
+  URI_MATCH_DEFAULT = 0;
+  URI_MATCH_DOMAIN = 1;
+  URI_MATCH_HOST = 2;
+  URI_MATCH_STARTS_WITH = 3;
+  URI_MATCH_EXACT = 4;
+  URI_MATCH_REGEX = 5;
+  URI_MATCH_NEVER = 6;
+}
+
+enum CustomFieldType {
+  CUSTOM_FIELD_TYPE_TEXT = 0;
+  CUSTOM_FIELD_TYPE_HIDDEN = 1;
+  CUSTOM_FIELD_TYPE_BOOLEAN = 2;
+  CUSTOM_FIELD_TYPE_LINKED = 3;
+}
+
+enum Reprompt {
+  REPROMPT_NONE = 0;
+  REPROMPT_PASSWORD = 1;
+}
+
+message LoginUri {
+  string uri = 1;
+  UriMatch match = 2;
+}
+
+// A passkey (Bitwarden's fido2Credentials shape). key_value is the PKCS#8 private key, base64url.
+message Fido2Credential {
+  string credential_id = 1;
+  string key_type = 2;
+  string key_algorithm = 3;
+  string key_curve = 4;
+  string key_value = 5;
+  string rp_id = 6;
+  string user_handle = 7;
+  string user_name = 8;
+  uint32 counter = 9;
+  string rp_name = 10;
+  string user_display_name = 11;
+  bool discoverable = 12;
+  int64 creation_date = 13;
+}
+
+message Login {
+  string username = 1;
+  string password = 2;
+  int64 password_revision_date = 3;
+  // otpauth:// URI, steam://SECRET, or a bare base32 secret.
+  string totp = 4;
+  repeated LoginUri uris = 5;
+  repeated Fido2Credential fido2_credentials = 6;
+  bool autofill_on_page_load = 7;
+}
+
+message SecureNote {}
+
+message Card {
+  string cardholder_name = 1;
+  string brand = 2;
+  string number = 3;
+  string exp_month = 4;
+  string exp_year = 5;
+  string code = 6;
+}
+
+message Identity {
+  string title = 1;
+  string first_name = 2;
+  string middle_name = 3;
+  string last_name = 4;
+  string address1 = 5;
+  string address2 = 6;
+  string address3 = 7;
+  string city = 8;
+  string state = 9;
+  string postal_code = 10;
+  string country = 11;
+  string company = 12;
+  string email = 13;
+  string phone = 14;
+  string ssn = 15;
+  string username = 16;
+  string passport_number = 17;
+  string license_number = 18;
+}
+
+message SshKey {
+  string private_key = 1;
+  string public_key = 2;
+  string fingerprint = 3;
+}
+
+// Bitwarden "bank account" item.
+message BankAccount {
+  string bank_name = 1;
+  string name_on_account = 2;
+  string account_type = 3;
+  string account_number = 4;
+  string routing_number = 5;
+  string branch_number = 6;
+  string pin = 7;
+  string swift_code = 8;
+  string iban = 9;
+  string bank_contact_phone = 10;
+}
+
+// Bitwarden "driver's license" item. Dates are free text, as Bitwarden stores them.
+message DriversLicense {
+  string first_name = 1;
+  string middle_name = 2;
+  string last_name = 3;
+  string date_of_birth = 4;
+  string license_number = 5;
+  string issuing_country = 6;
+  string issuing_state = 7;
+  string issue_date = 8;
+  string issuing_authority = 9;
+  string expiration_date = 10;
+  string license_class = 11;
+}
+
+// Bitwarden "passport" item.
+message Passport {
+  string surname = 1;
+  string given_name = 2;
+  string date_of_birth = 3;
+  string sex = 4;
+  string birth_place = 5;
+  string nationality = 6;
+  string passport_number = 7;
+  string passport_type = 8;
+  string issuing_country = 9;
+  string issuing_authority = 10;
+  string issue_date = 11;
+  string expiration_date = 12;
+  string national_identification_number = 13;
+}
+
+message CustomField {
+  string name = 1;
+  string value = 2;
+  CustomFieldType type = 3;
+  // For CUSTOM_FIELD_TYPE_LINKED: Bitwarden's linked-id (e.g. 100 = login username).
+  uint32 linked_id = 4;
+}
+
+message PasswordHistoryEntry {
+  string password = 1;
+  int64 last_used_date = 2;
+}
+
+message Attachment {
+  string id = 1;
+  string file_name = 2;
+  uint64 size = 3;
+  // Local vaults store the content inline.
+  bytes data = 4;
+}
+
+// Timestamps are Unix epoch milliseconds (UTC). 0 means "not set".
+message Item {
+  string id = 1;
+  string name = 2;
+  string notes = 3;
+  bool favorite = 4;
+  string folder_id = 5;
+  Reprompt reprompt = 6;
+  int64 creation_date = 7;
+  int64 revision_date = 8;
+  // Non-zero: in the trash since this time.
+  int64 deleted_date = 9;
+  oneof data {
+    Login login = 10;
+    SecureNote secure_note = 11;
+    Card card = 12;
+    Identity identity = 13;
+    SshKey ssh_key = 14;
+    BankAccount bank_account = 19;
+    DriversLicense drivers_license = 20;
+    Passport passport = 21;
+  }
+  repeated CustomField fields = 15;
+  repeated PasswordHistoryEntry password_history = 16;
+  repeated Attachment attachments = 17;
+  map<string, string> extensions = 18;
+  // Bitwarden accounts: owning organization (empty = the user's own vault) and the collections
+  // the item is in. Always empty in local vaults.
+  string organization_id = 22;
+  repeated string collection_ids = 23;
+  // Non-zero: archived since this time (hidden from the main list, still searchable).
+  int64 archived_date = 24;
+  // Non-zero: the item expires at this time (KeePass's expiry; Bitwarden has none).
+  int64 expiry_date = 25;
+}
+
+message Folder {
+  string id = 1;
+  // Nested folders use "/" separators ("Work/Servers"), as Bitwarden does.
+  string name = 2;
+  int64 revision_date = 3;
+}
+
+// A Bitwarden organization the account belongs to (FFI only; never stored in vault files).
+message Organization {
+  string id = 1;
+  string name = 2;
+  // Bitwarden OrganizationUserType: 0 owner, 1 admin, 2 user, 4 custom.
+  int32 role = 3;
+  bool enabled = 4;
+  bool use_totp = 5;
+}
+
+// A Bitwarden collection (FFI only). Nested collections use "/" separators in the name.
+message Collection {
+  string id = 1;
+  string organization_id = 2;
+  string name = 3;
+  bool read_only = 4;
+  bool hide_passwords = 5;
+  bool manage = 6;
+}
+
+enum TombstoneKind {
+  TOMBSTONE_KIND_UNSPECIFIED = 0;
+  TOMBSTONE_KIND_ITEM = 1;
+  TOMBSTONE_KIND_FOLDER = 2;
+}
+
+// Records a permanent deletion so a merge with an older copy does not resurrect the object.
+message Tombstone {
+  string id = 1;
+  int64 deleted_at = 2;
+  TombstoneKind kind = 3;
+}
+
+// The plaintext body of a .pw0vault file.
+message VaultDocument {
+  string name = 1;
+  int64 created = 2;
+  repeated Folder folders = 3;
+  repeated Item items = 4;
+  repeated Tombstone tombstones = 5;
+  map<string, string> extensions = 6;
+}

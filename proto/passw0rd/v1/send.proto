@@ -1,0 +1,143 @@
+// Bitwarden Send: text or a file shared through an end-to-end encrypted link.
+syntax = "proto3";
+
+package passw0rd.v1;
+
+option csharp_namespace = "Passw0rd.Core.Protocol";
+
+import "passw0rd/v1/vault.proto";
+
+enum SendType {
+  SEND_TYPE_TEXT = 0;
+  SEND_TYPE_FILE = 1;
+}
+
+// SECRET-FREE list entry. Dates are Unix milliseconds; 0 means "not set".
+message SendSummary {
+  string id = 1;
+  SendType type = 2;
+  string name = 3;
+  // File Sends: the file's name and size.
+  string file_name = 4;
+  int64 file_size = 5;
+  // The server deletes the Send after this date.
+  int64 deletion_date = 6;
+  // Recipients can no longer open it after this date.
+  int64 expiration_date = 7;
+  int64 revision_date = 8;
+  // 0 = unlimited.
+  int32 max_access_count = 9;
+  int32 access_count = 10;
+  bool disabled = 11;
+  bool has_password = 12;
+  bool hide_email = 13;
+}
+
+// SECRET-BEARING (the text of a text Send).
+message SendDetail {
+  SendSummary summary = 1;
+  string notes = 2;
+  string text = 3;
+  // Recipients see the text hidden until they choose to show it.
+  bool hide_text = 4;
+}
+
+// A new or changed Send. The type and the file of a file Send cannot change after creation.
+message SendDraft {
+  // Empty: create a new Send.
+  string id = 1;
+  SendType type = 2;
+  string name = 3;
+  string notes = 4;
+  string text = 5;
+  bool hide_text = 6;
+  // New file Sends: the file to share (read and encrypted by the core).
+  string file_path = 7;
+  int64 deletion_date = 8;
+  int64 expiration_date = 9;
+  int32 max_access_count = 10;
+  bool disabled = 11;
+  bool hide_email = 12;
+  // Sets or replaces the access password; unset keeps the current one.
+  SecureInputRef password = 13;
+}
+
+message ListSendsRequest {
+  string vault_id = 1;
+}
+
+// What the account's organization policies allow.
+message SendPolicy {
+  // Creating and editing Sends is turned off (existing ones can still be deleted).
+  bool disabled = 1;
+  // Sends may not hide the sender's e-mail address.
+  bool hide_email_disabled = 2;
+}
+
+message SendList {
+  repeated SendSummary sends = 1;
+  SendPolicy policy = 2;
+}
+
+message GetSendRequest {
+  string vault_id = 1;
+  string send_id = 2;
+}
+
+message SaveSendRequest {
+  string vault_id = 1;
+  SendDraft send = 2;
+}
+
+message SendSaved {
+  SendSummary send = 1;
+}
+
+message DeleteSendRequest {
+  string vault_id = 1;
+  string send_id = 2;
+}
+
+message RemoveSendPasswordRequest {
+  string vault_id = 1;
+  string send_id = 2;
+}
+
+// Copies the Send's link (it carries the key, so it never passes through the shell).
+message CopySendLinkRequest {
+  string vault_id = 1;
+  string send_id = 2;
+  uint64 hwnd = 3;
+  // 0 = never clear.
+  uint32 clear_after_seconds = 4;
+}
+
+// Opens a Send link someone shared. `password` only once the Send asked for one.
+message OpenSendLinkRequest {
+  string link = 1;
+  SecureInputRef password = 2;
+}
+
+// SECRET-BEARING (the shared text).
+message ReceivedSend {
+  // The Send is password protected and no (or a wrong) password was given; ask and retry.
+  bool password_required = 1;
+  bool wrong_password = 2;
+  // Refers to the opened Send for saving its file (kept in the core for a few minutes).
+  string receipt_id = 3;
+  SendType type = 4;
+  string name = 5;
+  string text = 6;
+  bool hide_text = 7;
+  string file_name = 8;
+  int64 file_size = 9;
+  int64 expiration_date = 10;
+  // The sender's e-mail address, unless they chose to hide it.
+  string creator = 11;
+}
+
+// Downloads, decrypts and saves the file of an opened file Send. Counts as one access.
+message SaveReceivedSendFileRequest {
+  string receipt_id = 1;
+  string path = 2;
+}

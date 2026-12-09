@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Passw0rd.App.Views.VaultSettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:toolkit="using:CommunityToolkit.WinUI.Controls"
+    xmlns:controls="using:Passw0rd.App.Controls">
+
+    <!--
+        The open vault's own settings: its Bitwarden account, or its file (a Passw0rd vault or a
+        KeePass database), how this device unlocks it, and moving items in and out. Passw0rd's own
+        settings are on SettingsPage. Text the code fills in is a named TextBlock inside Description.
+    -->
+    <ScrollViewer>
+        <StackPanel Padding="36,24,36,36" Spacing="6">
+            <TextBlock x:Name="PageTitle" Style="{StaticResource PageTitleStyle}" />
+
+            <!-- Bitwarden account -->
+            <StackPanel x:Name="AccountPanel" Spacing="6" Visibility="Collapsed">
+                <toolkit:SettingsCard>
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE77B;" /></toolkit:SettingsCard.HeaderIcon>
+                    <toolkit:SettingsCard.Header><TextBlock x:Name="AccountEmail" TextWrapping="Wrap" /></toolkit:SettingsCard.Header>
+                    <toolkit:SettingsCard.Description><TextBlock x:Name="AccountServer" /></toolkit:SettingsCard.Description>
+                    <Button Content="Log out…" Click="OnLogout" />
+                </toolkit:SettingsCard>
+                <toolkit:SettingsCard Header="Sync">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE895;" /></toolkit:SettingsCard.HeaderIcon>
+                    <toolkit:SettingsCard.Description><TextBlock x:Name="AccountSync" TextWrapping="Wrap" IsTextSelectionEnabled="True" /></toolkit:SettingsCard.Description>
+                    <Button x:Name="SyncNowButton" Content="Sync now" Click="OnSyncNow" />
+                </toolkit:SettingsCard>
+                <toolkit:SettingsCard
+                    Header="Fingerprint phrase"
+                    Description="Compare it with the phrase in the web vault or another device to make sure you are talking to the right server."
+                    ContentAlignment="Vertical"
+                    HorizontalContentAlignment="Left"
+                    controls:SettingsCardHelper.VerticalContentSpacing="True">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8EC;" /></toolkit:SettingsCard.HeaderIcon>
+                    <TextBlock x:Name="AccountFingerprint" FontFamily="Cascadia Mono, Consolas" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                </toolkit:SettingsCard>
+                <toolkit:SettingsCard Header="Approve login requests" Description="When you log in on another device with &quot;Log in with device&quot;, the request shows up here while the account is unlocked.">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8FB;" /></toolkit:SettingsCard.HeaderIcon>
+                    <ToggleSwitch x:Name="ApproveRequestsToggle" AutomationProperties.Name="Approve login requests" Toggled="OnApproveRequestsToggled" />
+                </toolkit:SettingsCard>
+                <toolkit:SettingsCard Header="Pending login requests" Description="Devices waiting for approval to log in to this account.">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE823;" /></toolkit:SettingsCard.HeaderIcon>
+                    <Button x:Name="CheckRequestsButton" Content="Check now" Click="OnCheckRequests" />
+                </toolkit:SettingsCard>
+                <InfoBar x:Name="WeakKdf" Severity="Warning" IsClosable="False" Title="Weak key derivation" Message="This account's encryption key settings are weaker than Bitwarden recommends. Raise them under Encryption key settings below." />
+
+                <TextBlock Text="Account security" Style="{StaticResource SectionHeaderStyle}" />
+                <StackPanel x:Name="AccountSecurityPanel" Spacing="6">
+                    <toolkit:SettingsCard Header="Master password" Description="Changing it logs out every session of the account.">
+                        <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
+                        <Button Content="Change…" Click="OnChangeAccountPassword" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard Header="Encryption key settings">
+                        <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE713;" /></toolkit:SettingsCard.HeaderIcon>
+                        <toolkit:SettingsCard.Description><TextBlock x:Name="AccountKdfDetail" /></toolkit:SettingsCard.Description>
+                        <Button Content="Change…" Click="OnChangeAccountKdf" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard Header="Log out everywhere" Description="Ends every session of the account on every device, this one too.">
+                        <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE748;" /></toolkit:SettingsCard.HeaderIcon>
+                        <Button Content="Log out everywhere…" Click="OnDeauthorizeSessions" />
+                    </toolkit:SettingsCard>
+                </StackPanel>
+                <TextBlock x:Name="NoMasterPasswordNote" Visibility="Collapsed" Text="This account has no master password (single sign-on with trusted devices or Key Connector), so its password and encryption settings are managed by your organization." Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                <toolkit:SettingsCard Header="In the web vault">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE774;" /></toolkit:SettingsCard.HeaderIcon>
+                    <!-- Links in a description get the card's small link style. -->
+                    <toolkit:SettingsCard.Description>
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Two-step login, emergency access and rotating the account encryption key are managed in the Bitwarden web vault." />
+                            <StackPanel Orientation="Horizontal" Spacing="16">
+                                <HyperlinkButton Content="Two-step login" Click="OnWebVaultTwoStep" />
+                                <HyperlinkButton Content="Emergency access" Click="OnWebVaultEmergency" />
+                                <HyperlinkButton Content="Key rotation" Click="OnWebVaultKeyRotation" />
+                            </StackPanel>
+                        </StackPanel>
+                    </toolkit:SettingsCard.Description>
+                </toolkit:SettingsCard>
+            </StackPanel>
+
+            <!-- Vault file (Passw0rd vault or KeePass database) -->
+            <toolkit:SettingsCard x:Name="RenameRow" Header="Name and location">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8B7;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="VaultPath" /></toolkit:SettingsCard.Description>
+                <Button Content="Rename…" Click="OnRename" />
+            </toolkit:SettingsCard>
+            <!-- The vault's own name is encrypted in the file: what to call it before it's unlocked. -->
+            <!-- As Windows' lock screen setting: the choice in the header, what it shows inside
+                 (the name, typed here for "Another name"). -->
+            <toolkit:SettingsExpander x:Name="LockedNameRow" Header="Name while locked">
+                <toolkit:SettingsExpander.HeaderIcon><FontIcon Glyph="&#xE72E;" /></toolkit:SettingsExpander.HeaderIcon>
+                <toolkit:SettingsExpander.Description><TextBlock x:Name="LockedNameDetail" TextWrapping="Wrap" /></toolkit:SettingsExpander.Description>
+                <ComboBox x:Name="LockedNameKind" MinWidth="150" SelectionChanged="OnLockedNameKindChanged" AutomationProperties.Name="What to show while locked">
+                    <ComboBoxItem Content="File name" />
+                    <ComboBoxItem Content="Its name" />
+                    <ComboBoxItem Content="Another name" />
+                </ComboBox>
+                <toolkit:SettingsExpander.Items>
+                    <toolkit:SettingsCard Header="Shown as">
+                        <Grid>
+                            <TextBlock x:Name="LockedNamePreview" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="320" />
+                            <TextBox
+                                x:Name="LockedNameBox"
+                                MinWidth="260"
+                                PlaceholderText="Type the name to show"
+                                Visibility="Collapsed"
+                                TextChanged="OnLockedNameTyped"
+                                AutomationProperties.Name="Name while locked" />
+                        </Grid>
+                    </toolkit:SettingsCard>
+                </toolkit:SettingsExpander.Items>
+            </toolkit:SettingsExpander>
+            <toolkit:SettingsCard x:Name="PasswordRow" Header="Master password" Description="Protects the vault file everywhere it is copied.">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
+                <Button Content="Change…" Click="OnChangePassword" />
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard x:Name="KeePassKeyRow" Header="Key file and YubiKey" Visibility="Collapsed">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8E5;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="KeePassKeyDetail" /></toolkit:SettingsCard.Description>
+                <Button Content="Change…" Click="OnChangeKeePassKey" />
+            </toolkit:SettingsCard>
+            <!-- KeePassXC's "Encryption Settings": decryption time, or cipher and KDF by hand. -->
+            <toolkit:SettingsCard x:Name="KeePassEncryptionRow" Header="Encryption settings" Visibility="Collapsed">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE713;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="KeePassEncryptionDetail" TextWrapping="Wrap" /></toolkit:SettingsCard.Description>
+                <Button x:Name="KeePassEncryptionButton" Content="Change…" Click="OnChangeKeePassEncryption" />
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard x:Name="VaultKeysRow" Header="Security keys" Visibility="Collapsed">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8A6;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="VaultKeysDetail" /></toolkit:SettingsCard.Description>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <DropDownButton x:Name="RemoveVaultKeyButton" Content="Remove">
+                        <DropDownButton.Flyout>
+                            <MenuFlyout x:Name="RemoveVaultKeyMenu" Placement="Bottom" />
+                        </DropDownButton.Flyout>
+                    </DropDownButton>
+                    <Button Content="Add…" Click="OnAddVaultKey" />
+                </StackPanel>
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard
+                x:Name="DeviceBindingRow"
+                Header="Open this vault only on this PC"
+                Description="The master password then opens the file only together with a secret this PC's security chip (TPM) keeps, so a copy of the file (a backup, a synced folder) can't be guessed offline. Elsewhere, or if the TPM is reset, only the recovery key opens it."
+                Visibility="Collapsed">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE7F8;" /></toolkit:SettingsCard.HeaderIcon>
+                <ToggleSwitch x:Name="DeviceBindingToggle" AutomationProperties.Name="Open this vault only on this PC" Toggled="OnDeviceBindingToggled" />
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard x:Name="RecoveryRow" Header="Recovery key" Description="Creating a new one makes the old key stop working.">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE777;" /></toolkit:SettingsCard.HeaderIcon>
+                <Button Content="Create new…" Click="OnNewRecoveryKey" />
+            </toolkit:SettingsCard>
+
+            <TextBlock Text="Unlock on this device" Style="{StaticResource SectionHeaderStyle}" />
+            <toolkit:SettingsCard Header="Unlock with Windows Hello">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE928;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="HelloDetail" Text="Face, fingerprint or Windows PIN, on this device only." /></toolkit:SettingsCard.Description>
+                <ToggleSwitch x:Name="HelloToggle" AutomationProperties.Name="Unlock with Windows Hello" Toggled="OnHelloToggled" />
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard Header="Unlock with a PIN">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE75F;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="PinDetail" Text="On this device only. Turned off after 5 wrong attempts." /></toolkit:SettingsCard.Description>
+                <ToggleSwitch x:Name="PinToggle" AutomationProperties.Name="Unlock with a PIN" Toggled="OnPinToggled" />
+            </toolkit:SettingsCard>
+            <toolkit:SettingsCard Header="Unlock with a hardware key">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE88E;" /></toolkit:SettingsCard.HeaderIcon>
+                <toolkit:SettingsCard.Description><TextBlock x:Name="HardwareDetail" Text="A YubiKey or FIDO2 security key, on this device only." /></toolkit:SettingsCard.Description>
+                <ToggleSwitch x:Name="HardwareToggle" AutomationProperties.Name="Unlock with a hardware key" Toggled="OnHardwareToggled" />
+            </toolkit:SettingsCard>
+
+            <TextBlock Text="Items" Style="{StaticResource SectionHeaderStyle}" />
+            <toolkit:SettingsCard Header="Import and export" Description="Bring items in from Bitwarden, 1Password, LastPass, KeePass, browsers and others; export as Bitwarden JSON, CSV or a KeePass database.">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8B5;" /></toolkit:SettingsCard.HeaderIcon>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Import…" Click="OnImport" />
+                    <Button Content="Export…" Click="OnExport" />
+                </StackPanel>
+            </toolkit:SettingsCard>
+
+            <!-- Last, apart from everything else: it can't be undone. -->
+            <StackPanel x:Name="DeleteAccountPanel" Spacing="6" Visibility="Collapsed">
+                <TextBlock Text="Delete" Style="{StaticResource SectionHeaderStyle}" />
+                <toolkit:SettingsCard Header="Delete account" Description="Deletes the account and all its data from the server. This cannot be undone.">
+                    <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE74D;" /></toolkit:SettingsCard.HeaderIcon>
+                    <Button x:Name="DeleteAccountButton" Content="Delete account…" Click="OnDeleteAccount" />
+                </toolkit:SettingsCard>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

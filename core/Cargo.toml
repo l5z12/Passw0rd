@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-3.0-only"
+repository = "https://github.com/l5z12/passw0rd"
+publish = false
+
+[workspace.dependencies]
+passw0rd-proto = { path = "crates/passw0rd-proto" }
+passw0rd-crypto = { path = "crates/passw0rd-crypto" }
+passw0rd-win = { path = "crates/passw0rd-win" }
+passw0rd-secmem = { path = "crates/passw0rd-secmem" }
+passw0rd-tools = { path = "crates/passw0rd-tools" }
+passw0rd-vault = { path = "crates/passw0rd-vault" }
+passw0rd-bitwarden = { path = "crates/passw0rd-bitwarden" }
+passw0rd-fido2 = { path = "crates/passw0rd-fido2" }
+passw0rd-kdbx = { path = "crates/passw0rd-kdbx" }
+passw0rd-ssh = { path = "crates/passw0rd-ssh" }
+passw0rd-interchange = { path = "crates/passw0rd-interchange" }
+passw0rd-browser = { path = "crates/passw0rd-browser" }
+
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+prost = "0.14"
+prost-build = "0.14"
+protox = "0.10"
+proptest = "1.12"
+thiserror = "2"
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros"] }
+windows-sys = "0.61"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "deny"
+# An `if let` / `match` keeps its scrutinee's lock guard for the whole body; re-locking a std
+# Mutex there deadlocks the core with no error (copying a Bitwarden item to another vault hung).
+significant_drop_in_scrutinee = "deny"
+
+[profile.dev]
+# Keep integer overflow checks and debug asserts on in dev.
+overflow-checks = true
+# Incremental artifacts are intermittently locked by on-access scanning on Windows ("Access is denied").
+incremental = false
+
+# Argon2 / PBKDF2 are unusably slow unoptimized; optimize dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+# Unwinding is required so that catch_unwind at the FFI boundary can turn a panic into an error
+# response and so that Drop (zeroization) runs for secrets owned by the panicking frames.
+panic = "unwind"
+overflow-checks = true
+debug = "line-tables-only"
+incremental = false

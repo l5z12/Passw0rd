@@ -1,0 +1,27 @@
+[package]
+name = "passw0rd-tools"
+description = "Password/passphrase/username generators and TOTP for Passw0rd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+passw0rd-crypto.workspace = true
+thiserror.workspace = true
+zxcvbn = { version = "3", default-features = false }
+passw0rd-proto.workspace = true
+serde_json = "1"
+png = "0.18"
+zeroize.workspace = true
+psl = "2.1.250"
+regex = "1.13.1"
+url = "2.5.8"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "passw0rd-fido2"
+description = "Passw0rd's passkey authenticator (FIDO2 / WebAuthn) over passkeys stored in Bitwarden's format."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+passw0rd-crypto.workspace = true
+passw0rd-proto.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

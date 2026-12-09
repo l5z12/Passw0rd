@@ -1,0 +1,4 @@
+<Project>
+  <!-- Executables that load passw0rd_core.dll set Passw0rdNativeCore=true to build and ship it. -->
+  <Import Project="$(Passw0rdRepoRoot)build\cargo.targets" Condition="'$(Passw0rdNativeCore)' == 'true'" />
+</Project>
