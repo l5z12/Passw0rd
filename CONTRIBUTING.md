@@ -3,6 +3,7 @@
 ## Naming & pull requests
 
 - **Commits:** Always use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(scope): ...`, `fix: ...`, `chore: ...`, `docs: ...`, `refactor: ...`, `test: ...`).
+- **Signed commits:** All commits must have verified signatures (GPG or SSH).
 - **Branches:** Use conventional prefixes matching the change (`feat/<name>`, `fix/<name>`, `chore/<name>`, `docs/<name>`).
 - **PR titles:** Use Conventional Commits format.
 - **PR descriptions:** Keep them brief and plain — what changed, why, and anything a reviewer needs to know.
