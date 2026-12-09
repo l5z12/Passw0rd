@@ -38,20 +38,6 @@ name = "prepare-release"
 [[workflows.steps]]
 type = "PrepareRelease"
 
-[[workflows.steps]]
-type = "Command"
-command = 'node .github/scripts/signed-commit.mjs chore/release "chore: prepare release $version"'
-
-[[workflows.steps]]
-type = "CreatePullRequest"
-base = "main"
-
-[workflows.steps.title]
-template = "chore: prepare release $version"
-
-[workflows.steps.body]
-template = "Merging this PR will publish release `$version`.\n\n$changelog"
-
 [[workflows]]
 name = "release"
 
