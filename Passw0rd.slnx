@@ -54,6 +54,8 @@
     <File Path="global.json" />
     <File Path="nuget.config" />
     <File Path=".editorconfig" />
+    <File Path="AGENTS.md" />
+    <File Path="CONTRIBUTING.md" />
     <File Path="README.md" />
     <File Path="SECURITY.md" />
   </Folder>

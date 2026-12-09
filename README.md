@@ -17,22 +17,13 @@ A security-first password manager for Windows built with WinUI 3 and Rust.
 - [Browser extension](docs/BROWSER.md)
 - [`.pw0vault` file format](docs/FORMAT-pw0vault.md)
 - [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
 
-## Requirements
+## Build from source
 
-Windows 10 2004+ (Windows 11 for passkeys), .NET SDK 10.0.404+, Visual Studio 2022/2026 (C++ workload for NativeAOT), Rust stable 1.99+ (MSVC), and Node.js (for extension tests).
-
-## Build & test
+Requires Windows 10 2004+ (Windows 11 for passkeys), .NET SDK 10.0.404+, Visual Studio 2022/2026 (C++ workload for NativeAOT), and Rust stable 1.99+ (MSVC).
 
 ```powershell
-# Rust core
-cd core
-cargo test --workspace --locked
-cd ..
-
-# .NET tests
-dotnet test tests/Passw0rd.Core.Tests
-
 # Run unpackaged dev build (no Developer Mode required)
 dotnet build src/Passw0rd.App -p:Unpackaged=true
 .\src\Passw0rd.App\bin\unpackaged\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Passw0rd.exe
@@ -40,10 +31,11 @@ dotnet build src/Passw0rd.App -p:Unpackaged=true
 # Build MSIX package (requires Developer Mode or a signing cert via build/sign/new-dev-cert.ps1)
 dotnet publish src/Passw0rd.App -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=true
 
-# Build & test browser extension (outputs extension/dist/{chromium,firefox})
+# Build browser extension (outputs extension/dist/{chromium,firefox})
 pwsh -File build/extension.ps1
-node --test extension/test/*.test.mjs
 ```
+
+For tests, lints, and contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
