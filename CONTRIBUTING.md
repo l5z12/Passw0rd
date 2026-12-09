@@ -6,6 +6,7 @@
 - **Branches:** Use conventional prefixes matching the change (`feat/<name>`, `fix/<name>`, `chore/<name>`, `docs/<name>`).
 - **PR titles:** Use Conventional Commits format.
 - **PR descriptions:** Keep them brief and plain — what changed, why, and anything a reviewer needs to know.
+- **Changesets (optional):** Run `knope document-change` to add a changelog entry under `.changeset/`; otherwise Conventional Commits generate release notes automatically.
 - **Docs:** Keep user-facing documentation concise and free of internal implementation details.
 
 ## Checks before opening a PR
