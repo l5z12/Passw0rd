@@ -6,6 +6,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in only via dev-dependency keepass for KDBX round-trip tests; not shipped" },
+]
 
 [licenses]
 version = 2
@@ -29,6 +32,7 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 # Crypto must come from the vetted providers in passw0rd-crypto.
 deny = [
   { crate = "openssl", reason = "use aws-lc-rs via passw0rd-crypto" },
