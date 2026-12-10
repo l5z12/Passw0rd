@@ -849,3 +849,26 @@ fn device_bound_vault_opens_only_with_this_tpm() {
     let mut anywhere = LocalVault::open(&path, None).unwrap();
     anywhere.unlock_password(b"correct horse battery").unwrap();
 }
+
+#[test]
+fn new_header_and_next_generation_produce_fresh_random_salts() {
+    let mut h1 =
+        passw0rd_vault::format::new_header(passw0rd_crypto::uuid_v4().unwrap(), FAST).unwrap();
+    let h2 = passw0rd_vault::format::new_header(passw0rd_crypto::uuid_v4().unwrap(), FAST).unwrap();
+
+    let (_, kdf_salt_1) = h1.argon2().unwrap();
+    let (_, kdf_salt_2) = h2.argon2().unwrap();
+    assert_eq!(kdf_salt_1.len(), 32);
+    assert_ne!(kdf_salt_1, kdf_salt_2);
+    assert_eq!(h1.body_salt.len(), 32);
+    assert!(h1.body_salt.iter().any(|&b| b != 0));
+    assert_ne!(h1.body_salt, h2.body_salt);
+
+    let initial_body_salt = h1.body_salt.clone();
+    h1.body_salt.clear();
+    passw0rd_vault::format::next_generation(&mut h1, 0).unwrap();
+    assert_eq!(h1.body_salt.len(), 32);
+    assert!(h1.body_salt.iter().any(|&b| b != 0));
+    assert_ne!(h1.body_salt, initial_body_salt);
+    assert_eq!(h1.generation, 1);
+}
