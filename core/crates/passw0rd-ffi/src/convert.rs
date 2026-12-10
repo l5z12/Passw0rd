@@ -39,6 +39,41 @@ fn plural(n: usize, singular: &str, plural: &str) -> String {
     }
 }
 
+fn is_prompt_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Keeps untrusted vault and file names single-line and free of control or bidi-override
+/// characters before interpolating them into the Windows Hello confirmation message.
+fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if is_prompt_unsafe(c) { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return fallback.to_owned();
+    }
+    const MAX_CHARS: usize = 80;
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}\u{2026}")
+    } else {
+        head
+    }
+}
+
 /// Checks whether any text field of `item` still contains a KeePass `{REF:...}` reference.
 fn item_has_reference(item: &Item) -> bool {
     if has_reference(&item.name) || has_reference(&item.notes) {
@@ -172,10 +207,11 @@ fn build_document(
         None
     };
 
+    let mut warnings = Vec::new();
     let mut folders = Vec::new();
     let mut folder_id_map: HashMap<String, String> = HashMap::new();
     if !options.exclude_folders {
-        let mut by_name: HashMap<String, String> = HashMap::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
         for f in &source_doc.folders {
             let clean = f
                 .name
@@ -187,17 +223,31 @@ fn build_document(
             if clean.is_empty() {
                 continue;
             }
-            let key = clean.to_lowercase();
-            if let Some(existing) = by_name.get(&key) {
-                folder_id_map.insert(f.id.clone(), existing.clone());
-                continue;
-            }
+            let final_name = if target_format == VaultFormat::Pw0vault {
+                if seen_names.insert(clean.to_lowercase()) {
+                    clean
+                } else {
+                    let mut n = 2usize;
+                    let renamed = loop {
+                        let candidate = format!("{clean} ({n})");
+                        if seen_names.insert(candidate.to_lowercase()) {
+                            break candidate;
+                        }
+                        n += 1;
+                    };
+                    warnings.push(format!(
+                        "Folder \"{clean}\" was renamed to \"{renamed}\" because Passw0rd vaults treat folder names case-insensitively."
+                    ));
+                    renamed
+                }
+            } else {
+                clean
+            };
             let new_id = uuid_v4().map_err(VaultError::from)?;
-            by_name.insert(key, new_id.clone());
             folder_id_map.insert(f.id.clone(), new_id.clone());
             folders.push(Folder {
                 id: new_id,
-                name: clean,
+                name: final_name,
                 revision_date: if f.revision_date > 0 {
                     f.revision_date
                 } else {
@@ -209,11 +259,11 @@ fn build_document(
 
     let excluded_types: HashSet<i32> = options.exclude_types.iter().copied().collect();
     let mut items = Vec::new();
-    let mut warnings = Vec::new();
     let mut org_skipped = 0usize;
     let mut option_skipped = 0usize;
     let mut extra_passkeys = 0usize;
     let mut keeagent_count = 0usize;
+    let mut kdbx_meta_count = 0usize;
     let mut trashed_kept = 0usize;
     let mut refreshed_trash = 0usize;
     let mut unresolved_refs = 0usize;
@@ -237,8 +287,13 @@ fn build_document(
             continue;
         }
 
-        if kdbx_to_pw0 && passw0rd_kdbx::keeagent::settings(src).is_some_and(|s| s.allowed) {
-            keeagent_count += 1;
+        if kdbx_to_pw0 {
+            if passw0rd_kdbx::keeagent::settings(src).is_some_and(|s| s.allowed) {
+                keeagent_count += 1;
+            }
+            if passw0rd_kdbx::map::has_kdbx_only_metadata(src) {
+                kdbx_meta_count += 1;
+            }
         }
 
         let mut item = match &placeholders {
@@ -300,25 +355,27 @@ fn build_document(
         if options.exclude_attachments {
             item.attachments.clear();
         } else {
-            if let Some(acct) = account {
-                for a in &mut item.attachments {
-                    if !a.data.is_empty() {
-                        continue;
-                    }
+            let mut kept_attachments = Vec::with_capacity(item.attachments.len());
+            for mut a in std::mem::take(&mut item.attachments) {
+                if let Some(acct) = account
+                    && a.data.is_empty()
+                {
                     match bw::attachment_bytes(acct, &source_item_id, &a.id) {
                         Ok(data) => a.data = data.to_vec(),
-                        Err(e) => warnings.push(format!(
-                            "{}: attachment {} skipped ({})",
-                            item.name, a.file_name, e.message
-                        )),
+                        Err(e) => {
+                            warnings.push(format!(
+                                "{}: attachment {} skipped ({})",
+                                item.name, a.file_name, e.message
+                            ));
+                            continue;
+                        }
                     }
                 }
-            }
-            item.attachments.retain(|a| !a.data.is_empty());
-            for a in &mut item.attachments {
                 a.id = uuid_v4().map_err(VaultError::from)?;
                 a.size = a.data.len() as u64;
+                kept_attachments.push(a);
             }
+            item.attachments = kept_attachments;
         }
 
         items.push(item);
@@ -344,6 +401,12 @@ fn build_document(
         warnings.push(format!(
             "{} kept, but Passw0rd vaults serve SSH keys from SSH key items instead of KeeAgent attachments.",
             plural(keeagent_count, "KeeAgent entry was", "KeeAgent entries were")
+        ));
+    }
+    if kdbx_meta_count > 0 {
+        warnings.push(format!(
+            "{} KeePass-only metadata (such as tags, custom icons, colors or auto-type settings) that Passw0rd vaults do not store.",
+            plural(kdbx_meta_count, "item had", "items had")
         ));
     }
     if kdbx_to_pw0 && trashed_kept > 0 {
@@ -466,9 +529,11 @@ pub(crate) fn convert(state: &State, r: ConvertVaultRequest) -> Result<R, Failur
 
     // Converting copies every secret into a new file encrypted with a caller-supplied key: like
     // export and vault transfer, it requires Windows Hello confirmation when Hello is set up.
-    let file = path
+    let raw_file = path
         .file_name()
         .map_or_else(|| r.path.clone(), |f| f.to_string_lossy().into_owned());
+    let prompt_source = sanitize_prompt_text(&source_name, "this vault");
+    let prompt_file = sanitize_prompt_text(&raw_file, "the target file");
     let format_label = if kdbx_target {
         "a KeePass database"
     } else {
@@ -476,7 +541,7 @@ pub(crate) fn convert(state: &State, r: ConvertVaultRequest) -> Result<R, Failur
     };
     state.confirm_with_hello(
         r.hwnd,
-        &format!("Convert {source_name} to {format_label} ({file})?"),
+        &format!("Convert {prompt_source} to {format_label} ({prompt_file})?"),
     )?;
 
     // Read the source document freshly (it may have locked while the Hello prompt was open).
@@ -534,10 +599,28 @@ pub(crate) fn convert(state: &State, r: ConvertVaultRequest) -> Result<R, Failur
         (LocalFile::Pw0(v), rk.to_string())
     };
 
-    let mut v = state.vaults();
-    let id = v.insert(vault)?;
-    v.observe_generation(&id)?;
-    let info = v.info(&id)?;
+    let info = (|| -> Result<_, Failure> {
+        let mut v = state.vaults();
+        let id = v.insert(vault)?;
+        if let Err(e) = v.observe_generation(&id) {
+            v.remove(&id);
+            return Err(e.into());
+        }
+        match v.info(&id) {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                v.remove(&id);
+                Err(e.into())
+            }
+        }
+    })();
+    let info = match info {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    };
 
     Ok(R::ConvertVault(ConvertVaultResult {
         vault: Some(info),
@@ -606,11 +689,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(built.doc.name, "My Local");
-        assert_eq!(built.doc.folders.len(), 1);
+        assert_eq!(built.doc.folders.len(), 2);
+        assert_eq!(built.doc.folders[0].name, "Work");
+        assert_eq!(built.doc.folders[1].name, "work (2)");
         assert_eq!(built.doc.items.len(), 1);
         assert_eq!(built.doc.items[0].name, "Personal");
-        assert_eq!(built.doc.items[0].folder_id, built.doc.folders[0].id);
+        assert_eq!(built.doc.items[0].folder_id, built.doc.folders[1].id);
         assert_eq!(built.skipped, 1);
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("renamed to \"work (2)\"")),
+            "{:?}",
+            built.warnings
+        );
         assert!(
             built
                 .warnings
@@ -618,6 +711,25 @@ mod tests {
                 .any(|w| w.contains("1 organization item was not included")),
             "{:?}",
             built.warnings
+        );
+
+        // KDBX target preserves distinct folders without renaming.
+        let kdbx_built = build_document(
+            &doc,
+            VaultKind::Bitwarden,
+            None,
+            VaultFormat::Kdbx,
+            "My Kdbx".into(),
+            &ConvertOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kdbx_built.doc.folders.len(), 2);
+        assert_eq!(kdbx_built.doc.folders[0].name, "Work");
+        assert_eq!(kdbx_built.doc.folders[1].name, "work");
+        assert_eq!(
+            kdbx_built.doc.items[0].folder_id,
+            kdbx_built.doc.folders[1].id
         );
     }
 
@@ -737,5 +849,76 @@ mod tests {
         assert!(excluded.doc.items.is_empty());
         assert_eq!(excluded.skipped, 1);
         assert!(excluded.warnings.is_empty());
+    }
+
+    #[test]
+    fn preserves_zero_byte_attachments_and_warns_kdbx_metadata() {
+        let mut tagged = Item {
+            id: "i1".into(),
+            name: "Tagged".into(),
+            data: Some(Data::SecureNote(SecureNote {})),
+            attachments: vec![Attachment {
+                id: "a0".into(),
+                file_name: "empty.txt".into(),
+                size: 0,
+                data: Vec::new(),
+            }],
+            ..Item::default()
+        };
+        tagged.extensions.insert(
+            passw0rd_kdbx::map::EXT_ENTRY.into(),
+            "<Entry><IconID>0</IconID><Tags>work;important</Tags></Entry>".into(),
+        );
+        let mut plain = Item {
+            id: "i2".into(),
+            name: "Plain".into(),
+            data: Some(Data::SecureNote(SecureNote {})),
+            ..Item::default()
+        };
+        plain.extensions.insert(
+            passw0rd_kdbx::map::EXT_ENTRY.into(),
+            "<Entry><IconID>0</IconID><ForegroundColor /><BackgroundColor /><OverrideURL /><Tags /><AutoType><Enabled>True</Enabled></AutoType></Entry>".into(),
+        );
+
+        let doc = VaultDocument {
+            name: "Kee".into(),
+            items: vec![tagged, plain],
+            ..VaultDocument::default()
+        };
+        let built = build_document(
+            &doc,
+            VaultKind::Kdbx,
+            None,
+            VaultFormat::Pw0vault,
+            "Out".into(),
+            &ConvertOptions::default(),
+            None,
+        )
+        .unwrap();
+        let item = built.doc.items.iter().find(|i| i.name == "Tagged").unwrap();
+        assert_eq!(item.attachments.len(), 1);
+        assert_eq!(item.attachments[0].file_name, "empty.txt");
+        assert!(item.attachments[0].data.is_empty());
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("1 item had KeePass-only metadata")),
+            "{:?}",
+            built.warnings
+        );
+    }
+
+    #[test]
+    fn sanitizes_hello_prompt_names() {
+        assert_eq!(
+            sanitize_prompt_text("Vault\r\nApprove?\u{202E}evil", "fallback"),
+            "Vault Approve? evil"
+        );
+        assert_eq!(sanitize_prompt_text("\t\n\u{200F}", "fallback"), "fallback");
+        let long = "a".repeat(100);
+        let capped = sanitize_prompt_text(&long, "fallback");
+        assert_eq!(capped.chars().count(), 81);
+        assert!(capped.ends_with('\u{2026}'));
     }
 }

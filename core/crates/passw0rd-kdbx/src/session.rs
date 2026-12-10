@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use passw0rd_crypto::{Zeroizing, random_array, sha256};
 use passw0rd_vault::document::merge;
-use passw0rd_vault::session::{backup, write_atomic};
+use passw0rd_vault::session::{backup, write_atomic, write_new_atomic};
 use passw0rd_vault::{Result, VaultDocument, VaultError, now_ms};
 
 use crate::format::{self, Database, Probe, Settings};
@@ -174,7 +174,7 @@ impl KdbxVault {
             map::seed_password_history(item, &meta_doc)?;
         }
         let (bytes, doc) = encode(&doc, &settings, &mut key)?;
-        write_atomic(path, &bytes)?;
+        write_new_atomic(path, &bytes)?;
         Ok(Self {
             path: path.to_owned(),
             id: Self::vault_id_for(path),

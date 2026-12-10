@@ -9,13 +9,13 @@ use passw0rd_proto::v1::item_filter::Kind as FilterKind;
 use passw0rd_proto::v1::request::Op;
 use passw0rd_proto::v1::response::Result as R;
 use passw0rd_proto::v1::{
-    ArchiveItemRequest, Attachment, Card, CloseVaultRequest, ConvertOptions, ConvertVaultRequest,
-    CreateLocalVaultRequest, CustomField, CustomFieldType, DeleteItemRequest, ErrorCode,
-    Fido2Credential, FieldKind, FieldRef, Folder, GenerateKeyFileRequest, GetItemRequest,
-    GetKdbxEncryptionRequest, Item, ItemFilter, ItemType, ListItemsRequest, LockVaultRequest,
-    Login, LoginUri, OpenLocalVaultRequest, RevealFieldRequest, SaveFolderRequest, SaveItemRequest,
-    SecureInputRef, SecureNote, SshKey, UnlockVaultRequest, UriMatch, VaultFormat, VaultKind,
-    unlock_vault_request,
+    AddAttachmentRequest, ArchiveItemRequest, Attachment, Card, CloseVaultRequest, ConvertOptions,
+    ConvertVaultRequest, CreateLocalVaultRequest, CustomField, CustomFieldType, DeleteItemRequest,
+    ErrorCode, Fido2Credential, FieldKind, FieldRef, Folder, GenerateKeyFileRequest,
+    GetItemRequest, GetKdbxEncryptionRequest, Item, ItemFilter, ItemType, ListItemsRequest,
+    LockVaultRequest, Login, LoginUri, OpenLocalVaultRequest, RevealFieldRequest,
+    SaveFolderRequest, SaveItemRequest, SecureInputRef, SecureNote, SshKey, UnlockVaultRequest,
+    UriMatch, VaultFormat, VaultKind, unlock_vault_request,
 };
 
 fn input(text: &str) -> Option<SecureInputRef> {
@@ -183,6 +183,17 @@ fn convert_pw0vault_and_kdbx_roundtrip_and_options() {
         vault_id: src_id.clone(),
         item: Some(updated_login),
         keep_blank_secrets: false,
+    })) else {
+        panic!()
+    };
+
+    // Also attach a valid 0-byte file via AddAttachment (must survive conversion).
+    let empty_file = dir.0.join("empty.txt");
+    std::fs::write(&empty_file, b"").unwrap();
+    let R::ItemSaved(_) = call(Op::AddAttachment(AddAttachmentRequest {
+        vault_id: src_id.clone(),
+        item_id: login_id.clone(),
+        path: empty_file.display().to_string(),
     })) else {
         panic!()
     };
@@ -370,9 +381,11 @@ fn convert_pw0vault_and_kdbx_roundtrip_and_options() {
     };
     let kdbx_item = kdbx_detail.item.unwrap();
     assert!(kdbx_item.favorite);
-    assert_eq!(kdbx_item.attachments.len(), 1);
+    assert_eq!(kdbx_item.attachments.len(), 2);
     assert_eq!(kdbx_item.attachments[0].file_name, "note.txt");
     assert_eq!(kdbx_item.attachments[0].size, 15);
+    assert_eq!(kdbx_item.attachments[1].file_name, "empty.txt");
+    assert_eq!(kdbx_item.attachments[1].size, 0);
     assert_eq!(kdbx_item.password_history.len(), 1);
     let R::RevealedField(hist_pw) = call(Op::RevealField(RevealFieldRequest {
         vault_id: kdbx_id.clone(),
@@ -455,6 +468,20 @@ fn convert_pw0vault_and_kdbx_roundtrip_and_options() {
     };
     assert_eq!(aliased_login.username, "alice");
     assert_eq!(aliased_login.password, "new-password-2");
+
+    // Verify both attachments (including the 0-byte file) survived the KDBX -> .pw0vault round-trip.
+    let pw0_example_id = item_id_by_name(&pw0_id, "Example", None);
+    let R::ItemDetail(pw0_example_detail) = call(Op::GetItem(GetItemRequest {
+        vault_id: pw0_id.clone(),
+        item_id: pw0_example_id,
+        include_secrets: false,
+    })) else {
+        panic!()
+    };
+    let pw0_example = pw0_example_detail.item.unwrap();
+    assert_eq!(pw0_example.attachments.len(), 2);
+    assert_eq!(pw0_example.attachments[1].file_name, "empty.txt");
+    assert_eq!(pw0_example.attachments[1].size, 0);
 
     // Verify the converted .pw0vault unlocks with its returned recovery key.
     call(Op::LockVault(LockVaultRequest {

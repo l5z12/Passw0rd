@@ -269,11 +269,18 @@ internal static class ConvertVaultDialogs
                 }
 
                 var suggested = string.IsNullOrWhiteSpace(nameBox.Text) ? source.Name : nameBox.Text;
+                var beforePick = DateTime.UtcNow;
                 var path = await FilePickers.NewVaultInFormatAsync(suggested, format, commitText: "Convert")
                     ?? throw new OperationCanceledException();
-                // Some pickers create an empty placeholder file; the core refuses to overwrite files.
-                if (File.Exists(path) && new FileInfo(path).Length == 0)
-                    File.Delete(path);
+                // FileSavePicker can create a fresh 0-byte placeholder on Save; only remove it if
+                // it was created during this pick so pre-existing 0-byte files are never deleted.
+                if (File.Exists(path))
+                {
+                    var fileInfo = new FileInfo(path);
+                    var cutoff = beforePick.AddSeconds(-2);
+                    if (fileInfo.Length == 0 && fileInfo.CreationTimeUtc >= cutoff && fileInfo.LastWriteTimeUtc >= cutoff)
+                        File.Delete(path);
+                }
                 if (File.Exists(path))
                     throw new InvalidOperationException("That file already exists. Choose a new file name so nothing is overwritten.");
 

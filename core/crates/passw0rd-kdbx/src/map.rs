@@ -80,6 +80,44 @@ pub fn is_kdbx_extension(key: &str) -> bool {
     key.starts_with("kdbx.")
 }
 
+/// Whether `item` carries KeePass-only metadata (tags, colors, custom icons, override URL, or
+/// custom auto-type sequences) that `.pw0vault` files do not store.
+#[must_use]
+pub fn has_kdbx_only_metadata(item: &Item) -> bool {
+    let Some(entry) = ext_element(&item.extensions, EXT_ENTRY, "Entry") else {
+        return false;
+    };
+    let non_empty = |name: &str| !entry.child_text(name).trim().is_empty();
+    if non_empty("Tags")
+        || non_empty("ForegroundColor")
+        || non_empty("BackgroundColor")
+        || non_empty("OverrideURL")
+    {
+        return true;
+    }
+    if let Some(icon) = entry.child("IconID") {
+        let text = icon.text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            return true;
+        }
+    }
+    if let Some(custom_icon) = entry.child("CustomIconUUID") {
+        let text = custom_icon.text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != ZERO_UUID {
+            return true;
+        }
+    }
+    if let Some(at) = entry.child("AutoType")
+        && (!at.child_text("DefaultSequence").trim().is_empty()
+            || at.children_named("Association").next().is_some())
+    {
+        return true;
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ids and small helpers
 
