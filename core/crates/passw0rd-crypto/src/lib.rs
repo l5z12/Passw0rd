@@ -81,9 +81,9 @@ pub fn fill_random(buf: &mut [u8]) -> Result<()> {
 
 /// `N` random bytes.
 pub fn random_array<const N: usize>() -> Result<[u8; N]> {
-    let mut out = [0u8; N];
-    fill_random(&mut out)?;
-    Ok(out)
+    aws_lc_rs::rand::generate(&aws_lc_rs::rand::SystemRandom::new())
+        .map(aws_lc_rs::rand::Random::expose)
+        .map_err(|_| CryptoError::Rng)
 }
 
 /// Uniform random integer in `0..bound` (rejection sampling, no modulo bias). `bound` must be > 0.

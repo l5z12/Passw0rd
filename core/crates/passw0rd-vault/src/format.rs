@@ -13,7 +13,7 @@
 //! ```
 
 use passw0rd_crypto::kdf::{self, Argon2Params};
-use passw0rd_crypto::{ProtectedKey, Zeroizing, aead, fill_random, random_array, sha256};
+use passw0rd_crypto::{ProtectedKey, Zeroizing, aead, random_array, sha256};
 use passw0rd_proto::v1::VaultDocument;
 use prost::Message;
 
@@ -415,18 +415,16 @@ pub fn encode_file(
 
 /// A header for a brand-new vault (slots added by the caller).
 pub fn new_header(vault_id: String, kdf: Argon2Params) -> Result<FileHeader> {
-    let mut salt = vec![0u8; SALT_LEN];
-    fill_random(&mut salt)?;
     Ok(FileHeader {
         vault_id,
         kdf: Some(KdfParams {
             memory_kib: kdf.memory_kib,
             iterations: kdf.iterations,
             parallelism: kdf.parallelism,
-            salt,
+            salt: random_array::<SALT_LEN>()?.to_vec(),
         }),
         slots: Vec::new(),
-        body_salt: vec![0u8; SALT_LEN],
+        body_salt: random_array::<SALT_LEN>()?.to_vec(),
         chunk_size: CHUNK_SIZE,
         saved_at: 0,
         generation: 0,
@@ -435,7 +433,7 @@ pub fn new_header(vault_id: String, kdf: Argon2Params) -> Result<FileHeader> {
 
 /// Prepares `header` for writing: fresh body salt, bumped generation, timestamp.
 pub fn next_generation(header: &mut FileHeader, min_generation: u64) -> Result<()> {
-    fill_random(&mut header.body_salt)?;
+    header.body_salt = random_array::<SALT_LEN>()?.to_vec();
     header.generation = header.generation.max(min_generation) + 1;
     header.saved_at = crate::now_ms();
     Ok(())

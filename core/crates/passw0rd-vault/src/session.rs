@@ -691,8 +691,7 @@ impl LocalVault {
             Some(p) => p,
             None => header.argon2()?.0,
         };
-        let mut salt = vec![0u8; 32];
-        fill_random(&mut salt)?;
+        let salt = random_array::<32>()?.to_vec();
         header.kdf = Some(format::KdfParams {
             memory_kib: params.memory_kib,
             iterations: params.iterations,
