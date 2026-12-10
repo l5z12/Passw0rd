@@ -48,7 +48,7 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Foundation",
   "Security_Credentials",
   "Security_Credentials_UI",
@@ -63,7 +63,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 # Names the IAsyncOperation that the UserConsentVerifier interop returns (part of windows-rs).
-windows-future = "0.3"
+windows-future = "0.101"
 
 # This crate talks to Win32 directly, so it cannot inherit `unsafe_code = "forbid"`.
 # Every unsafe block must carry a `// SAFETY:` justification.
