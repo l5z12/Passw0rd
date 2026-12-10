@@ -21,7 +21,7 @@ A security-first password manager for Windows built with WinUI 3 and Rust.
 
 ## Build from source
 
-Requires Windows 10 2004+ (Windows 11 for passkeys), .NET SDK 10.0.404+, Visual Studio 2022/2026 (C++ workload for NativeAOT), and Rust stable 1.99+ (MSVC).
+Requires Windows 10 2004+ (Windows 11 for passkeys), .NET SDK 10.0.405+, Visual Studio 2022/2026 (C++ workload for NativeAOT), and Rust stable 1.99+ (MSVC).
 
 ```powershell
 # Run unpackaged dev build (no Developer Mode required)
