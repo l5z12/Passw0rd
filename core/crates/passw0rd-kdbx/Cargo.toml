@@ -28,5 +28,5 @@ zeroize.workspace = true
 workspace = true
 
 [dev-dependencies]
-keepass = { version = "0.17.0", features = ["save_kdbx4"] }
+keepass = { version = "0.18.7", features = ["save_kdbx4"] }
 proptest.workspace = true
