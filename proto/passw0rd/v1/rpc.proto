@@ -147,6 +147,7 @@ message Request {
     GetKdbxEncryptionRequest get_kdbx_encryption = 150;
     SetKdbxEncryptionRequest set_kdbx_encryption = 151;
     BenchmarkKdbxKdfRequest benchmark_kdbx_kdf = 152;
+    ConvertVaultRequest convert_vault = 153;
   }
 }
 
@@ -212,6 +213,7 @@ message Response {
     PasswordChanged password_changed = 149;
     KdbxEncryption kdbx_encryption = 150;
     KdbxKdfBenchmark kdbx_kdf_benchmark = 152;
+    ConvertVaultResult convert_vault = 153;
   }
 }
 

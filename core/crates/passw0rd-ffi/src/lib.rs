@@ -10,6 +10,7 @@
 
 mod browser;
 mod bw;
+mod convert;
 mod core;
 mod dispatch;
 mod hardware;

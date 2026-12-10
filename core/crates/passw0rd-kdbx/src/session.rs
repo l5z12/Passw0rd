@@ -124,6 +124,22 @@ impl KdbxVault {
     pub fn create_with(
         path: &Path,
         name: &str,
+        key: CompositeKey,
+        backups: Option<PathBuf>,
+        settings: Settings,
+        decryption_time: Option<u32>,
+    ) -> Result<Self> {
+        let doc = VaultDocument {
+            name: name.to_owned(),
+            ..VaultDocument::default()
+        };
+        Self::create_with_document(path, doc, key, backups, settings, decryption_time)
+    }
+
+    /// [`Self::create_with`] pre-populated with `doc`'s folders and items.
+    pub fn create_with_document(
+        path: &Path,
+        mut doc: VaultDocument,
         mut key: CompositeKey,
         backups: Option<PathBuf>,
         settings: Settings,
@@ -132,7 +148,7 @@ impl KdbxVault {
         if path.exists() {
             return Err(VaultError::AlreadyExists);
         }
-        let name = match name.trim() {
+        let name = match doc.name.trim() {
             "" => path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -140,9 +156,22 @@ impl KdbxVault {
             n => n.to_owned(),
         };
         let now = now_seconds();
-        let mut doc = map::new_document(&name, now, random_array()?);
+        let created = if doc.created > 0 { doc.created } else { now };
+        let template = map::new_document(&name, created, random_array()?);
+        doc.name = name;
+        doc.created = created;
+        doc.extensions = template.extensions;
         if let Some(ms) = decryption_time {
             map::set_meta_custom_data(&mut doc, DECRYPTION_TIME_KEY, Some(&ms.to_string()), now);
+        }
+        let meta_doc = VaultDocument {
+            name: doc.name.clone(),
+            created: doc.created,
+            extensions: doc.extensions.clone(),
+            ..VaultDocument::default()
+        };
+        for item in &mut doc.items {
+            map::seed_password_history(item, &meta_doc)?;
         }
         let (bytes, doc) = encode(&doc, &settings, &mut key)?;
         write_atomic(path, &bytes)?;

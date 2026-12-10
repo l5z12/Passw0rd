@@ -5,6 +5,7 @@ package passw0rd.v1;
 
 option csharp_namespace = "Passw0rd.Core.Protocol";
 
+import "passw0rd/v1/model.proto";
 import "passw0rd/v1/vault.proto";
 
 message ListImportFormatsRequest {}
@@ -98,4 +99,50 @@ message TransferItemsRequest {
 message TransferResult {
   uint32 items = 1;
   repeated string warnings = 2;
+}
+
+// What a vault conversion leaves out. All fields default to false / empty (include everything).
+message ConvertOptions {
+  bool exclude_folders = 1;
+  bool exclude_archived = 2;
+  bool exclude_trash = 3;
+  bool exclude_attachments = 4;
+  bool exclude_passkeys = 5;
+  bool exclude_password_history = 6;
+  repeated ItemType exclude_types = 7;
+  // KeePass -> .pw0vault: keep {REF:...} and placeholders as typed instead of resolving them.
+  bool keep_kdbx_placeholders = 8;
+}
+
+// Converts an unlocked vault (.pw0vault, .kdbx, or Bitwarden personal items) into a new local
+// vault file (.pw0vault or .kdbx). Never overwrites an existing file; the original stays untouched.
+message ConvertVaultRequest {
+  string source_vault_id = 1;
+  string path = 2;
+  // Empty: the source vault's name (or the target file's name).
+  string name = 3;
+  VaultFormat format = 4;
+  // May be empty for a KeePass database that uses a key file or YubiKey.
+  SecureInputRef password = 5;
+  // KeePass databases: a key file that must be presented too (empty = none).
+  string key_file_path = 6;
+  // KeePass databases: a YubiKey that must answer too.
+  HardwareKeyRef hardware_key = 7;
+  // KeePass databases: how long opening should take here (100 to 5000 ms; 0 = 1 s default).
+  uint32 kdbx_decryption_time_ms = 8;
+  // With Windows Hello set up, the conversion first shows the Hello prompt, owned by `hwnd`.
+  uint64 hwnd = 9;
+  // Unset: include everything.
+  ConvertOptions options = 10;
+}
+
+// SECRET-BEARING: contains the recovery key when converting to a .pw0vault file, shown once.
+message ConvertVaultResult {
+  VaultInfo vault = 1;
+  string recovery_key = 2;
+  uint32 items = 3;
+  uint32 folders = 4;
+  // Items left out (by the chosen options or because they belong to a Bitwarden organization).
+  uint32 skipped = 5;
+  repeated string warnings = 6;
 }

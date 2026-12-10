@@ -20,7 +20,7 @@ internal static class KeePassDialogs
     private const string YubiKeyHelp = "Use a slot set up for HMAC-SHA1 challenge-response (YubiKey Manager › Applications › OTP), as KeePassXC does. The same key and slot then open the database in KeePassXC.";
 
     /// <summary>A key-file chooser: none, an existing file, or a new one written on confirm.</summary>
-    private sealed class KeyFilePicker
+    internal sealed class KeyFilePicker
     {
         public readonly StackPanel Panel = new() { Spacing = 6 };
         private readonly ComboBox _mode = new() { Header = "Key file", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -80,7 +80,7 @@ internal static class KeePassDialogs
         }
     }
 
-    private static ComboBox YubiKeyBox(bool offerKeep)
+    internal static ComboBox YubiKeyBox(bool offerKeep)
     {
         var box = new ComboBox { Header = "YubiKey", HorizontalAlignment = HorizontalAlignment.Stretch };
         if (offerKeep)
@@ -96,7 +96,8 @@ internal static class KeePassDialogs
     // ---- Encryption settings (KeePassXC's "Encryption Settings": decryption time, or by hand) ----
 
     /// <summary>KeePassXC's range and default for the decryption time.</summary>
-    private const uint MinDecryptionMs = 100, MaxDecryptionMs = 5000, DefaultDecryptionMs = 1000;
+    private const uint MinDecryptionMs = 100, MaxDecryptionMs = 5000;
+    internal const uint DefaultDecryptionMs = 1000;
 
     /// <summary>KeePassXC asks before saving more Argon2 rounds or fewer AES-KDF rounds than these.</summary>
     private const double ExcessiveArgon2Rounds = 10_000, WeakAesRounds = 100_000;
@@ -124,7 +125,7 @@ internal static class KeePassDialogs
     }
 
     /// <summary>A slider for the decryption time (0.1 s steps), with its value shown beside the header.</summary>
-    private static (Slider Slider, FrameworkElement View) DecryptionTimeSlider(uint ms)
+    internal static (Slider Slider, FrameworkElement View) DecryptionTimeSlider(uint ms)
     {
         var value = new TextBlock { Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] };
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -154,7 +155,7 @@ internal static class KeePassDialogs
         return (slider, view);
     }
 
-    private static uint Milliseconds(Slider slider) => (uint)Math.Round(slider.Value) * 100;
+    internal static uint Milliseconds(Slider slider) => (uint)Math.Round(slider.Value) * 100;
 
     private static TextBlock Note(string text) => new()
     {

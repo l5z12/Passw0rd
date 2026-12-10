@@ -1874,6 +1874,38 @@ pub fn push_history(item: &mut Item, old: &Item, doc: &VaultDocument) -> Result<
     Ok(())
 }
 
+/// Builds KeePass `<History>` entries from `item.password_history` when no KeePass history is
+/// stored yet, so previous passwords survive conversion into a `.kdbx` file.
+pub fn seed_password_history(item: &mut Item, doc: &VaultDocument) -> Result<()> {
+    if item.password_history.is_empty() || item.extensions.contains_key(EXT_HISTORY) {
+        return Ok(());
+    }
+    if !matches!(item.data, Some(Data::Login(_))) {
+        return Ok(());
+    }
+    // `password_history` is newest-first; KeePass keeps `<History>` oldest-first.
+    let entries: Vec<PasswordHistoryEntry> = item.password_history.iter().rev().cloned().collect();
+    for entry in entries {
+        if entry.password.is_empty() {
+            continue;
+        }
+        let mut old = item.clone();
+        old.attachments.clear();
+        old.password_history.clear();
+        old.extensions.clear();
+        old.deleted_date = 0;
+        if entry.last_used_date > 0 {
+            old.revision_date = entry.last_used_date;
+        }
+        if let Some(Data::Login(l)) = &mut old.data {
+            l.password = entry.password;
+            l.fido2_credentials.clear();
+        }
+        push_history(item, &old, doc)?;
+    }
+    Ok(())
+}
+
 /// The recycle bin group KeePass creates the first time something is deleted.
 fn new_bin(doc: &VaultDocument, now: i64) -> Element {
     let u = uuid_of(&format!("recycle-bin:{}", doc.created));

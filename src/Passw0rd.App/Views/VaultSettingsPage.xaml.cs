@@ -115,6 +115,12 @@ public sealed partial class VaultSettingsPage : Page
             RemoveVaultKeyButton.Visibility = Vault.HardwareSlots.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         ShowPin();
+        ConvertVaultRow.Description = Vault.Kind switch
+        {
+            VaultKind.Local => "Save a copy as a KeePass database (.kdbx). The original file stays on disk.",
+            VaultKind.Kdbx => "Save a copy as a Passw0rd vault (.pw0vault). The original file stays on disk.",
+            _ => "Save your personal items as a Passw0rd vault (.pw0vault) or KeePass database (.kdbx).",
+        };
         _loading = false;
     }
 
@@ -545,4 +551,6 @@ public sealed partial class VaultSettingsPage : Page
     private async void OnImport(object sender, RoutedEventArgs e) => await InterchangeDialogs.ImportAsync();
 
     private async void OnExport(object sender, RoutedEventArgs e) => await InterchangeDialogs.ExportAsync();
+
+    private async void OnConvertVault(object sender, RoutedEventArgs e) => await ConvertVaultDialogs.ConvertAsync();
 }

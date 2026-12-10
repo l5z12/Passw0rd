@@ -83,12 +83,34 @@ impl LocalVault {
         kdf: Argon2Params,
         backups: Option<PathBuf>,
     ) -> Result<(Self, Zeroizing<String>)> {
+        let doc = VaultDocument {
+            name: name.trim().to_owned(),
+            created: now_ms(),
+            ..VaultDocument::default()
+        };
+        Self::create_with_document(path, doc, password, kdf, backups)
+    }
+
+    /// Creates a new vault file pre-populated with `doc`. Returns the session (unlocked) and the
+    /// printable recovery key.
+    pub fn create_with_document(
+        path: &Path,
+        mut doc: VaultDocument,
+        password: &[u8],
+        kdf: Argon2Params,
+        backups: Option<PathBuf>,
+    ) -> Result<(Self, Zeroizing<String>)> {
         if password.is_empty() {
             return Err(VaultError::Invalid("enter a master password".into()));
         }
         if path.exists() {
             return Err(VaultError::AlreadyExists);
         }
+        doc.name = doc.name.trim().to_owned();
+        if doc.created <= 0 {
+            doc.created = now_ms();
+        }
+        canonicalize(&mut doc);
         let mut header = format::new_header(uuid_v4()?, kdf)?;
         let vault_key = ProtectedKey::<32>::from_fn(|k| {
             // A failure here leaves zeros, caught by the explicit check below.
@@ -112,11 +134,6 @@ impl LocalVault {
             &header.vault_id,
             SlotKind::Recovery,
         )?);
-        let doc = VaultDocument {
-            name: name.trim().to_owned(),
-            created: now_ms(),
-            ..VaultDocument::default()
-        };
         let mut vault = Self {
             path: path.to_owned(),
             header,
