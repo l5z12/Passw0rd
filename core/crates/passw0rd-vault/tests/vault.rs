@@ -865,10 +865,17 @@ fn new_header_and_next_generation_produce_fresh_random_salts() {
     assert_ne!(h1.body_salt, h2.body_salt);
 
     let initial_body_salt = h1.body_salt.clone();
-    h1.body_salt.clear();
     passw0rd_vault::format::next_generation(&mut h1, 0).unwrap();
     assert_eq!(h1.body_salt.len(), 32);
     assert!(h1.body_salt.iter().any(|&b| b != 0));
     assert_ne!(h1.body_salt, initial_body_salt);
     assert_eq!(h1.generation, 1);
+
+    let rotated_body_salt = h1.body_salt.clone();
+    h1.body_salt.clear();
+    passw0rd_vault::format::next_generation(&mut h1, 1).unwrap();
+    assert_eq!(h1.body_salt.len(), 32);
+    assert!(h1.body_salt.iter().any(|&b| b != 0));
+    assert_ne!(h1.body_salt, rotated_body_salt);
+    assert_eq!(h1.generation, 2);
 }
