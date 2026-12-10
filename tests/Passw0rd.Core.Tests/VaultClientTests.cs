@@ -108,6 +108,81 @@ public sealed class VaultClientTests(CoreFixture fixture) : IDisposable
         await _core.CloseVaultAsync(id, ct);
     }
 
+    [Fact]
+    public async Task Convert_vault_between_pw0vault_and_kdbx_through_the_client()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var srcPassword = Typed("source vault master password");
+        var created = await _core.CreateLocalVaultAsync(Path.Combine(_dir, "Src.pw0vault"), "Source", srcPassword, ct);
+        var srcId = created.Vault.Id;
+
+        var folder = await _core.SaveFolderAsync(srcId, new Folder { Name = "Work" }, ct);
+        await _core.SaveItemAsync(srcId, new Item
+        {
+            Name = "Portal",
+            FolderId = folder.Id,
+            Login = new Login { Username = "alice", Password = "secret!" },
+        }, keepBlankSecrets: false, ct);
+        var ssh = await _core.SaveItemAsync(srcId, new Item
+        {
+            Name = "Prod SSH",
+            SshKey = new SshKey { PrivateKey = "PRIV", PublicKey = "ssh-ed25519 AAA" },
+        }, keepBlankSecrets: false, ct);
+        var trashed = await _core.SaveItemAsync(srcId, new Item
+        {
+            Name = "Deleted Note",
+            SecureNote = new SecureNote(),
+        }, keepBlankSecrets: false, ct);
+        await _core.DeleteItemAsync(srcId, trashed.Id, permanent: false, ct: ct);
+
+        // Convert .pw0vault -> .kdbx (include everything).
+        var kdbxPath = Path.Combine(_dir, "Target.kdbx");
+        using var kdbxPassword = Typed("target keepass master password");
+        var toKdbx = await _core.ConvertVaultAsync(srcId, kdbxPath, "Converted KDBX", VaultFormat.Kdbx, kdbxPassword, null, null, 100, null, 0, ct);
+        Assert.Equal(VaultKind.Kdbx, toKdbx.Vault.Kind);
+        Assert.True(toKdbx.Vault.Unlocked);
+        Assert.Empty(toKdbx.RecoveryKey);
+        Assert.Equal(3u, toKdbx.Items);
+        Assert.Equal(1u, toKdbx.Folders);
+        Assert.Equal(0u, toKdbx.Skipped);
+
+        var kdbxId = toKdbx.Vault.Id;
+        var kdbxTrash = await _core.ListItemsAsync(kdbxId, new ItemFilter { Trash = true }, "", ct);
+        Assert.Single(kdbxTrash.Items);
+
+        // Existing target path is refused.
+        var exists = await Assert.ThrowsAsync<CoreException>(() =>
+            _core.ConvertVaultAsync(srcId, kdbxPath, "Dup", VaultFormat.Kdbx, kdbxPassword, null, null, 100, null, 0, ct));
+        Assert.Equal(ErrorCode.AlreadyExists, exists.Code);
+
+        // Convert .kdbx -> .pw0vault with Advanced exclusions.
+        var pw0Path = Path.Combine(_dir, "Filtered.pw0vault");
+        using var pw0Password = Typed("target pw0vault master password");
+        var options = new ConvertOptions
+        {
+            ExcludeFolders = true,
+            ExcludeTrash = true,
+            ExcludeTypes = { ItemType.SshKey },
+        };
+        var toPw0 = await _core.ConvertVaultAsync(kdbxId, pw0Path, "Filtered", VaultFormat.Pw0Vault, pw0Password, null, null, 0, options, 0, ct);
+        Assert.Equal(VaultKind.Local, toPw0.Vault.Kind);
+        Assert.True(toPw0.Vault.Unlocked);
+        Assert.Equal(64, toPw0.RecoveryKey.Length);
+        Assert.Equal(1u, toPw0.Items);
+        Assert.Equal(0u, toPw0.Folders);
+        Assert.Equal(2u, toPw0.Skipped);
+        Assert.NotEqual(ssh.Id, toPw0.Vault.Id);
+
+        var filteredList = await _core.ListItemsAsync(toPw0.Vault.Id, new ItemFilter { All = true }, "", ct);
+        Assert.Single(filteredList.Items);
+        Assert.Equal("Portal", filteredList.Items[0].Name);
+        Assert.Empty(filteredList.Folders);
+
+        await _core.CloseVaultAsync(toPw0.Vault.Id, ct);
+        await _core.CloseVaultAsync(kdbxId, ct);
+        await _core.CloseVaultAsync(srcId, ct);
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }

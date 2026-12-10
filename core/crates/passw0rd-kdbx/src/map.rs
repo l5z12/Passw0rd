@@ -80,6 +80,44 @@ pub fn is_kdbx_extension(key: &str) -> bool {
     key.starts_with("kdbx.")
 }
 
+/// Whether `item` carries KeePass-only metadata (tags, colors, custom icons, override URL, or
+/// custom auto-type sequences) that `.pw0vault` files do not store.
+#[must_use]
+pub fn has_kdbx_only_metadata(item: &Item) -> bool {
+    let Some(entry) = ext_element(&item.extensions, EXT_ENTRY, "Entry") else {
+        return false;
+    };
+    let non_empty = |name: &str| !entry.child_text(name).trim().is_empty();
+    if non_empty("Tags")
+        || non_empty("ForegroundColor")
+        || non_empty("BackgroundColor")
+        || non_empty("OverrideURL")
+    {
+        return true;
+    }
+    if let Some(icon) = entry.child("IconID") {
+        let text = icon.text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            return true;
+        }
+    }
+    if let Some(custom_icon) = entry.child("CustomIconUUID") {
+        let text = custom_icon.text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != ZERO_UUID {
+            return true;
+        }
+    }
+    if let Some(at) = entry.child("AutoType")
+        && (!at.child_text("DefaultSequence").trim().is_empty()
+            || at.children_named("Association").next().is_some())
+    {
+        return true;
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ids and small helpers
 
@@ -1871,6 +1909,38 @@ pub fn push_history(item: &mut Item, old: &Item, doc: &VaultDocument) -> Result<
     h.children = list.into_iter().map(Node::Element).collect();
     item.extensions
         .insert(EXT_HISTORY.into(), xml::to_store(&h));
+    Ok(())
+}
+
+/// Builds KeePass `<History>` entries from `item.password_history` when no KeePass history is
+/// stored yet, so previous passwords survive conversion into a `.kdbx` file.
+pub fn seed_password_history(item: &mut Item, doc: &VaultDocument) -> Result<()> {
+    if item.password_history.is_empty() || item.extensions.contains_key(EXT_HISTORY) {
+        return Ok(());
+    }
+    if !matches!(item.data, Some(Data::Login(_))) {
+        return Ok(());
+    }
+    // `password_history` is newest-first; KeePass keeps `<History>` oldest-first.
+    let entries: Vec<PasswordHistoryEntry> = item.password_history.iter().rev().cloned().collect();
+    for entry in entries {
+        if entry.password.is_empty() {
+            continue;
+        }
+        let mut old = item.clone();
+        old.attachments.clear();
+        old.password_history.clear();
+        old.extensions.clear();
+        old.deleted_date = 0;
+        if entry.last_used_date > 0 {
+            old.revision_date = entry.last_used_date;
+        }
+        if let Some(Data::Login(l)) = &mut old.data {
+            l.password = entry.password;
+            l.fido2_credentials.clear();
+        }
+        push_history(item, &old, doc)?;
+    }
     Ok(())
 }
 

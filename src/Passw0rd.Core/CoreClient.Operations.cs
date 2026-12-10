@@ -354,6 +354,43 @@ public sealed partial class CoreClient
         return (await Run(new Request { TransferItems = transfer }, Response.ResultOneofCase.TransferResult, ct).ConfigureAwait(false)).TransferResult;
     }
 
+    /// <summary>
+    /// Converts an unlocked vault (.pw0vault, .kdbx or Bitwarden personal items) into a new
+    /// .pw0vault or .kdbx file and opens it unlocked. Never overwrites an existing file. With
+    /// Windows Hello set up, it first asks Hello over <paramref name="hwnd"/>.
+    /// </summary>
+    public async Task<ConvertVaultResult> ConvertVaultAsync(
+        string sourceVaultId,
+        string path,
+        string name,
+        VaultFormat format,
+        SecureInputBuffer? password,
+        string? keyFilePath,
+        HardwareKeyRef? hardwareKey,
+        uint kdbxDecryptionTimeMs,
+        ConvertOptions? options,
+        nint hwnd,
+        CancellationToken ct = default)
+    {
+        var convert = new ConvertVaultRequest
+        {
+            SourceVaultId = sourceVaultId,
+            Path = path,
+            Name = name ?? "",
+            Format = format,
+            KeyFilePath = keyFilePath ?? "",
+            KdbxDecryptionTimeMs = kdbxDecryptionTimeMs,
+            Hwnd = (ulong)hwnd,
+        };
+        if (password is not null)
+            convert.Password = password.Ref;
+        if (hardwareKey is not null)
+            convert.HardwareKey = hardwareKey;
+        if (options is not null)
+            convert.Options = options;
+        return (await Run(new Request { ConvertVault = convert }, Response.ResultOneofCase.ConvertVault, ct).ConfigureAwait(false)).ConvertVault;
+    }
+
     // ---- items ----
 
     public async Task<ItemList> ListItemsAsync(string vaultId, ItemFilter? filter, string query, CancellationToken ct = default)

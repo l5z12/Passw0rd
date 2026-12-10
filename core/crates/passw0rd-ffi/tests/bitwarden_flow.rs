@@ -12,13 +12,14 @@ use passw0rd_proto::v1::response::Result as R;
 use passw0rd_proto::v1::{
     AnswerLoginRequestRequest, BitwardenAccountRequest, BitwardenCancelLoginRequest,
     BitwardenDeviceLoginRequest, BitwardenEnvironment, BitwardenLoginContinueRequest,
-    BitwardenLoginRequest, BitwardenLogoutRequest, BitwardenRegion, CreateLocalVaultRequest,
-    DeleteSendRequest, ErrorCode, ExportFormat, ExportRequest, GetItemRequest, GetSendRequest,
-    Item, ListItemsRequest, ListLoginRequestsRequest, ListSendsRequest, ListVaultsRequest,
-    LockVaultRequest, Login, OpenSendLinkRequest, RemoveSendPasswordRequest, SaveItemRequest,
-    SaveSendRequest, SecureInputRef, SendDraft, SendType, SetPinRequest, SyncVaultRequest,
-    TransferItemsRequest, UnlockVaultRequest, VaultFormat, VaultKind,
-    bitwarden_login_continue_request, bitwarden_login_result, unlock_vault_request,
+    BitwardenLoginRequest, BitwardenLogoutRequest, BitwardenRegion, ConvertVaultRequest,
+    CreateLocalVaultRequest, DeleteSendRequest, ErrorCode, ExportFormat, ExportRequest,
+    GetItemRequest, GetSendRequest, Item, ListItemsRequest, ListLoginRequestsRequest,
+    ListSendsRequest, ListVaultsRequest, LockVaultRequest, Login, OpenSendLinkRequest,
+    RemoveSendPasswordRequest, SaveItemRequest, SaveSendRequest, SecureInputRef, SendDraft,
+    SendType, SetPinRequest, SyncVaultRequest, TransferItemsRequest, UnlockVaultRequest,
+    VaultFormat, VaultKind, bitwarden_login_continue_request, bitwarden_login_result,
+    unlock_vault_request,
 };
 
 /// Runs a request on another thread and fails the test if it doesn't answer in time, so a
@@ -221,6 +222,49 @@ fn bitwarden_account_over_the_abi() {
             .unwrap()
             .contains("server-secret")
     );
+
+    // Convert the Bitwarden personal vault into a local .pw0vault file.
+    let conv_pw = typed("converted local password");
+    let R::ConvertVault(converted) = within(
+        30,
+        "convert Bitwarden to .pw0vault",
+        Op::ConvertVault(ConvertVaultRequest {
+            source_vault_id: id.clone(),
+            path: dir.0.join("bw-converted.pw0vault").display().to_string(),
+            name: "From Bitwarden".into(),
+            format: VaultFormat::Pw0vault as i32,
+            password: input(conv_pw),
+            ..Default::default()
+        }),
+    ) else {
+        panic!("convert failed")
+    };
+    free_input(conv_pw);
+    assert_eq!(converted.items, 1, "{:?}", converted.warnings);
+    assert_eq!(converted.recovery_key.len(), 64);
+    let converted_id = converted.vault.unwrap().id;
+    assert_eq!(list_count(&converted_id), 1);
+    let R::ItemList(converted_list) = call(Op::ListItems(ListItemsRequest {
+        vault_id: converted_id.clone(),
+        ..Default::default()
+    })) else {
+        panic!("list converted items failed")
+    };
+    assert_eq!(converted_list.items[0].name, "Server item");
+    let R::ItemDetail(converted_detail) = call(Op::GetItem(GetItemRequest {
+        vault_id: converted_id,
+        item_id: converted_list.items[0].id.clone(),
+        include_secrets: true,
+    })) else {
+        panic!("get converted item failed")
+    };
+    let converted_item = converted_detail.item.unwrap();
+    assert_eq!(converted_item.name, "Server item");
+    let Some(Data::Login(converted_login)) = converted_item.data else {
+        panic!("expected converted login")
+    };
+    assert_eq!(converted_login.username, "u");
+    assert_eq!(converted_login.password, "server-secret");
 
     // Send: create (the password typed into secure input), read back, remove the password, delete.
     let now = i64::try_from(

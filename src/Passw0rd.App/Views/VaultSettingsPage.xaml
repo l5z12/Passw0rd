@@ -177,6 +177,10 @@
                     <Button Content="Export…" Click="OnExport" />
                 </StackPanel>
             </toolkit:SettingsCard>
+            <toolkit:SettingsCard x:Name="ConvertVaultRow" Header="Convert vault">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8AB;" /></toolkit:SettingsCard.HeaderIcon>
+                <Button x:Name="ConvertVaultButton" Content="Convert…" Click="OnConvertVault" />
+            </toolkit:SettingsCard>
 
             <!-- Last, apart from everything else: it can't be undone. -->
             <StackPanel x:Name="DeleteAccountPanel" Spacing="6" Visibility="Collapsed">

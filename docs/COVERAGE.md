@@ -9,7 +9,7 @@
 | **Browser extension** | Chromium & Firefox autofill, mutually authenticated encrypted channel, Hello-signed pairing, URI matching & equivalent domains, in-page suggestions, popup, side panel, context menus, shortcuts, fill limit | Save/update prompts on form submit, HTTP Basic Auth, browser store packages (currently unpacked / temporary add-on) |
 | **SSH agent** | Windows OpenSSH agent pipe, per-use approval + Windows Hello, host verification & `known_hosts` naming, Ed25519 generation, RSA/ECDSA/Ed25519 signing, KeeAgent passphrase keys (OpenSSH & PEM AES) | RSA/ECDSA generation, Pageant, key lifetimes, FIDO security-key SSH keys, legacy DES PEM |
 | **Generator & health** | Password, EFF passphrase, basic username, history; weak/reused/old/insecure-HTTP/expired checks, opt-in HIBP & 2fa.directory, Bitwarden breach report | Username forwarder services, custom wordlists/patterns, offline HIBP |
-| **Import & export** | 17+ import formats; Bitwarden JSON (plain & encrypted), CSV, and KDBX export; selective export & cross-vault transfer | Generic CSV mapper, KeePass 1 `.kdb`, OPVault, KeePass XML/HTML export |
+| **Import & export** | 17+ import formats; Bitwarden JSON (plain & encrypted), CSV, and KDBX export; selective export, cross-vault transfer, and vault conversion (`.pw0vault` ↔ `.kdbx`, Bitwarden personal → local) | Generic CSV mapper, KeePass 1 `.kdb`, OPVault, KeePass XML/HTML export |
 | **Hardening** | Native Rust secret/crypto core, memory locking & zeroization, process & thread isolation, dynamic-code & signed-DLL restrictions, no child processes, capture exclusion, secure desktop prompt, TPM PINs, Hello-signed settings, rate limits | VBS enclave (excluded) |
 
 ## Verification status

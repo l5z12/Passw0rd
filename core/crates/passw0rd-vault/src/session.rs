@@ -83,12 +83,34 @@ impl LocalVault {
         kdf: Argon2Params,
         backups: Option<PathBuf>,
     ) -> Result<(Self, Zeroizing<String>)> {
+        let doc = VaultDocument {
+            name: name.trim().to_owned(),
+            created: now_ms(),
+            ..VaultDocument::default()
+        };
+        Self::create_with_document(path, doc, password, kdf, backups)
+    }
+
+    /// Creates a new vault file pre-populated with `doc`. Returns the session (unlocked) and the
+    /// printable recovery key.
+    pub fn create_with_document(
+        path: &Path,
+        mut doc: VaultDocument,
+        password: &[u8],
+        kdf: Argon2Params,
+        backups: Option<PathBuf>,
+    ) -> Result<(Self, Zeroizing<String>)> {
         if password.is_empty() {
             return Err(VaultError::Invalid("enter a master password".into()));
         }
         if path.exists() {
             return Err(VaultError::AlreadyExists);
         }
+        doc.name = doc.name.trim().to_owned();
+        if doc.created <= 0 {
+            doc.created = now_ms();
+        }
+        canonicalize(&mut doc);
         let mut header = format::new_header(uuid_v4()?, kdf)?;
         let vault_key = ProtectedKey::<32>::from_fn(|k| {
             // A failure here leaves zeros, caught by the explicit check below.
@@ -112,25 +134,22 @@ impl LocalVault {
             &header.vault_id,
             SlotKind::Recovery,
         )?);
-        let doc = VaultDocument {
-            name: name.trim().to_owned(),
-            created: now_ms(),
-            ..VaultDocument::default()
-        };
-        let mut vault = Self {
+        format::next_generation(&mut header, 0)?;
+        let bytes = format::encode_file(&header, &vault_key, &doc)?;
+        write_new_atomic(path, &bytes)?;
+        let vault = Self {
             path: path.to_owned(),
             header,
-            disk_hash: [0; 32],
+            disk_hash: sha256(&bytes),
             unlocked: Some(Unlocked {
                 vault_key,
                 doc,
-                slots_dirty: true,
+                slots_dirty: false,
                 password_check: None,
             }),
             backups,
             device_guard: None,
         };
-        vault.save()?;
         Ok((vault, recovery::encode(&rk)))
     }
 
@@ -935,6 +954,67 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(Into::into)
+}
+
+/// Writes `bytes` to a brand-new file at `path` without ever overwriting an existing destination.
+/// Uses a temporary sibling file plus `hard_link` when supported (atomic publish with no replace),
+/// falling back to `create_new` on filesystems without hard links.
+pub fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault".into());
+    let tag = u64::from_le_bytes(random_array::<8>()?);
+    let tmp = dir.join(format!(".{name}.{tag:016x}.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Err(VaultError::AlreadyExists)
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            // Filesystems without hard links (e.g. FAT32/exFAT): create_new still refuses to
+            // overwrite an existing destination atomically.
+            let mut f = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    return Err(VaultError::AlreadyExists);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let res = f.write_all(bytes).and_then(|()| f.sync_all());
+            drop(f);
+            if let Err(e) = res {
+                let _ = fs::remove_file(path);
+                return Err(e.into());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Keeps a copy of the previous file in `dir/<vault_id>`, rotating out all but the newest

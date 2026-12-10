@@ -165,6 +165,7 @@ fn changes_passkeys(op: &Op) -> bool {
             | Op::ArchiveItem(_)
             | Op::Import(_)
             | Op::TransferItems(_)
+            | Op::ConvertVault(_)
             | Op::ShareItem(_)
             | Op::SyncVault(_)
             | Op::UnlockVault(_)
@@ -413,6 +414,7 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             crate::interchange::copy_item_json(state, &r)
         }
         Op::TransferItems(r) => crate::interchange::transfer(state, r),
+        Op::ConvertVault(r) => crate::convert::convert(state, r),
         Op::ListHardwareKeys(_) => Ok(R::HardwareKeyList(match passw0rd_win::yubikey::list() {
             Ok(keys) => HardwareKeyList {
                 keys: keys
