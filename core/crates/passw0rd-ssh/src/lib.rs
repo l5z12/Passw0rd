@@ -15,7 +15,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{self as sig, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, Ed25519PrivateKey, KeypairData};
 use ssh_key::public::Ed25519PublicKey;
-use ssh_key::{HashAlg, LineEnding, Mpint, PrivateKey};
+use ssh_key::{Fingerprint, LineEnding, PrivateKey};
 use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -86,11 +86,6 @@ pub(crate) fn put_mpint(out: &mut Vec<u8>, magnitude: &[u8]) {
 }
 
 // ---- RSA private key in PKCS#1 DER (aws-lc-rs wants the CRT values) ---------------------------
-
-fn positive(m: &Mpint) -> Result<&[u8]> {
-    m.as_positive_bytes()
-        .ok_or_else(|| SshError::Invalid("negative RSA parameter".into()))
-}
 
 /// `a mod m` for big-endian magnitudes (bit-serial long division; run once per key load).
 fn modulo(a: &[u8], m: &[u8]) -> Vec<u8> {
@@ -166,13 +161,13 @@ fn der_int(out: &mut Vec<u8>, magnitude: &[u8]) {
     out.extend_from_slice(m);
 }
 
-fn rsa_der(kp: &ssh_key::private::RsaKeypair) -> Result<Zeroizing<Vec<u8>>> {
-    let n = positive(&kp.public.n)?;
-    let e = positive(&kp.public.e)?;
-    let d = positive(&kp.private.d)?;
-    let p = positive(&kp.private.p)?;
-    let q = positive(&kp.private.q)?;
-    let qinv = positive(&kp.private.iqmp)?;
+fn rsa_der(kp: &ssh_key::private::RsaKeypair) -> Zeroizing<Vec<u8>> {
+    let n = kp.public().n().as_bytes();
+    let e = kp.public().e().as_bytes();
+    let d = kp.private().d().as_bytes();
+    let p = kp.private().p().as_bytes();
+    let q = kp.private().q().as_bytes();
+    let qinv = kp.private().iqmp().as_bytes();
     let dp = Zeroizing::new(modulo(d, &minus_one(p)));
     let dq = Zeroizing::new(modulo(d, &minus_one(q)));
     let mut body = Zeroizing::new(Vec::new());
@@ -183,7 +178,15 @@ fn rsa_der(kp: &ssh_key::private::RsaKeypair) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(vec![0x30]);
     der_len(&mut out, body.len());
     out.extend_from_slice(&body);
-    Ok(out)
+    out
+}
+
+fn sha256_fingerprint(key: &PrivateKey) -> Result<String> {
+    let blob = key
+        .public_key()
+        .to_bytes()
+        .map_err(|e| SshError::Invalid(e.to_string()))?;
+    Ok(Fingerprint::Sha256(passw0rd_crypto::sha256(&blob)).to_string())
 }
 
 // ---- Keys ---------------------------------------------------------------------------------------
@@ -204,7 +207,7 @@ pub fn describe(private_openssh: &str) -> Result<(String, String)> {
         .public_key()
         .to_openssh()
         .map_err(|e| SshError::Invalid(e.to_string()))?;
-    Ok((public, key.fingerprint(HashAlg::Sha256).to_string()))
+    Ok((public, sha256_fingerprint(&key)?))
 }
 
 /// Loads a key for signing.
@@ -228,10 +231,11 @@ pub fn load_file(text: &str, passphrase: Option<&str>, comment: &str) -> Result<
             key
         }
     };
-    let comment = if key.comment().is_empty() {
+    let key_comment = key.comment().as_str_lossy();
+    let comment = if key_comment.is_empty() {
         comment
     } else {
-        key.comment()
+        key_comment
     };
     signing_key(&key, comment)
 }
@@ -266,18 +270,19 @@ fn signing_key(key: &PrivateKey, comment: &str) -> Result<Key> {
         ),
         KeypairData::Ecdsa(_) => return Err(SshError::Unsupported("ECDSA P-521")),
         KeypairData::Rsa(kp) => Signer::Rsa(
-            RsaKeyPair::from_der(&rsa_der(kp)?).map_err(|_| SshError::Invalid("RSA key".into()))?,
+            RsaKeyPair::from_der(&rsa_der(kp)).map_err(|_| SshError::Invalid("RSA key".into()))?,
         ),
         KeypairData::Dsa(_) => return Err(SshError::Unsupported("DSA")),
         _ => return Err(SshError::Unsupported("this key type")),
     };
+    let fingerprint = Fingerprint::Sha256(passw0rd_crypto::sha256(&public_blob)).to_string();
     Ok(Key {
         comment: comment.to_owned(),
         public_openssh: key
             .public_key()
             .to_openssh()
             .map_err(|e| SshError::Invalid(e.to_string()))?,
-        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        fingerprint,
         public_blob,
         signer,
     })
@@ -348,7 +353,7 @@ pub fn generate_ed25519(comment: &str) -> Result<Generated> {
             .public_key()
             .to_openssh()
             .map_err(|e| SshError::Invalid(e.to_string()))?,
-        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        fingerprint: sha256_fingerprint(&key)?,
     })
 }
 
