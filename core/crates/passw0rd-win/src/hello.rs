@@ -136,7 +136,7 @@ mod imp {
     use windows::Security::Cryptography::Core::CryptographicPublicKeyBlobType;
     use windows::Security::Cryptography::CryptographicBuffer;
     use windows::Storage::Streams::IBuffer;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{E_POINTER, HWND};
     use windows::Win32::System::WinRT::{
         IUserConsentVerifierInterop, RO_INIT_MULTITHREADED, RoInitialize,
     };
@@ -144,23 +144,21 @@ mod imp {
         ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GetForegroundWindow,
         GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
     };
-    use windows::core::{
-        GUID, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, IUnknown, Interface, w,
-    };
+    use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface, w};
     use windows_future::IAsyncOperation;
     use zeroize::{Zeroize, Zeroizing};
 
+    use crate::sys::SystemDll;
+
     // Windows 11 (UniversalApiContract 20) lets a desktop app own the Hello prompt. windows-rs
-    // 0.62 doesn't project these yet, so they are called through their vtables. IIDs and method
-    // order are from Windows.winmd (SDK 10.0.28000): each interface is IInspectable plus one method.
+    // doesn't project these yet, so we declare thin `Interface` wrappers over `IInspectable` so
+    // `cast()` and `factory()` handle QueryInterface and reference counting safely. IIDs and
+    // method order are from Windows.winmd (SDK 10.0.28000): each is IInspectable plus one method.
 
     /// `IKeyCredentialWithWindow`: `RequestSignForWindowAsync(WindowId, IBuffer)`.
-    const IID_KEY_CREDENTIAL_WITH_WINDOW: GUID =
-        GUID::from_u128(0x050deb3b_b19c_4635_9df6_5650d66c62b1);
-    /// `IKeyCredentialManagerCreateWithWindowStatics`:
-    /// `RequestCreateForWindowAsync(WindowId, String, KeyCredentialCreationOption)`.
-    const IID_KEY_CREDENTIAL_MANAGER_CREATE_WITH_WINDOW: GUID =
-        GUID::from_u128(0x30b1b9c9_61ef_43e8_88ac_cc433b38d1a6);
+    #[repr(transparent)]
+    #[derive(Clone)]
+    struct IKeyCredentialWithWindow(IInspectable);
 
     #[repr(C)]
     struct KeyCredentialWithWindowVtbl {
@@ -173,6 +171,20 @@ mod imp {
         ) -> HRESULT,
     }
 
+    // SAFETY: `IKeyCredentialWithWindow` is a transparent `IInspectable` wrapper with the exact
+    // IID and vtable layout from Windows.winmd.
+    unsafe impl Interface for IKeyCredentialWithWindow {
+        type Vtable = KeyCredentialWithWindowVtbl;
+        const IID: GUID = GUID::from_u128(0x050deb3b_b19c_4635_9df6_5650d66c62b1);
+        const INSPECTABLE: bool = true;
+    }
+
+    /// `IKeyCredentialManagerCreateWithWindowStatics`:
+    /// `RequestCreateForWindowAsync(WindowId, String, KeyCredentialCreationOption)`.
+    #[repr(transparent)]
+    #[derive(Clone)]
+    struct IKeyCredentialManagerCreateWithWindowStatics(IInspectable);
+
     #[repr(C)]
     struct KeyCredentialManagerCreateWithWindowVtbl {
         base: IInspectable_Vtbl,
@@ -183,6 +195,14 @@ mod imp {
             option: i32,
             result: *mut *mut c_void,
         ) -> HRESULT,
+    }
+
+    // SAFETY: `IKeyCredentialManagerCreateWithWindowStatics` is a transparent `IInspectable`
+    // wrapper with the exact IID and vtable layout from Windows.winmd.
+    unsafe impl Interface for IKeyCredentialManagerCreateWithWindowStatics {
+        type Vtable = KeyCredentialManagerCreateWithWindowVtbl;
+        const IID: GUID = GUID::from_u128(0x30b1b9c9_61ef_43e8_88ac_cc433b38d1a6);
+        const INSPECTABLE: bool = true;
     }
 
     fn failed(e: &windows::core::Error) -> HelloError {
@@ -305,29 +325,12 @@ mod imp {
     /// (windows.ui.interop.h). It is looked up at run time: Windows 10 lacks it, and a static
     /// import would keep this DLL from loading there.
     pub(super) fn window_id(hwnd: HWND) -> Option<u64> {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
         type GetWindowIdFromWindow = unsafe extern "system" fn(HWND, *mut u64) -> HRESULT;
         static LOOKUP: OnceLock<Option<GetWindowIdFromWindow>> = OnceLock::new();
         let get = (*LOOKUP.get_or_init(|| {
-            let dll: Vec<u16> = "windows.ui.dll\0".encode_utf16().collect();
-            // SAFETY: loads a System32 DLL by name (it stays loaded for the process's lifetime).
-            let module = unsafe {
-                LoadLibraryExW(dll.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-            };
-            if module.is_null() {
-                return None;
-            }
-            // SAFETY: plain export lookup on the module just loaded.
-            let export =
-                unsafe { GetProcAddress(module, c"GetWindowIdFromWindow".as_ptr().cast()) }?;
+            let dll = SystemDll::load("windows.ui.dll")?;
             // SAFETY: the export has this signature (windows.ui.interop.h); WindowId is one UINT64.
-            Some(unsafe {
-                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowIdFromWindow>(
-                    export,
-                )
-            })
+            unsafe { dll.symbol(c"GetWindowIdFromWindow") }
         }))?;
         let mut id = 0u64;
         // SAFETY: `get` is GetWindowIdFromWindow; `id` is a valid out parameter.
@@ -346,15 +349,6 @@ mod imp {
         window_id(window)
     }
 
-    /// `object` queried for `iid` (released when dropped), or `None` if it doesn't implement it.
-    fn query(object: &impl Interface, iid: &GUID) -> Option<IUnknown> {
-        let mut raw = ptr::null_mut();
-        // SAFETY: plain QueryInterface; on success `raw` holds a reference we now own.
-        unsafe { object.query(iid, &raw mut raw) }.ok().ok()?;
-        // SAFETY: an owned, non-null interface pointer, released by IUnknown's Drop.
-        Some(unsafe { IUnknown::from_raw(raw) })
-    }
-
     /// `cred.RequestSignAsync`, owned by `owner` (a `WindowId`) where Windows can do that.
     fn request_sign(
         cred: &KeyCredential,
@@ -362,20 +356,24 @@ mod imp {
         owner: Option<u64>,
     ) -> windows::core::Result<IAsyncOperation<KeyCredentialOperationResult>> {
         if let Some(window) = owner
-            && let Some(with_window) = query(cred, &IID_KEY_CREDENTIAL_WITH_WINDOW)
+            && let Ok(with_window) = cred.cast::<IKeyCredentialWithWindow>()
         {
-            let this = with_window.as_raw();
-            // SAFETY: `this` answered QueryInterface for IKeyCredentialWithWindow, whose vtable
-            // is IInspectable's followed by RequestSignForWindowAsync.
-            let vtbl = unsafe { &**this.cast::<*const KeyCredentialWithWindowVtbl>() };
             let mut op = ptr::null_mut();
-            // SAFETY: arguments as the method declares them; `data` stays alive for the call.
+            // SAFETY: arguments match `IKeyCredentialWithWindow::RequestSignForWindowAsync`; `data`
+            // stays alive for the call, and when non-null on success `op` is an owned IAsyncOperation.
             unsafe {
-                (vtbl.request_sign_for_window_async)(this, window, data.as_raw(), &raw mut op)
+                (Interface::vtable(&with_window).request_sign_for_window_async)(
+                    with_window.as_raw(),
+                    window,
+                    data.as_raw(),
+                    &raw mut op,
+                )
+                .ok()?;
+                if op.is_null() {
+                    return Err(windows::core::Error::from(E_POINTER));
+                }
+                return Ok(IAsyncOperation::from_raw(op));
             }
-            .ok()?;
-            // SAFETY: on success `op` is an owned IAsyncOperation<KeyCredentialOperationResult>.
-            return Ok(unsafe { IAsyncOperation::from_raw(op) });
         }
         cred.RequestSignAsync(data)
     }
@@ -386,28 +384,36 @@ mod imp {
         owner: Option<u64>,
     ) -> windows::core::Result<IAsyncOperation<KeyCredentialRetrievalResult>> {
         if let Some(window) = owner
-            && let Ok(factory) = windows::core::factory::<KeyCredentialManager, IInspectable>()
-            && let Some(statics) = query(&factory, &IID_KEY_CREDENTIAL_MANAGER_CREATE_WITH_WINDOW)
+            && let Ok(statics) = windows::core::factory::<
+                KeyCredentialManager,
+                IKeyCredentialManagerCreateWithWindowStatics,
+            >()
         {
-            let this = statics.as_raw();
-            // SAFETY: `this` answered QueryInterface for
-            // IKeyCredentialManagerCreateWithWindowStatics: IInspectable, then this one method.
-            let vtbl = unsafe { &**this.cast::<*const KeyCredentialManagerCreateWithWindowVtbl>() };
+            const {
+                assert!(
+                    size_of::<HSTRING>() == size_of::<*mut c_void>()
+                        && align_of::<HSTRING>() == align_of::<*mut c_void>(),
+                    "HSTRING ABI must match a single pointer handle"
+                );
+            }
             let mut op = ptr::null_mut();
-            // SAFETY: arguments as the method declares them. The HSTRING is passed by its handle
-            // (an in-parameter: the callee doesn't take ownership), as windows-rs passes them.
+            // SAFETY: arguments match `RequestCreateForWindowAsync`; `name` is an in-parameter
+            // passed by HSTRING handle (layout asserted above) as windows-rs does, and when
+            // non-null on success `op` is an owned IAsyncOperation.
             unsafe {
-                (vtbl.request_create_for_window_async)(
-                    this,
+                (Interface::vtable(&statics).request_create_for_window_async)(
+                    statics.as_raw(),
                     window,
                     std::mem::transmute_copy::<HSTRING, *mut c_void>(name),
                     KeyCredentialCreationOption::FailIfExists.0,
                     &raw mut op,
                 )
+                .ok()?;
+                if op.is_null() {
+                    return Err(windows::core::Error::from(E_POINTER));
+                }
+                return Ok(IAsyncOperation::from_raw(op));
             }
-            .ok()?;
-            // SAFETY: on success `op` is an owned IAsyncOperation<KeyCredentialRetrievalResult>.
-            return Ok(unsafe { IAsyncOperation::from_raw(op) });
         }
         KeyCredentialManager::RequestCreateAsync(name, KeyCredentialCreationOption::FailIfExists)
     }
@@ -607,20 +613,11 @@ mod tests {
         // SAFETY: destroys the window created above, on its own thread.
         let _ = unsafe { DestroyWindow(hwnd) };
         // Wherever Windows has the export, a window of ours must map to an id.
-        let dll: Vec<u16> = "windows.ui.dll\0".encode_utf16().collect();
-        // SAFETY: plain loader calls on a System32 DLL.
-        let exported = unsafe {
-            use windows_sys::Win32::System::LibraryLoader::{
-                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-            };
-            let module = LoadLibraryExW(
-                dll.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            !module.is_null()
-                && GetProcAddress(module, c"GetWindowIdFromWindow".as_ptr().cast()).is_some()
-        };
+        let exported = crate::sys::SystemDll::load("windows.ui.dll").is_some_and(|dll| {
+            // SAFETY: checking symbol existence with matching ABI signature.
+            unsafe { dll.symbol::<unsafe extern "system" fn() -> isize>(c"GetWindowIdFromWindow") }
+                .is_some()
+        });
         if exported {
             assert!(matches!(id, Some(v) if v != 0), "no WindowId: {id:?}");
         } else {

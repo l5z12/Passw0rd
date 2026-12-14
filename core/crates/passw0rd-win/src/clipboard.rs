@@ -51,8 +51,8 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::ClipboardError;
+    use crate::sys::wide;
     use std::ffi::c_void;
-    use std::ptr;
     use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -88,41 +88,94 @@ mod imp {
         }
     }
 
-    /// Copies `bytes` into a new moveable global block owned by the caller (until handed to the
-    /// clipboard).
-    fn global_from(bytes: &[u8]) -> Result<HGLOBAL, ClipboardError> {
-        // SAFETY: plain allocation call.
-        let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) };
-        if h.is_null() {
-            return Err(ClipboardError::Failed);
+    /// A moveable global memory block owned by us until transferred to the clipboard.
+    struct OwnedGlobal(HGLOBAL);
+
+    impl OwnedGlobal {
+        fn alloc(len: usize) -> Result<Self, ClipboardError> {
+            // SAFETY: plain allocation call.
+            let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) };
+            if h.is_null() {
+                return Err(ClipboardError::Failed);
+            }
+            Ok(Self(h))
         }
-        // SAFETY: `h` is a valid moveable block of at least `bytes.len()` bytes.
-        let p = unsafe { GlobalLock(h) };
-        if p.is_null() {
-            // SAFETY: freeing the block we just allocated.
-            unsafe { GlobalFree(h) };
-            return Err(ClipboardError::Failed);
+
+        fn into_raw(self) -> HGLOBAL {
+            let h = self.0;
+            std::mem::forget(self);
+            h
         }
-        // SAFETY: `p` points to at least `bytes.len()` writable bytes; regions don't overlap.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len()) };
-        // SAFETY: matches the GlobalLock above.
-        unsafe { GlobalUnlock(h) };
-        Ok(h)
+    }
+
+    impl Drop for OwnedGlobal {
+        fn drop(&mut self) {
+            // Wipe before freeing in case ownership never transferred on a sensitive copy.
+            // SAFETY: still owned by us; lock and zeroize the allocated size before freeing.
+            if let Ok(lock) = unsafe { LockedGlobal::lock(self.0) } {
+                // SAFETY: `self.0` is a valid owned HGLOBAL.
+                let size = unsafe { GlobalSize(self.0) };
+                if size > 0 {
+                    // SAFETY: `lock.ptr` is writable for `size` bytes while locked.
+                    unsafe { std::slice::from_raw_parts_mut(lock.ptr.cast::<u8>(), size) }
+                        .zeroize();
+                }
+            }
+            // SAFETY: still owned by us (ownership never transferred to the clipboard).
+            unsafe { GlobalFree(self.0) };
+        }
+    }
+
+    /// RAII lock on an `HGLOBAL`; unlocks on drop.
+    struct LockedGlobal {
+        handle: HGLOBAL,
+        ptr: *mut c_void,
+    }
+
+    impl LockedGlobal {
+        /// # Safety
+        /// `handle` must be a valid `HGLOBAL` that outlives the returned guard.
+        unsafe fn lock(handle: HGLOBAL) -> Result<Self, ClipboardError> {
+            // SAFETY: guaranteed by caller.
+            let ptr = unsafe { GlobalLock(handle) };
+            if ptr.is_null() {
+                return Err(ClipboardError::Failed);
+            }
+            Ok(Self { handle, ptr })
+        }
+    }
+
+    impl Drop for LockedGlobal {
+        fn drop(&mut self) {
+            // SAFETY: matches the successful `GlobalLock` in `lock`.
+            unsafe { GlobalUnlock(self.handle) };
+        }
+    }
+
+    /// Copies `bytes` into a new moveable global block owned by the caller.
+    fn global_from(bytes: &[u8]) -> Result<OwnedGlobal, ClipboardError> {
+        let block = OwnedGlobal::alloc(bytes.len())?;
+        // SAFETY: `block.0` is a valid owned HGLOBAL of at least `bytes.len()` bytes.
+        let lock = unsafe { LockedGlobal::lock(block.0) }?;
+        // SAFETY: `lock.ptr` points to at least `bytes.len()` writable bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(lock.ptr.cast::<u8>(), bytes.len()) };
+        dst.copy_from_slice(bytes);
+        drop(lock);
+        Ok(block)
     }
 
     fn set(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
-        let h = global_from(bytes)?;
-        // SAFETY: the clipboard is open and emptied by us; on success the system owns `h`.
-        if unsafe { SetClipboardData(format, h as HANDLE) }.is_null() {
-            // SAFETY: ownership did not transfer, so we still own `h`.
-            unsafe { GlobalFree(h) };
+        let block = global_from(bytes)?;
+        // SAFETY: the clipboard is open and emptied by us; on success the system owns the handle.
+        if unsafe { SetClipboardData(format, block.0 as HANDLE) }.is_null() {
             return Err(ClipboardError::Failed);
         }
+        let _ = block.into_raw();
         Ok(())
     }
 
     fn register(name: &str) -> u32 {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = wide(name);
         // SAFETY: NUL-terminated string.
         unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
     }
@@ -180,24 +233,14 @@ mod imp {
         if h.is_null() {
             return Err(ClipboardError::NoText);
         }
+        let global = h as HGLOBAL;
         // SAFETY: CF_UNICODETEXT data is an HGLOBAL.
-        let size = unsafe { GlobalSize(h as HGLOBAL) } / 2;
-        // SAFETY: as above.
-        let p = unsafe { GlobalLock(h as HGLOBAL) }.cast::<u16>();
-        if p.is_null() {
-            return Err(ClipboardError::Failed);
-        }
-        let mut out = Zeroizing::new(Vec::new());
-        for i in 0..size {
-            // SAFETY: `i < size` keeps reads inside the locked block.
-            let unit = unsafe { p.add(i).read() };
-            if unit == 0 {
-                break;
-            }
-            out.push(unit);
-        }
-        // SAFETY: matches the GlobalLock above.
-        unsafe { GlobalUnlock(h as HGLOBAL) };
+        let units = unsafe { GlobalSize(global) } / 2;
+        // SAFETY: `global` stays valid while `_open` holds the clipboard open.
+        let lock = unsafe { LockedGlobal::lock(global) }?;
+        // SAFETY: GlobalAlloc blocks are at least 8-byte aligned; `units` u16s fit in GlobalSize.
+        let slice = unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u16>(), units) };
+        let out = Zeroizing::new(slice.iter().copied().take_while(|&u| u != 0).collect());
         Ok(out)
     }
 }

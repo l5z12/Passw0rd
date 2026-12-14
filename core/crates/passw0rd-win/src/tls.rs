@@ -121,7 +121,8 @@ mod imp {
             if simple.cElement == 0 || simple.rgpElement.is_null() {
                 return None;
             }
-            let last = (*simple.rgpElement.add(simple.cElement as usize - 1)).as_ref()?;
+            let elements = std::slice::from_raw_parts(simple.rgpElement, simple.cElement as usize);
+            let last = (*elements.last()?).as_ref()?;
             let root = last.pCertContext.as_ref()?;
             let info = root.pCertInfo.as_ref()?;
 

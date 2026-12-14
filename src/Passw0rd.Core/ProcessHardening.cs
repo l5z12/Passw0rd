@@ -59,10 +59,9 @@ public static class ProcessHardening
     /// Applies the requested mitigations to the current process. Call first thing in <c>Main</c>,
     /// before other native libraries load. Returns the measures that were actually applied.
     /// </summary>
-    public static unsafe HardeningMeasures Apply(HardeningMeasures requested)
+    public static HardeningMeasures Apply(HardeningMeasures requested)
     {
-        uint applied = 0;
-        var status = (CoreStatus)CoreNative.HardenProcess((uint)requested, &applied);
+        var status = (CoreStatus)CoreNative.HardenProcess((uint)requested, out var applied);
         return status == CoreStatus.Ok
             ? (HardeningMeasures)applied
             : throw new CoreException(status, "harden_process");

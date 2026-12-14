@@ -10,8 +10,8 @@
 //! - [`operation_key`] checks the signature Windows puts on every request it sends to a passkey
 //!   provider.
 //!
-//! Windows decodes the CTAP requests (see `passw0rd-win`); this crate encodes the CBOR responses
-//! and the parts that are CBOR inside them (public keys, getInfo) via [`cbor`].
+//! This crate encodes the CBOR responses, decodes CTAP2 requests, and handles the CBOR structures
+//! inside them (public keys, getInfo) via [`cbor`].
 
 pub mod cbor;
 pub mod operation_key;
@@ -56,6 +56,182 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A decoded CTAP2 `authenticatorMakeCredential` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MakeCredentialRequest {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_id: Vec<u8>,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub client_data_hash: Vec<u8>,
+    /// COSE algorithms the relying party accepts, most preferred first.
+    pub algorithms: Vec<i32>,
+    /// The user's existing credentials: holding one of them refuses the request.
+    pub exclude: Vec<Vec<u8>>,
+    /// The `rk` option (`None`: not given).
+    pub resident_key: Option<bool>,
+    /// The `uv` option (`None`: not given).
+    pub user_verification: Option<bool>,
+}
+
+/// A decoded CTAP2 `authenticatorGetAssertion` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GetAssertionRequest {
+    pub rp_id: String,
+    pub client_data_hash: Vec<u8>,
+    /// The credentials the relying party accepts (`None`: any discoverable credential;
+    /// `Some(ids)`: only credentials matching one of `ids`, never falling back to discoverable).
+    pub allow: Option<Vec<Vec<u8>>>,
+    pub user_verification: Option<bool>,
+}
+
+fn decode_ctap_map(encoded: &[u8], command: u8, keep_keys: &[i128]) -> Result<Value> {
+    let payload = encoded.strip_prefix(&[command]).unwrap_or(encoded);
+    cbor::decode_filtered_map(payload, keep_keys)
+}
+
+fn credential_ids(list: Option<&Value>) -> Result<Option<Vec<Vec<u8>>>> {
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let items = list
+        .as_array()
+        .ok_or(Error::Malformed("credential list must be an array"))?;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item
+            .get_text("type")
+            .and_then(Value::as_text)
+            .ok_or(Error::Malformed("credential descriptor missing type"))?;
+        if kind != "public-key" {
+            continue;
+        }
+        let id = item
+            .get_text("id")
+            .and_then(Value::as_bytes)
+            .ok_or(Error::Malformed("credential descriptor missing id"))?;
+        if !id.is_empty() {
+            ids.push(id.to_vec());
+        }
+    }
+    Ok(Some(ids))
+}
+
+fn option_bool(options: Option<&Value>, key: &str) -> Result<Option<bool>> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    if !matches!(options, Value::Map(_)) {
+        return Err(Error::Malformed("options must be a map"));
+    }
+    let Some(value) = options.get_text(key) else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or(Error::Malformed("option value must be a boolean"))
+}
+
+/// Decodes a CTAP2 `authenticatorMakeCredential` request (with or without the leading `0x01`
+/// command byte).
+pub fn decode_make_credential(encoded: &[u8]) -> Result<MakeCredentialRequest> {
+    let map = decode_ctap_map(encoded, 0x01, &[1, 2, 3, 4, 5, 7])?;
+    let client_data_hash = map
+        .get_int(1)
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Malformed("missing clientDataHash"))?
+        .to_vec();
+    let rp = map.get_int(2).ok_or(Error::Malformed("missing rp"))?;
+    let rp_id = rp
+        .get_text("id")
+        .and_then(Value::as_text)
+        .ok_or(Error::Malformed("missing rp.id"))?
+        .to_owned();
+    let rp_name = rp
+        .get_text("name")
+        .and_then(Value::as_text)
+        .unwrap_or_default()
+        .to_owned();
+    let user = map.get_int(3).ok_or(Error::Malformed("missing user"))?;
+    let user_id = user
+        .get_text("id")
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Malformed("missing user.id"))?
+        .to_vec();
+    let user_name = user
+        .get_text("name")
+        .and_then(Value::as_text)
+        .unwrap_or_default()
+        .to_owned();
+    let user_display_name = user
+        .get_text("displayName")
+        .and_then(Value::as_text)
+        .unwrap_or_default()
+        .to_owned();
+    let params = map
+        .get_int(4)
+        .and_then(Value::as_array)
+        .ok_or(Error::Malformed("missing pubKeyCredParams"))?;
+    let mut algorithms = Vec::with_capacity(params.len());
+    for p in params {
+        if p.get_text("type").and_then(Value::as_text) != Some("public-key") {
+            continue;
+        }
+        if let Some(alg) = p
+            .get_text("alg")
+            .and_then(Value::as_int)
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            algorithms.push(alg);
+        }
+    }
+    let exclude = credential_ids(map.get_int(5))?.unwrap_or_default();
+    let options = map.get_int(7);
+    let resident_key = option_bool(options, "rk")?;
+    let user_verification = option_bool(options, "uv")?;
+    Ok(MakeCredentialRequest {
+        rp_id,
+        rp_name,
+        user_id,
+        user_name,
+        user_display_name,
+        client_data_hash,
+        algorithms,
+        exclude,
+        resident_key,
+        user_verification,
+    })
+}
+
+/// Decodes a CTAP2 `authenticatorGetAssertion` request (with or without the leading `0x02`
+/// command byte).
+pub fn decode_get_assertion(encoded: &[u8]) -> Result<GetAssertionRequest> {
+    let map = decode_ctap_map(encoded, 0x02, &[1, 2, 3, 5])?;
+    let rp_id = map
+        .get_int(1)
+        .and_then(Value::as_text)
+        .ok_or(Error::Malformed("missing rpId"))?
+        .to_owned();
+    let client_data_hash = map
+        .get_int(2)
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Malformed("missing clientDataHash"))?
+        .to_vec();
+    let allow = credential_ids(map.get_int(3))?;
+    let user_verification = option_bool(map.get_int(5), "uv")?;
+    Ok(GetAssertionRequest {
+        rp_id,
+        client_data_hash,
+        allow,
+        user_verification,
+    })
+}
 
 /// The CTAP2 `authenticatorGetInfo` response (without the status byte) that Windows shows
 /// relying parties: FIDO 2.0/2.1, Passw0rd's AAGUID, discoverable credentials, user presence and
@@ -208,5 +384,133 @@ mod tests {
     fn aaguid_is_a_v4_uuid() {
         assert_eq!(AAGUID[6] >> 4, 4);
         assert_eq!(AAGUID[8] >> 6, 0b10);
+    }
+
+    #[test]
+    fn decodes_ctap2_requests_with_or_without_command_byte() {
+        let t = Value::text;
+        let make_raw = cbor::encode(&Value::Map(vec![
+            (Value::Int(1), Value::Bytes(vec![0x11; 32])),
+            (
+                Value::Int(2),
+                Value::Map(vec![(t("id"), t("example.com")), (t("name"), t("Example"))]),
+            ),
+            (
+                Value::Int(3),
+                Value::Map(vec![
+                    (t("id"), Value::Bytes(vec![1, 2, 3])),
+                    (t("name"), t("alice@example.com")),
+                    (t("displayName"), t("Alice")),
+                ]),
+            ),
+            (
+                Value::Int(4),
+                Value::Array(vec![
+                    Value::Map(vec![
+                        (t("alg"), Value::Int(-7)),
+                        (t("type"), t("public-key")),
+                    ]),
+                    Value::Map(vec![
+                        (t("alg"), Value::Int(-257)),
+                        (t("type"), t("public-key")),
+                    ]),
+                ]),
+            ),
+            (
+                Value::Int(5),
+                Value::Array(vec![Value::Map(vec![
+                    (t("id"), Value::Bytes(vec![0xaa, 0xbb])),
+                    (t("type"), t("public-key")),
+                ])]),
+            ),
+            (
+                Value::Int(7),
+                Value::Map(vec![
+                    (t("rk"), Value::Bool(true)),
+                    (t("uv"), Value::Bool(false)),
+                ]),
+            ),
+        ]));
+        for input in [make_raw.clone(), [&[0x01][..], &make_raw].concat()] {
+            let make = decode_make_credential(&input).unwrap();
+            assert_eq!(make.rp_id, "example.com");
+            assert_eq!(make.rp_name, "Example");
+            assert_eq!(make.user_id, [1, 2, 3]);
+            assert_eq!(make.user_name, "alice@example.com");
+            assert_eq!(make.user_display_name, "Alice");
+            assert_eq!(make.client_data_hash, [0x11; 32]);
+            assert_eq!(make.algorithms, [-7, -257]);
+            assert_eq!(make.exclude, [vec![0xaa, 0xbb]]);
+            assert_eq!(make.resident_key, Some(true));
+            assert_eq!(make.user_verification, Some(false));
+        }
+
+        let get_raw = cbor::encode(&Value::Map(vec![
+            (Value::Int(1), t("example.com")),
+            (Value::Int(2), Value::Bytes(vec![0x22; 32])),
+            (
+                Value::Int(3),
+                Value::Array(vec![Value::Map(vec![
+                    (t("id"), Value::Bytes(vec![9, 8, 7])),
+                    (t("type"), t("public-key")),
+                ])]),
+            ),
+            (
+                Value::Int(5),
+                Value::Map(vec![(t("uv"), Value::Bool(true))]),
+            ),
+        ]));
+        for input in [get_raw.clone(), [&[0x02][..], &get_raw].concat()] {
+            let get = decode_get_assertion(&input).unwrap();
+            assert_eq!(get.rp_id, "example.com");
+            assert_eq!(get.client_data_hash, [0x22; 32]);
+            assert_eq!(get.allow, Some(vec![vec![9, 8, 7]]));
+            assert_eq!(get.user_verification, Some(true));
+        }
+
+        // Unknown/extension keys containing CBOR tags and floats are skipped cleanly.
+        let mut with_ext = vec![0xa3]; // 3-entry map
+        with_ext.extend_from_slice(&cbor::encode(&Value::Int(1)));
+        with_ext.extend_from_slice(&cbor::encode(&t("example.com")));
+        with_ext.extend_from_slice(&cbor::encode(&Value::Int(2)));
+        with_ext.extend_from_slice(&cbor::encode(&Value::Bytes(vec![0x22; 32])));
+        // key 4 (extensions): { "f": float16(0.0), "t": tag(0, "x") }
+        with_ext.extend_from_slice(&[
+            0x04, 0xa2, 0x61, b'f', 0xf9, 0x00, 0x00, 0x61, b't', 0xc0, 0x61, b'x',
+        ]);
+        let ext_req = decode_get_assertion(&with_ext).unwrap();
+        assert_eq!(ext_req.rp_id, "example.com");
+        assert_eq!(ext_req.allow, None);
+
+        // Non-empty allowList with only non-public-key entries stays Some(vec![]) (never widens
+        // to discoverable credentials).
+        let filtered_allow = cbor::encode(&Value::Map(vec![
+            (Value::Int(1), t("example.com")),
+            (Value::Int(2), Value::Bytes(vec![0x22; 32])),
+            (
+                Value::Int(3),
+                Value::Array(vec![Value::Map(vec![
+                    (t("id"), Value::Bytes(vec![1])),
+                    (t("type"), t("other-kind")),
+                ])]),
+            ),
+        ]));
+        assert_eq!(
+            decode_get_assertion(&filtered_allow).unwrap().allow,
+            Some(Vec::new())
+        );
+
+        // Non-bool options are rejected.
+        let bad_opt = cbor::encode(&Value::Map(vec![
+            (Value::Int(1), t("example.com")),
+            (Value::Int(2), Value::Bytes(vec![0x22; 32])),
+            (Value::Int(5), Value::Map(vec![(t("uv"), Value::Int(1))])),
+        ]));
+        assert!(decode_get_assertion(&bad_opt).is_err());
+
+        assert!(decode_make_credential(b"\xff\x00garbage").is_err());
+        assert!(decode_get_assertion(b"\xff\x00garbage").is_err());
+        assert!(decode_make_credential(&[]).is_err());
+        assert!(decode_get_assertion(&[0x02]).is_err());
     }
 }

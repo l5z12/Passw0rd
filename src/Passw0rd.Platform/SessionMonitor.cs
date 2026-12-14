@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Windows.Win32;
 using Windows.Win32.Foundation;
@@ -10,17 +11,33 @@ namespace Passw0rd.Platform;
 /// </summary>
 public sealed unsafe partial class SessionMonitor : IDisposable
 {
-    private const nuint SubclassId = 0x5057_3044; // "PW0D"
+    private const uint WmNcDestroy = 0x0082;
+    private static long s_nextToken;
+    private static readonly ConcurrentDictionary<nint, SessionMonitor> s_monitors = new();
+
     private readonly HWND _hwnd;
-    private GCHandle _self;
+    private readonly nint _token;
+    private int _disposed;
+
+    private static nint NextToken()
+    {
+        nint token;
+        do
+        {
+            token = (nint)Interlocked.Increment(ref s_nextToken);
+        }
+        while (token == 0);
+        return token;
+    }
 
     public SessionMonitor(nint hwnd)
     {
         _hwnd = new HWND(hwnd);
-        _self = GCHandle.Alloc(this);
-        if (!PInvoke.SetWindowSubclass(_hwnd, &SubclassProc, SubclassId, (nuint)GCHandle.ToIntPtr(_self)))
+        _token = NextToken();
+        s_monitors[_token] = this;
+        if (!PInvoke.SetWindowSubclass(_hwnd, &SubclassProc, (nuint)_token, (nuint)_token))
         {
-            _self.Free();
+            s_monitors.TryRemove(_token, out _);
             throw new InvalidOperationException("Could not monitor session events.");
         }
         _ = PInvoke.WTSRegisterSessionNotification(_hwnd, PInvoke.NOTIFY_FOR_THIS_SESSION);
@@ -39,7 +56,14 @@ public sealed unsafe partial class SessionMonitor : IDisposable
     {
         try
         {
-            if (GCHandle.FromIntPtr((nint)refData).Target is SessionMonitor monitor)
+            if (msg == WmNcDestroy)
+            {
+                _ = PInvoke.WTSUnRegisterSessionNotification(hwnd);
+                _ = PInvoke.RemoveWindowSubclass(hwnd, &SubclassProc, id);
+                if (s_monitors.TryRemove((nint)refData, out var destroyed))
+                    Interlocked.Exchange(ref destroyed._disposed, 1);
+            }
+            else if (s_monitors.TryGetValue((nint)refData, out var monitor))
             {
                 if (msg == PInvoke.WM_WTSSESSION_CHANGE)
                 {
@@ -65,12 +89,16 @@ public sealed unsafe partial class SessionMonitor : IDisposable
         return PInvoke.DefSubclassProc(hwnd, msg, wParam, lParam);
     }
 
+    /// <summary>
+    /// Removes the window subclass and session notification registration. Must be called on the
+    /// window's owning UI thread (Comctl32 subclass APIs are not thread-safe).
+    /// </summary>
     public void Dispose()
     {
-        if (!_self.IsAllocated)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        s_monitors.TryRemove(_token, out _);
         _ = PInvoke.WTSUnRegisterSessionNotification(_hwnd);
-        _ = PInvoke.RemoveWindowSubclass(_hwnd, &SubclassProc, SubclassId);
-        _self.Free();
+        _ = PInvoke.RemoveWindowSubclass(_hwnd, &SubclassProc, (nuint)_token);
     }
 }

@@ -4,12 +4,14 @@
 //! The decoder reads untrusted input. It rejects indefinite lengths, tags, floats, trailing bytes
 //! and nesting deeper than [`MAX_DEPTH`], and never allocates more than the input could hold.
 
+use std::collections::HashSet;
+
 use crate::{Error, Result};
 
 /// Deepest nesting the decoder accepts (CTAP messages need about four levels).
 pub const MAX_DEPTH: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Int(i128),
     Bytes(Vec<u8>),
@@ -112,7 +114,11 @@ fn encode_into(out: &mut Vec<u8>, v: &Value) {
             if *i >= 0 {
                 head(out, 0, u64::try_from(*i).unwrap_or(u64::MAX));
             } else {
-                head(out, 1, u64::try_from(-1 - *i).unwrap_or(u64::MAX));
+                let neg = (-1i128)
+                    .checked_sub(*i)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(u64::MAX);
+                head(out, 1, neg);
             }
         }
         Value::Bytes(b) => {
@@ -160,6 +166,40 @@ pub fn decode(input: &[u8]) -> Result<Value> {
         return Err(Error::Malformed("trailing bytes after CBOR value"));
     }
     Ok(v)
+}
+
+/// Decodes a top-level CBOR map, decoding only entries whose integer key is in `keep_keys` and
+/// skipping all other well-formed CBOR values (including tags, floats, and simple values inside
+/// ignored extensions or future CTAP2 keys) within [`MAX_DEPTH`].
+pub(crate) fn decode_filtered_map(input: &[u8], keep_keys: &[i128]) -> Result<Value> {
+    let mut r = Reader {
+        data: input,
+        pos: 0,
+    };
+    let (major, _, arg) = r.head()?;
+    if major != 5 {
+        return Err(Error::Malformed("CTAP2 request must be a CBOR map"));
+    }
+    let n = r.len(arg, 2)?;
+    let mut seen_keys = HashSet::with_capacity(n);
+    let mut kept = Vec::new();
+    for _ in 0..n {
+        let k = r.value(1)?;
+        let keep = k.as_int().is_some_and(|i| keep_keys.contains(&i));
+        if !seen_keys.insert(k.clone()) {
+            return Err(Error::Malformed("duplicate CBOR map key"));
+        }
+        if keep {
+            let v = r.value(1)?;
+            kept.push((k, v));
+        } else {
+            r.skip_value(1)?;
+        }
+    }
+    if r.pos != input.len() {
+        return Err(Error::Malformed("trailing bytes after CBOR value"));
+    }
+    Ok(Value::Map(kept))
 }
 
 struct Reader<'a> {
@@ -243,11 +283,12 @@ impl Reader<'_> {
             }
             5 => {
                 let n = self.len(arg, 2)?;
+                let mut seen = HashSet::with_capacity(n);
                 let mut entries = Vec::with_capacity(n);
                 for _ in 0..n {
                     let k = self.value(depth + 1)?;
                     let v = self.value(depth + 1)?;
-                    if entries.iter().any(|(e, _)| *e == k) {
+                    if !seen.insert(k.clone()) {
                         return Err(Error::Malformed("duplicate CBOR map key"));
                     }
                     entries.push((k, v));
@@ -262,6 +303,47 @@ impl Reader<'_> {
             },
             _ => return Err(Error::Malformed("unsupported CBOR type")),
         })
+    }
+
+    /// Skips any well-formed definite-length CBOR item (including tags, floats, and simple values)
+    /// without allocating, while still enforcing [`MAX_DEPTH`] and length bounds.
+    fn skip_value(&mut self, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Malformed("CBOR nested too deeply"));
+        }
+        let (major, info, arg) = self.head()?;
+        match major {
+            0 | 1 => Ok(()),
+            2 => {
+                let n = self.len(arg, 1)?;
+                let _ = self.take(n)?;
+                Ok(())
+            }
+            3 => {
+                let n = self.len(arg, 1)?;
+                std::str::from_utf8(self.take(n)?)
+                    .map_err(|_| Error::Malformed("CBOR text is not UTF-8"))?;
+                Ok(())
+            }
+            4 => {
+                let n = self.len(arg, 1)?;
+                for _ in 0..n {
+                    self.skip_value(depth + 1)?;
+                }
+                Ok(())
+            }
+            5 => {
+                let n = self.len(arg, 2)?;
+                for _ in 0..n {
+                    self.skip_value(depth + 1)?;
+                    self.skip_value(depth + 1)?;
+                }
+                Ok(())
+            }
+            6 => self.skip_value(depth + 1),
+            7 if info <= 27 => Ok(()),
+            _ => Err(Error::Malformed("unsupported CBOR type")),
+        }
     }
 }
 

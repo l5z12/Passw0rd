@@ -87,17 +87,17 @@ pub fn user_handle(c: &Fido2Credential) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Whether `c` can answer a sign-in to `rp_id`: with `allow` (the credential IDs the relying
-/// party named) it must be one of them; without, it must be discoverable.
+/// Whether `c` can answer a sign-in to `rp_id`: with `allow` (`Some(ids)` named by the relying
+/// party) it must match one of them; with `None`, it must be discoverable.
 #[must_use]
-pub fn usable_for(c: &Fido2Credential, rp_id: &str, allow: &[Vec<u8>]) -> bool {
+pub fn usable_for(c: &Fido2Credential, rp_id: &str, allow: Option<&[Vec<u8>]>) -> bool {
     if !c.rp_id.eq_ignore_ascii_case(rp_id) {
         return false;
     }
-    if allow.is_empty() {
-        return c.discoverable;
+    match allow {
+        None => c.discoverable,
+        Some(ids) => credential_id(c).is_some_and(|id| ids.contains(&id)),
     }
-    credential_id(c).is_some_and(|id| allow.contains(&id))
 }
 
 /// Whether `c` is one of the credentials a registration excludes (the user already has a
@@ -328,20 +328,21 @@ mod tests {
     fn choosing_passkeys() {
         let mut c = register(&new_passkey(), false, 0).unwrap();
         let id = c.credential_id.clone();
-        assert!(usable_for(&c.credential, "webauthn.io", &[]));
+        assert!(usable_for(&c.credential, "webauthn.io", None));
         assert!(usable_for(
             &c.credential,
             "webauthn.io",
-            &[vec![9], id.clone()]
+            Some(&[vec![9], id.clone()])
         ));
-        assert!(!usable_for(&c.credential, "webauthn.io", &[vec![9]]));
-        assert!(!usable_for(&c.credential, "other.io", &[]));
+        assert!(!usable_for(&c.credential, "webauthn.io", Some(&[])));
+        assert!(!usable_for(&c.credential, "webauthn.io", Some(&[vec![9]])));
+        assert!(!usable_for(&c.credential, "other.io", None));
         c.credential.discoverable = false;
-        assert!(!usable_for(&c.credential, "webauthn.io", &[]));
+        assert!(!usable_for(&c.credential, "webauthn.io", None));
         assert!(usable_for(
             &c.credential,
             "webauthn.io",
-            std::slice::from_ref(&id)
+            Some(std::slice::from_ref(&id))
         ));
         assert!(excluded(
             &c.credential,

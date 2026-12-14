@@ -63,22 +63,21 @@ impl std::fmt::Debug for PipeServer {
 
 #[cfg(windows)]
 mod imp {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError,
-        HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
     };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
-        SECURITY_SQOS_PRESENT, WriteFile,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS,
+        SECURITY_IDENTIFICATION,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -86,72 +85,28 @@ mod imp {
         PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
     };
 
     use super::{Client, PipeError, SessionFactory};
+    use crate::sys::{SecurityDescriptor, last_error, owned_handle, wide};
 
-    const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
+    pub(super) type Handle = File;
 
-    pub(super) struct Handle(pub(super) HANDLE);
-
-    // SAFETY: a pipe handle may be used from any thread; each is owned by one thread at a time.
-    unsafe impl Send for Handle {}
-
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            // SAFETY: the handle is valid and closed once.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// Security attributes allowing only the current user (and SYSTEM).
-    struct Security {
-        sd: PSECURITY_DESCRIPTOR,
-        attrs: SECURITY_ATTRIBUTES,
-    }
-
-    impl Drop for Security {
-        fn drop(&mut self) {
-            // SAFETY: `sd` came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
-            unsafe { LocalFree(self.sd as HLOCAL) };
-        }
-    }
-
-    fn security() -> Result<Security, PipeError> {
-        let sid = crate::hardening::current_user_sid().ok_or(PipeError::Os(0))?;
-        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: valid NUL-terminated SDDL; `sd` receives a LocalAlloc'd descriptor.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut sd,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: plain error read.
-            return Err(PipeError::Os(unsafe { GetLastError() }));
-        }
-        Ok(Security {
-            sd,
-            attrs: SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd,
-                bInheritHandle: 0,
-            },
-        })
+    fn raw(h: &Handle) -> HANDLE {
+        h.as_raw_handle().cast()
     }
 
     pub(super) fn create(path: &str, first: bool) -> Result<Handle, PipeError> {
-        let sec = security()?;
+        let sid = crate::hardening::current_user_sid().ok_or(PipeError::Os(0))?;
+        let sd = SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+            .map_err(PipeError::Os)?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: sd.as_ptr(),
+            bInheritHandle: 0,
+        };
         let name = wide(path);
         let open = PIPE_ACCESS_DUPLEX
             | if first {
@@ -169,174 +124,107 @@ mod imp {
                 64 * 1024,
                 64 * 1024,
                 0,
-                &raw const sec.attrs,
+                &raw const attrs,
             )
         };
-        if h == INVALID_HANDLE_VALUE {
-            // SAFETY: plain error read.
-            let e = unsafe { GetLastError() };
+        // SAFETY: `h` is a newly created pipe handle when valid.
+        let Some(owned) = (unsafe { owned_handle(h) }) else {
+            let e = last_error();
             return Err(if e == ERROR_ACCESS_DENIED || e == ERROR_PIPE_BUSY {
                 PipeError::InUse
             } else {
                 PipeError::Os(e)
             });
-        }
-        Ok(Handle(h))
+        };
+        Ok(File::from(owned))
     }
 
     /// Waits for a client. `false` if the wait failed.
     pub(super) fn accept(h: &Handle) -> bool {
         // SAFETY: valid pipe handle, synchronous connect.
-        let ok = unsafe { ConnectNamedPipe(h.0, ptr::null_mut()) };
-        // SAFETY: plain error read.
-        ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+        let ok = unsafe { ConnectNamedPipe(raw(h), ptr::null_mut()) };
+        ok != 0 || last_error() == ERROR_PIPE_CONNECTED
     }
 
     /// Connects to the pipe and disconnects at once (wakes up `accept`).
     pub(super) fn poke(path: &str) {
-        let name = wide(path);
-        // SAFETY: valid name; the handle is closed right away.
-        let h = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        if h != INVALID_HANDLE_VALUE {
-            // SAFETY: the handle was just opened.
-            unsafe { CloseHandle(h) };
-        }
+        let _ = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_ANONYMOUS)
+            .open(path);
     }
 
     fn client_of(h: &Handle) -> Client {
         let mut pid = 0u32;
         // SAFETY: valid pipe handle and out pointer.
-        unsafe { GetNamedPipeClientProcessId(h.0, &raw mut pid) };
+        unsafe { GetNamedPipeClientProcessId(raw(h), &raw mut pid) };
         process(pid)
     }
 
     fn server_of(h: &Handle) -> Client {
         let mut pid = 0u32;
         // SAFETY: valid pipe handle and out pointer.
-        unsafe { GetNamedPipeServerProcessId(h.0, &raw mut pid) };
+        unsafe { GetNamedPipeServerProcessId(raw(h), &raw mut pid) };
         process(pid)
     }
 
     fn process(pid: u32) -> Client {
         let mut image = String::new();
-        // SAFETY: query-only access; the handle is closed below.
-        let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !p.is_null() {
+        // SAFETY: query-only access; wrapped in `OwnedHandle` immediately.
+        let handle =
+            unsafe { owned_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) };
+        if let Some(p) = handle {
             let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            // SAFETY: `buf` holds `len` UTF-16 units.
+            let mut len = u32::try_from(buf.len()).unwrap_or(0);
+            // SAFETY: `p` is an open process handle and `buf` holds `len` UTF-16 units.
             if unsafe {
-                QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+                QueryFullProcessImageNameW(
+                    p.as_raw_handle().cast(),
+                    PROCESS_NAME_WIN32,
+                    buf.as_mut_ptr(),
+                    &raw mut len,
+                )
             } != 0
             {
                 image = String::from_utf16_lossy(&buf[..len as usize]);
             }
-            // SAFETY: opened above.
-            unsafe { CloseHandle(p) };
         }
         Client { pid, image }
     }
 
-    fn read_exact(h: &Handle, buf: &mut [u8]) -> bool {
-        let mut done = 0usize;
-        while done < buf.len() {
-            let mut n = 0u32;
-            let want = u32::try_from(buf.len() - done).unwrap_or(u32::MAX);
-            // SAFETY: the buffer slice holds `want` bytes; synchronous read.
-            let ok = unsafe {
-                ReadFile(
-                    h.0,
-                    buf[done..].as_mut_ptr(),
-                    want,
-                    &raw mut n,
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 || n == 0 {
-                return false;
-            }
-            done += n as usize;
-        }
-        true
-    }
-
-    fn write_all(h: &Handle, data: &[u8]) -> bool {
-        let mut done = 0usize;
-        while done < data.len() {
-            let mut n = 0u32;
-            let want = u32::try_from(data.len() - done).unwrap_or(u32::MAX);
-            // SAFETY: the slice holds `want` bytes; synchronous write.
-            let ok = unsafe {
-                WriteFile(
-                    h.0,
-                    data[done..].as_ptr(),
-                    want,
-                    &raw mut n,
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 || n == 0 {
-                return false;
-            }
-            done += n as usize;
-        }
-        true
-    }
-
-    fn write_frame(h: &Handle, body: &[u8]) -> bool {
+    fn write_frame(mut h: &Handle, body: &[u8]) -> bool {
         let Ok(n) = u32::try_from(body.len()) else {
             return false;
         };
         let mut framed = n.to_be_bytes().to_vec();
         framed.extend_from_slice(body);
-        write_all(h, &framed)
+        h.write_all(&framed).is_ok()
     }
 
-    fn read_frame(h: &Handle, max: usize) -> Option<Vec<u8>> {
+    fn read_frame(mut h: &Handle, max: usize) -> Option<Vec<u8>> {
         let mut len = [0u8; 4];
-        if !read_exact(h, &mut len) {
-            return None;
-        }
+        h.read_exact(&mut len).ok()?;
         let n = u32::from_be_bytes(len) as usize;
         if n > max {
             return None;
         }
         let mut body = vec![0u8; n];
-        read_exact(h, &mut body).then_some(body)
+        h.read_exact(&mut body).ok()?;
+        Some(body)
     }
 
     /// Opens a client end; the server may only identify (not impersonate) this process.
     pub(super) fn connect(path: &str) -> Result<(Handle, Client), PipeError> {
-        let name = wide(path);
-        // SAFETY: valid name; the handle is owned by the returned `Handle`.
-        let h = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            // SAFETY: plain error read.
-            return Err(PipeError::Os(unsafe { GetLastError() }));
-        }
-        let h = Handle(h);
-        let server = server_of(&h);
-        Ok((h, server))
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path)
+            .map_err(|e| PipeError::Os(e.raw_os_error().map_or(0, i32::cast_unsigned)))?;
+        let server = server_of(&file);
+        Ok((file, server))
     }
 
     pub(super) fn call(h: &Handle, body: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -349,21 +237,15 @@ mod imp {
     /// Runs `f` on a thread of its own once process `pid` has exited. `false` when the process
     /// can't be waited on (gone, or no SYNCHRONIZE access).
     pub(super) fn on_exit(pid: u32, f: Box<dyn FnOnce() + Send>) -> bool {
-        use windows_sys::Win32::System::Threading::{
-            INFINITE, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-        };
-        // SAFETY: wait-only access; the handle is owned by the `Handle` below.
-        let p = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if p.is_null() {
+        // SAFETY: wait-only access; wrapped in `OwnedHandle` immediately.
+        let Some(p) = (unsafe { owned_handle(OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)) }) else {
             return false;
-        }
-        let p = Handle(p);
+        };
         std::thread::Builder::new()
             .name("process-exit".into())
             .spawn(move || {
-                let p = p; // The whole `Handle` (Send), not just its raw pointer.
-                // SAFETY: a valid process handle, kept open until the wait ends.
-                unsafe { WaitForSingleObject(p.0, INFINITE) };
+                // SAFETY: `p` is a valid owned process handle kept alive for the wait.
+                unsafe { WaitForSingleObject(p.as_raw_handle().cast(), INFINITE) };
                 drop(p);
                 f();
             })
@@ -379,17 +261,17 @@ mod imp {
         let client = client_of(&h);
         let Some(mut handler) = factory(&client) else {
             // SAFETY: valid pipe handle.
-            unsafe { DisconnectNamedPipe(h.0) };
+            unsafe { DisconnectNamedPipe(raw(&h)) };
             return;
         };
         let mut len = [0u8; 4];
-        while !stop.load(Ordering::SeqCst) && read_exact(&h, &mut len) {
+        while !stop.load(Ordering::SeqCst) && (&h).read_exact(&mut len).is_ok() {
             let n = u32::from_be_bytes(len) as usize;
             if n == 0 || n > max {
                 break;
             }
             let mut body = vec![0u8; n];
-            if !read_exact(&h, &mut body) {
+            if (&h).read_exact(&mut body).is_err() {
                 break;
             }
             let reply = handler(&body);
@@ -398,7 +280,7 @@ mod imp {
             }
         }
         // SAFETY: valid pipe handle.
-        unsafe { DisconnectNamedPipe(h.0) };
+        unsafe { DisconnectNamedPipe(raw(&h)) };
     }
 }
 
@@ -430,7 +312,7 @@ pub fn serve_sessions(
         .name("pipe-server".into())
         .spawn(move || {
             let mut next = Some(first);
-            loop {
+            while !s.load(Ordering::SeqCst) {
                 let h = match next.take() {
                     Some(h) => h,
                     None => match imp::create(&p, false) {
@@ -529,9 +411,19 @@ impl PipeClient {
 impl Drop for PipeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        #[cfg(windows)]
-        imp::poke(&self.name);
         if let Some(t) = self.thread.take() {
+            #[cfg(windows)]
+            {
+                // Poke repeatedly if the first poke landed in the narrow window between an
+                // `accept` returning and the next `create` opening a new pipe instance.
+                for _ in 0..50 {
+                    imp::poke(&self.name);
+                    if t.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             let _ = t.join();
         }
     }

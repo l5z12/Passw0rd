@@ -1079,7 +1079,7 @@ impl Passw0rdKey {
     ) -> passw0rd_bitwarden::webauthn::Assertion {
         use passw0rd_fido2::passkey;
         let c = self.passkey.as_ref().unwrap();
-        assert!(passkey::usable_for(c, &request.rp_id, &[]));
+        assert!(passkey::usable_for(c, &request.rp_id, None));
         let hash = passw0rd_crypto::sha256(&request.client_data_json);
         let s = passkey::sign(c, &request.rp_id, &hash, true).unwrap();
         passw0rd_bitwarden::webauthn::Assertion {

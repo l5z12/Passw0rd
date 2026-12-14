@@ -20,10 +20,9 @@ public static class WindowHardening
     }
 
     /// <summary>Whether the window is currently excluded from capture.</summary>
-    public static unsafe bool IsCaptureExcluded(nint hwnd)
+    public static bool IsCaptureExcluded(nint hwnd)
     {
-        uint affinity = 0;
-        return PInvoke.GetWindowDisplayAffinity(new HWND(hwnd), &affinity)
+        return PInvoke.GetWindowDisplayAffinity(new HWND(hwnd), out var affinity)
             && affinity == (uint)WINDOW_DISPLAY_AFFINITY.WDA_EXCLUDEFROMCAPTURE;
     }
 }

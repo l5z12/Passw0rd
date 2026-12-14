@@ -41,11 +41,10 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::RefusedDll;
+    use crate::sys::{last_error as last_os_code, wide, wide_to_string};
     use std::collections::HashMap;
     use std::io;
-    use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, GetLastError,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     use windows_sys::Win32::System::EventLog::{
         EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery,
@@ -83,10 +82,6 @@ mod imp {
                 unsafe { EvtClose(self.0) };
             }
         }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
     }
 
     fn last_error() -> io::Error {
@@ -155,8 +150,7 @@ mod imp {
                 )
             };
             if ok == 0 {
-                // SAFETY: plain call.
-                let error = unsafe { GetLastError() };
+                let error = last_os_code();
                 if error == ERROR_NO_MORE_ITEMS {
                     break;
                 }
@@ -244,18 +238,27 @@ mod imp {
             if ok != 0 {
                 break;
             }
-            // SAFETY: plain call.
-            let error = unsafe { GetLastError() };
+            let error = last_os_code();
             if error != ERROR_INSUFFICIENT_BUFFER || used as usize <= buffer.len() * 8 {
                 return Err(io::Error::from_raw_os_error(error.cast_signed()));
             }
             buffer.resize((used as usize).div_ceil(8), 0);
         }
-        if count as usize != PATHS.len() {
+        const {
+            assert!(
+                align_of::<u64>() >= align_of::<EVT_VARIANT>(),
+                "buffer must meet EVT_VARIANT alignment"
+            );
+        }
+        if count as usize != PATHS.len()
+            || (used as usize) < PATHS.len() * size_of::<EVT_VARIANT>()
+            || buffer.len() * size_of::<u64>() < PATHS.len() * size_of::<EVT_VARIANT>()
+        {
             return Ok(Row::default());
         }
-        // SAFETY: EvtRender wrote `count` EVT_VARIANTs at the start of the buffer; the strings
-        // and GUIDs they point to lie in the same buffer, which stays untouched while they're read.
+        // SAFETY: EvtRender wrote `count` EVT_VARIANTs at the start of the buffer (alignment and
+        // length verified above); the strings and GUIDs they point to lie in the same buffer, which
+        // stays untouched while they're read.
         let values = unsafe {
             std::slice::from_raw_parts(buffer.as_ptr().cast::<EVT_VARIANT>(), PATHS.len())
         };
@@ -274,18 +277,13 @@ mod imp {
         if v.Type.cast_signed() != EvtVarTypeString {
             return None;
         }
-        // SAFETY: the type says the union holds a NUL-terminated UTF-16 string.
-        unsafe {
-            let p = v.Anonymous.StringVal;
-            if p.is_null() {
-                return None;
-            }
-            let mut len = 0;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+        // SAFETY: the type says the union holds a NUL-terminated UTF-16 string pointer.
+        let p = unsafe { v.Anonymous.StringVal };
+        if p.is_null() {
+            return None;
         }
+        // SAFETY: `p` is non-null and NUL-terminated inside the rendered event buffer.
+        Some(unsafe { wide_to_string(p) })
     }
 
     fn number(v: &EVT_VARIANT) -> Option<u64> {

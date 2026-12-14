@@ -48,8 +48,12 @@ unsafe impl GlobalAlloc for ZeroizingAllocator {
     }
 
     unsafe fn realloc(&self, old: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: the caller guarantees `new_size` rounded up to `layout.align()` does not overflow.
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        if new_size == 0 {
+            return ptr::null_mut();
+        }
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return ptr::null_mut();
+        };
         // SAFETY: `new_layout` has a non-zero size (GlobalAlloc::realloc contract).
         let new = unsafe { System.alloc(new_layout) };
         if new.is_null() {
@@ -100,7 +104,8 @@ mod tests {
             assert!(!q.is_null());
             let s = std::slice::from_raw_parts(q, 16);
             assert_eq!(s, &(0..16u8).collect::<Vec<_>>()[..]);
-            a.dealloc(q, Layout::from_size_align_unchecked(64, 8));
+            let bigger = Layout::from_size_align(64, 8).unwrap_or_else(|_| unreachable!());
+            a.dealloc(q, bigger);
         }
     }
 }

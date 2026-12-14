@@ -1603,6 +1603,7 @@ dependencies = [
  "thiserror",
  "windows",
  "windows-future",
+ "windows-registry",
  "windows-sys 0.101.0",
  "zeroize",
 ]
