@@ -1051,6 +1051,7 @@ mod tests {
             // Drop privileges (e.g. SeDebugPrivilege on elevated CI runners, which bypasses DACLs)
             // so the probe reflects a non-admin process of the same user.
             let _guard = WithoutPrivileges::enter();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             for &tid in &threads {
                 // The user may still query a thread: that is what Task Manager shows.
                 match open_thread(tid, QUERY_LIMITED) {
@@ -1058,12 +1059,24 @@ mod tests {
                     Err(INVALID_PARAMETER) => continue,
                     Err(e) => opened.push(format!("thread {tid}: query refused ({e})")),
                 }
+                // A thread the OS or graphics driver just spawned (e.g. a threadpool worker) can
+                // appear in the snapshot before Windows schedules it to run LdrInitializeThunk and
+                // our DLL_THREAD_ATTACH TLS callback. Wait briefly for that startup window to
+                // close, except for `later` which already ran user code to report its id.
                 for (name, access) in [
                     ("suspend", SUSPEND_RESUME),
                     ("get context", GET_CONTEXT),
                     ("set context", SET_CONTEXT),
                 ] {
-                    match open_thread(tid, access) {
+                    let mut result = open_thread(tid, access);
+                    while Some(tid) != later
+                        && result.is_ok()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        result = open_thread(tid, access);
+                    }
+                    match result {
                         Err(ACCESS_DENIED | INVALID_PARAMETER) => {}
                         other => opened.push(format!("thread {tid}: {name} {other:?}")),
                     }
