@@ -219,12 +219,13 @@ mod hid {
                 VersionNumber: 0,
             };
             // SAFETY: valid handle and out structure with its size set.
-            if !unsafe { HidD_GetAttributes(dev.0, &mut attrs) } || attrs.VendorID != YUBICO_VID {
+            if unsafe { HidD_GetAttributes(dev.0, &mut attrs) } == 0 || attrs.VendorID != YUBICO_VID
+            {
                 continue;
             }
             let mut pp = 0isize;
             // SAFETY: valid handle; the preparsed data is freed below.
-            if !unsafe { HidD_GetPreparsedData(dev.0, &mut pp) } {
+            if unsafe { HidD_GetPreparsedData(dev.0, &mut pp) } == 0 {
                 continue;
             }
             let mut caps = HIDP_CAPS::default();
@@ -248,7 +249,7 @@ mod hid {
             let mut buf = [0u8; 9];
             // SAFETY: a 9-byte buffer (report id 0 + 8 bytes).
             let ok = unsafe { HidD_GetFeature(self.0, buf.as_mut_ptr().cast::<c_void>(), 9) };
-            if !ok {
+            if ok == 0 {
                 return Err(YubiKeyError::Io("reading from the key failed".into()));
             }
             let mut r = [0u8; 8];
@@ -261,7 +262,7 @@ mod hid {
             buf[1..].copy_from_slice(report);
             // SAFETY: a 9-byte buffer (report id 0 + 8 bytes).
             let ok = unsafe { HidD_SetFeature(self.0, buf.as_ptr().cast::<c_void>(), 9) };
-            if !ok {
+            if ok == 0 {
                 return Err(YubiKeyError::Io("writing to the key failed".into()));
             }
             Ok(())
