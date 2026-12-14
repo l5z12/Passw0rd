@@ -50,37 +50,14 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW,
-    };
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use windows_registry::{CURRENT_USER, Type};
 
     pub(super) fn palette_bytes() -> Option<Vec<u8>> {
-        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
-        let value = wide("AccentPalette");
-        let mut buf = [0u8; 64];
-        let mut len = u32::try_from(buf.len()).ok()?;
-        // SAFETY: the strings are NUL-terminated UTF-16; `buf` is writable for `len` bytes and
-        // RegGetValueW writes at most that many, reporting the size it wrote in `len`.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_BINARY,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut len,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        Some(buf[..usize::try_from(len).ok()?.min(buf.len())].to_vec())
+        let key = CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent")
+            .ok()?;
+        let value = key.get_value("AccentPalette").ok()?;
+        (value.ty() == Type::Bytes).then(|| value.to_vec())
     }
 }
 

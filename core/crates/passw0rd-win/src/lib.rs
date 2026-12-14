@@ -3,6 +3,10 @@
 //! On non-Windows hosts (used only to run portable unit tests and fuzzers) every function is a
 //! no-op or reports "unavailable".
 
+#[cfg(windows)]
+mod sys;
+
+#[forbid(unsafe_code)]
 pub mod accent;
 pub mod clipboard;
 pub mod clock;

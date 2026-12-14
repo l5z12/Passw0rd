@@ -114,6 +114,8 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{TpmError, classify};
+    use crate::sys::wide;
+    use std::marker::PhantomData;
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_OAEP_PADDING_INFO, BCRYPT_RSA_ALGORITHM, BCRYPT_SHA1_ALGORITHM,
         BCRYPT_SHA256_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_ALLOW_DECRYPT_FLAG,
@@ -132,10 +134,6 @@ mod imp {
     const RSA_BITS: u32 = 2048;
     const RSA_BYTES: usize = 256;
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     fn check(hr: i32) -> Result<(), TpmError> {
         if hr >= 0 {
             Ok(())
@@ -146,6 +144,47 @@ mod imp {
 
     struct Provider(NCRYPT_PROV_HANDLE);
 
+    impl Provider {
+        fn open_key(&self, key_name: &str) -> Result<Key<'_>, TpmError> {
+            let name = wide(key_name);
+            let mut handle: NCRYPT_KEY_HANDLE = 0;
+            // SAFETY: provider handle is open; name is a NUL-terminated wide string.
+            check(unsafe {
+                NCryptOpenKey(
+                    self.0,
+                    &raw mut handle,
+                    name.as_ptr(),
+                    0,
+                    NCRYPT_SILENT_FLAG,
+                )
+            })?;
+            Ok(Key {
+                handle,
+                _provider: PhantomData,
+            })
+        }
+
+        fn create_key(&self, key_name: &str) -> Result<Key<'_>, TpmError> {
+            let name = wide(key_name);
+            let mut handle: NCRYPT_KEY_HANDLE = 0;
+            // SAFETY: provider handle is open; name and algorithm are NUL-terminated wide strings.
+            check(unsafe {
+                NCryptCreatePersistedKey(
+                    self.0,
+                    &raw mut handle,
+                    BCRYPT_RSA_ALGORITHM,
+                    name.as_ptr(),
+                    0,
+                    NCRYPT_SILENT_FLAG,
+                )
+            })?;
+            Ok(Key {
+                handle,
+                _provider: PhantomData,
+            })
+        }
+    }
+
     impl Drop for Provider {
         fn drop(&mut self) {
             // SAFETY: a handle we opened and free exactly once.
@@ -153,13 +192,18 @@ mod imp {
         }
     }
 
-    struct Key(NCRYPT_KEY_HANDLE);
+    /// A CNG key handle tied to the lifetime of the [`Provider`] that opened it, ensuring
+    /// `NCryptFreeObject(hKey)` always runs before `NCryptFreeObject(hProvider)`.
+    struct Key<'a> {
+        handle: NCRYPT_KEY_HANDLE,
+        _provider: PhantomData<&'a Provider>,
+    }
 
-    impl Key {
+    impl Key<'_> {
         /// Deletes the persisted key; NCryptDeleteKey frees the handle when it succeeds. (The
         /// Platform Crypto Provider refuses NCRYPT_SILENT_FLAG here with NTE_BAD_FLAGS.)
         fn delete(self) -> Result<(), TpmError> {
-            let handle = self.0;
+            let handle = self.handle;
             // SAFETY: a valid key handle; on success the handle is freed by the call.
             let hr = unsafe { NCryptDeleteKey(handle, 0) };
             if hr >= 0 {
@@ -173,7 +217,7 @@ mod imp {
             // SAFETY: `value` is valid for `len` bytes for the duration of the call.
             check(unsafe {
                 NCryptSetProperty(
-                    self.0 as NCRYPT_HANDLE,
+                    self.handle as NCRYPT_HANDLE,
                     property,
                     value.as_ptr(),
                     len,
@@ -183,10 +227,10 @@ mod imp {
         }
     }
 
-    impl Drop for Key {
+    impl Drop for Key<'_> {
         fn drop(&mut self) {
-            // SAFETY: a handle we opened and free exactly once.
-            unsafe { NCryptFreeObject(self.0 as NCRYPT_HANDLE) };
+            // SAFETY: a handle we opened and free exactly once while its provider is still open.
+            unsafe { NCryptFreeObject(self.handle as NCRYPT_HANDLE) };
         }
     }
 
@@ -214,7 +258,7 @@ mod imp {
         })
     }
 
-    fn encrypt(key: &Key, scheme: u8, data: &[u8]) -> Result<Vec<u8>, TpmError> {
+    fn encrypt(key: &Key<'_>, scheme: u8, data: &[u8]) -> Result<Vec<u8>, TpmError> {
         let info = padding(scheme).ok_or(TpmError::Failed(0))?;
         let len = u32::try_from(data.len()).map_err(|_| TpmError::Failed(0))?;
         let mut out = vec![0u8; RSA_BYTES];
@@ -222,7 +266,7 @@ mod imp {
         // SAFETY: input, padding info and output buffers are valid for the call.
         check(unsafe {
             NCryptEncrypt(
-                key.0,
+                key.handle,
                 data.as_ptr(),
                 len,
                 (&raw const info).cast(),
@@ -236,7 +280,7 @@ mod imp {
         Ok(out)
     }
 
-    fn decrypt(key: &Key, scheme: u8, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmError> {
+    fn decrypt(key: &Key<'_>, scheme: u8, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmError> {
         let info = padding(scheme).ok_or(TpmError::Failed(0))?;
         let len = u32::try_from(data.len()).map_err(|_| TpmError::Failed(0))?;
         let mut out = Zeroizing::new(vec![0u8; RSA_BYTES]);
@@ -244,7 +288,7 @@ mod imp {
         // SAFETY: input, padding info and output buffers are valid for the call.
         check(unsafe {
             NCryptDecrypt(
-                key.0,
+                key.handle,
                 data.as_ptr(),
                 len,
                 (&raw const info).cast(),
@@ -270,28 +314,15 @@ mod imp {
         secret: &[u8],
     ) -> Result<Vec<u8>, TpmError> {
         let prov = provider()?;
-        let name = wide(key_name);
-        let mut handle: NCRYPT_KEY_HANDLE = 0;
-        // SAFETY: provider handle is open; name and algorithm are NUL-terminated wide strings.
-        check(unsafe {
-            NCryptCreatePersistedKey(
-                prov.0,
-                &raw mut handle,
-                BCRYPT_RSA_ALGORITHM,
-                name.as_ptr(),
-                0,
-                NCRYPT_SILENT_FLAG,
-            )
-        })?;
-        let key = Key(handle);
+        let key = prov.create_key(key_name)?;
         key.set(NCRYPT_LENGTH_PROPERTY, &RSA_BITS.to_le_bytes())?;
         key.set(
             NCRYPT_KEY_USAGE_PROPERTY,
             &NCRYPT_ALLOW_DECRYPT_FLAG.to_le_bytes(),
         )?;
         key.set(NCRYPT_PCP_USAGEAUTH_PROPERTY, auth)?;
-        // SAFETY: a key handle being created.
-        check(unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) })?;
+        // SAFETY: a key handle being created while its provider is open.
+        check(unsafe { NCryptFinalizeKey(key.handle, NCRYPT_SILENT_FLAG) })?;
 
         // Find a padding this TPM decrypts (OAEP with SHA-256 where supported), and prove the
         // round trip before anything depends on it.
@@ -327,38 +358,15 @@ mod imp {
     ) -> Result<Zeroizing<Vec<u8>>, TpmError> {
         let (&scheme, ciphertext) = sealed.split_first().ok_or(TpmError::Failed(0))?;
         let prov = provider()?;
-        let name = wide(key_name);
-        let mut handle: NCRYPT_KEY_HANDLE = 0;
-        // SAFETY: provider handle is open; name is a NUL-terminated wide string.
-        check(unsafe {
-            NCryptOpenKey(
-                prov.0,
-                &raw mut handle,
-                name.as_ptr(),
-                0,
-                NCRYPT_SILENT_FLAG,
-            )
-        })?;
-        let key = Key(handle);
+        let key = prov.open_key(key_name)?;
         key.set(NCRYPT_PCP_USAGEAUTH_PROPERTY, auth)?;
         decrypt(&key, scheme, ciphertext)
     }
 
     pub(super) fn delete(key_name: &str) -> Result<(), TpmError> {
         let prov = provider()?;
-        let name = wide(key_name);
-        let mut handle: NCRYPT_KEY_HANDLE = 0;
-        // SAFETY: provider handle is open; name is a NUL-terminated wide string.
-        match check(unsafe {
-            NCryptOpenKey(
-                prov.0,
-                &raw mut handle,
-                name.as_ptr(),
-                0,
-                NCRYPT_SILENT_FLAG,
-            )
-        }) {
-            Ok(()) => Key(handle).delete(),
+        match prov.open_key(key_name) {
+            Ok(key) => key.delete(),
             Err(TpmError::KeyMissing) => Ok(()),
             Err(e) => Err(e),
         }

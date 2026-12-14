@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use passw0rd_fido2::passkey::{self, NewPasskey};
+use passw0rd_fido2::{GetAssertionRequest, MakeCredentialRequest};
 use passw0rd_proto::v1::item::Data;
 use passw0rd_proto::v1::response::Result as R;
 use passw0rd_proto::v1::{
@@ -22,7 +23,7 @@ use passw0rd_proto::v1::{
 };
 use passw0rd_vault::document;
 use passw0rd_vault::local_unlock::DeviceProtector;
-use passw0rd_win::plugin::{self, GetAssertionRequest, MakeCredentialRequest};
+use passw0rd_win::plugin;
 use prost::Message;
 
 use crate::core::State;
@@ -103,14 +104,14 @@ pub(crate) fn begin(state: &State, r: &PasskeyBeginRequest) -> Result<R, Failure
             )
         },
     )?;
-    let decode_err = |e: plugin::PluginError| invalid(e.to_string());
+    let decode_err = |e: passw0rd_fido2::Error| invalid(e.to_string());
     let request = match PasskeyOperation::try_from(r.operation) {
-        Ok(PasskeyOperation::Create) => {
-            Decoded::Create(plugin::decode_make_credential(&r.encoded_request).map_err(decode_err)?)
-        }
-        Ok(PasskeyOperation::SignIn) => {
-            Decoded::SignIn(plugin::decode_get_assertion(&r.encoded_request).map_err(decode_err)?)
-        }
+        Ok(PasskeyOperation::Create) => Decoded::Create(
+            passw0rd_fido2::decode_make_credential(&r.encoded_request).map_err(decode_err)?,
+        ),
+        Ok(PasskeyOperation::SignIn) => Decoded::SignIn(
+            passw0rd_fido2::decode_get_assertion(&r.encoded_request).map_err(decode_err)?,
+        ),
         _ => return Err(invalid("unknown passkey operation")),
     };
     let transaction_id = parse_guid(&r.transaction_id)?;
@@ -274,7 +275,7 @@ pub(crate) fn describe(v: &Vaults, id: &str) -> Result<PasskeyRequest, Failure> 
                     for c in login
                         .fido2_credentials
                         .iter()
-                        .filter(|c| passkey::usable_for(c, &r.rp_id, &r.allow))
+                        .filter(|c| passkey::usable_for(c, &r.rp_id, r.allow.as_deref()))
                     {
                         if out.rp_name.is_empty() {
                             out.rp_name.clone_from(&c.rp_name);
@@ -314,7 +315,9 @@ pub(crate) fn verify_user(state: &State, id: &str, hwnd: u64) -> Result<R, Failu
         };
         (p.transaction_id, user, p.rp_id().to_owned())
     };
-    let hwnd = isize::try_from(hwnd).map_err(|_| invalid("bad window handle"))?;
+    let hwnd = usize::try_from(hwnd)
+        .map(|h| h as isize)
+        .map_err(|_| invalid("bad window handle"))?;
     // Not holding the registry lock: the prompt waits for the user.
     plugin::verify_user(hwnd, transaction, &user, &hint).map_err(|e| match e {
         plugin::PluginError::Cancelled => fail(ErrorCode::Cancelled, e.to_string()),
@@ -462,7 +465,7 @@ fn sign_in(
     let credential = login
         .fido2_credentials
         .iter_mut()
-        .find(|c| passkey::usable_for(c, &req.rp_id, &req.allow))
+        .find(|c| passkey::usable_for(c, &req.rp_id, req.allow.as_deref()))
         .ok_or_else(|| {
             fail(
                 ErrorCode::NotFound,
@@ -745,7 +748,7 @@ mod tests {
         Decoded::SignIn(GetAssertionRequest {
             rp_id: "webauthn.io".into(),
             client_data_hash: vec![9; 32],
-            allow: Vec::new(),
+            allow: None,
             user_verification: Some(false),
         })
     }

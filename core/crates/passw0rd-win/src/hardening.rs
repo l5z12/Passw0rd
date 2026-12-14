@@ -117,16 +117,15 @@ mod imp {
         REDIRECTION_TRUST, SANITIZE_PATH, SIDE_CHANNEL, STRICT_HANDLES, SYSTEM_FONTS_ONLY,
         THREAD_DACL,
     };
+    use crate::sys::{
+        SecurityDescriptor, owned_handle, system_directory, wide, wide_to_string, windows_directory,
+    };
     use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use std::sync::atomic::{AtomicPtr, Ordering};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
+    use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, SetKernelObjectSecurity, TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -142,11 +141,8 @@ mod imp {
     use windows_sys::Win32::System::Memory::{
         HeapEnableTerminationOnCorruption, HeapSetInformation,
     };
-    use windows_sys::Win32::System::SystemInformation::{
-        GetSystemDirectoryW, GetWindowsDirectoryW,
-    };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcessToken, OpenThread,
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThread,
         PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy, ProcessDynamicCodePolicy,
         ProcessExtensionPointDisablePolicy, ProcessFontDisablePolicy, ProcessImageLoadPolicy,
         ProcessRedirectionTrustPolicy, ProcessSideChannelIsolationPolicy, ProcessSignaturePolicy,
@@ -306,32 +302,17 @@ mod imp {
 
     /// `PATH=<System32>;<Windows>;<System32>\Wbem`, built from the real system locations.
     pub(super) fn system_path() -> Option<String> {
-        let system = read_dir_api(|buf, len| {
-            // SAFETY: `buf` is valid for `len` u16s.
-            unsafe { GetSystemDirectoryW(buf, len) }
-        })?;
-        let windows = read_dir_api(|buf, len| {
-            // SAFETY: `buf` is valid for `len` u16s.
-            unsafe { GetWindowsDirectoryW(buf, len) }
-        })?;
+        let system = system_directory()?;
+        let windows = windows_directory()?;
         Some(format!("{system};{windows};{system}\\Wbem"))
-    }
-
-    fn read_dir_api(call: impl Fn(*mut u16, u32) -> u32) -> Option<String> {
-        let mut buf = [0u16; 512];
-        let len = call(buf.as_mut_ptr(), buf.len() as u32) as usize;
-        if len == 0 || len >= buf.len() {
-            return None;
-        }
-        String::from_utf16(&buf[..len]).ok()
     }
 
     fn sanitize_path() -> bool {
         let Some(path) = system_path() else {
             return false;
         };
-        let name: Vec<u16> = "PATH\0".encode_utf16().collect();
-        let value: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let name = wide("PATH");
+        let value = wide(&path);
         // SAFETY: both strings are NUL-terminated; SetEnvironmentVariableW serializes access to the
         // process environment block itself (unlike std::env::set_var, no Rust-side state is involved).
         unsafe { SetEnvironmentVariableW(name.as_ptr(), value.as_ptr()) != 0 }
@@ -346,23 +327,12 @@ mod imp {
 
     /// A protected DACL (`D:P`, nothing inherited) giving SYSTEM full access (services, WER) and
     /// the user and OWNER RIGHTS only `user_access`. The OWNER RIGHTS entry takes away the
-    /// READ_CONTROL | WRITE_DAC an owner would otherwise always have. LocalAlloc'd.
-    fn user_limited_descriptor(user_access: u32) -> Option<PSECURITY_DESCRIPTOR> {
+    /// READ_CONTROL | WRITE_DAC an owner would otherwise always have.
+    fn user_limited_descriptor(user_access: u32) -> Option<SecurityDescriptor> {
         let user_sid = current_user_sid()?;
         let sddl =
             format!("D:P(A;;GA;;;SY)(A;;{user_access:#x};;;{user_sid})(A;;{user_access:#x};;;OW)");
-        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `wide` is NUL-terminated; on success `sd` receives a LocalAlloc'd descriptor.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut sd,
-                ptr::null_mut(),
-            )
-        } != 0;
-        (ok && !sd.is_null()).then_some(sd)
+        SecurityDescriptor::from_sddl(&sddl).ok()
     }
 
     /// Sets `sd` as the protected DACL of the object `handle` refers to.
@@ -382,10 +352,7 @@ mod imp {
             return false;
         };
         // SAFETY: GetCurrentProcess returns a pseudo-handle with full access, including WRITE_DAC.
-        let set = set_dacl(unsafe { GetCurrentProcess() }, sd);
-        // SAFETY: `sd` was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-        unsafe { LocalFree(sd as HLOCAL) };
-        set
+        set_dacl(unsafe { GetCurrentProcess() }, sd.as_ptr())
     }
 
     /// Gives every thread of the process the protected thread DACL: the threads running now
@@ -396,73 +363,67 @@ mod imp {
                 return false;
             };
             if THREAD_SD
-                .compare_exchange(ptr::null_mut(), sd, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+                .compare_exchange(
+                    ptr::null_mut(),
+                    sd.as_ptr(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
             {
-                // SAFETY: `sd` was allocated above and lost the race, so nothing else uses it.
-                unsafe { LocalFree(sd as HLOCAL) };
+                // Published for the process lifetime; keep it allocated.
+                let _ = sd.into_raw();
             }
         }
         let sd = THREAD_SD.load(Ordering::Acquire);
-        // The linker keeps only what code refers to; this reference keeps the callback in the
-        // image (the same thing Rust's standard library does for its own).
-        // SAFETY: a volatile read of an initialized static.
+        // The linker keeps only what code refers to; an observable volatile load keeps `.CRT$XLP`
+        // from being stripped under MSVC `/OPT:REF` + fat LTO (same pattern as Rust std).
+        // SAFETY: volatile read of an initialized static.
         let _ = unsafe { ptr::from_ref(&THREAD_CALLBACK).read_volatile() };
         // Threads that start from now on protect themselves; the snapshot below is taken after
         // THREAD_SD was set, so it holds every thread that may have started before.
-        // SAFETY: a snapshot of the threads in the system; closed below.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
+        // SAFETY: a snapshot of the threads in the system, owned by `OwnedHandle`.
+        let Some(snapshot) =
+            (unsafe { owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) })
+        else {
             return false;
-        }
-        // SAFETY: plain call.
-        let pid = unsafe { GetCurrentProcessId() };
+        };
+        let pid = std::process::id();
         let mut entry = THREADENTRY32 {
             dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(0),
-            cntUsage: 0,
-            th32ThreadID: 0,
-            th32OwnerProcessID: 0,
-            tpBasePri: 0,
-            tpDeltaPri: 0,
-            dwFlags: 0,
+            ..THREADENTRY32::default()
         };
         let mut all = true;
         // SAFETY: `entry` is a THREADENTRY32 with dwSize set, as Thread32First/Next require.
-        let mut more = unsafe { Thread32First(snapshot, &raw mut entry) } != 0;
+        let mut more =
+            unsafe { Thread32First(snapshot.as_raw_handle().cast(), &raw mut entry) } != 0;
         while more {
             if entry.th32OwnerProcessID == pid {
                 // Fails for a thread that ended meanwhile, and for one that already carries the
                 // protected DACL (which doesn't give the owner WRITE_DAC): both are fine.
-                // SAFETY: opens a thread by id; checked for null before use.
-                let thread = unsafe { OpenThread(WRITE_DAC, 0, entry.th32ThreadID) };
-                if !thread.is_null() {
-                    all &= set_dacl(thread, sd);
-                    // SAFETY: closes the handle opened above, once.
-                    unsafe { CloseHandle(thread) };
+                // SAFETY: opens a thread by id; wrapped in `OwnedHandle` immediately.
+                let thread = unsafe { owned_handle(OpenThread(WRITE_DAC, 0, entry.th32ThreadID)) };
+                if let Some(thread) = thread {
+                    all &= set_dacl(thread.as_raw_handle().cast(), sd);
                 }
             }
             // SAFETY: as for Thread32First.
-            more = unsafe { Thread32Next(snapshot, &raw mut entry) } != 0;
+            more = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &raw mut entry) } != 0;
         }
-        // SAFETY: closes the snapshot, once.
-        unsafe { CloseHandle(snapshot) };
         all
     }
 
     /// String form (S-1-5-21-...) of the SID the current process token runs as.
     pub(crate) fn current_user_sid() -> Option<String> {
         let mut token: HANDLE = ptr::null_mut();
-        // SAFETY: no arguments; returns the current-process pseudo-handle.
-        let process = unsafe { GetCurrentProcess() };
-        // SAFETY: valid process pseudo-handle; `token` receives a real handle.
-        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) };
+        // SAFETY: valid current-process pseudo-handle; `token` receives an owned handle.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
         if opened == 0 {
             return None;
         }
-        let result = token_user_sid_string(token);
-        // SAFETY: `token` is the handle opened above and is closed exactly once.
-        unsafe { CloseHandle(token) };
-        result
+        // SAFETY: `token` is the handle opened above.
+        let token = unsafe { owned_handle(token) }?;
+        token_user_sid_string(token.as_raw_handle().cast())
     }
 
     fn token_user_sid_string(token: HANDLE) -> Option<String> {
@@ -494,21 +455,11 @@ mod imp {
         if unsafe { ConvertSidToStringSidW(sid, &raw mut wide) } == 0 || wide.is_null() {
             return None;
         }
-        let mut len = 0usize;
-        loop {
-            // SAFETY: `wide` is NUL-terminated (ConvertSidToStringSidW guarantee) and `len` never
-            // passes the terminator, so `wide + len` stays inside the allocation.
-            let unit = unsafe { wide.add(len).read() };
-            if unit == 0 {
-                break;
-            }
-            len += 1;
-        }
-        // SAFETY: `len` u16s starting at `wide` were just validated as initialized.
-        let s = String::from_utf16(unsafe { std::slice::from_raw_parts(wide, len) }).ok();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string from ConvertSidToStringSidW, freed below.
+        let s = unsafe { wide_to_string(wide) };
         // SAFETY: `wide` was allocated by ConvertSidToStringSidW.
         unsafe { LocalFree(wide.cast()) };
-        s
+        Some(s)
     }
 }
 
@@ -568,7 +519,7 @@ mod tests {
     /// driver's DLLs into the process; returns the HRESULT.
     fn direct3d_device() -> i32 {
         use std::ffi::c_void;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::{IUnknown, Interface};
         type Create = unsafe extern "system" fn(
             *mut c_void,
             i32,
@@ -581,15 +532,10 @@ mod tests {
             *mut i32,
             *mut *mut c_void,
         ) -> i32;
-        let name: Vec<u16> = "d3d11.dll\0".encode_utf16().collect();
-        // SAFETY: loads a Windows DLL by name; GetProcAddress gets D3D11CreateDevice, whose
-        // signature is `Create`. The device's IUnknown::Release is vtable slot 2.
+        let dll = crate::sys::SystemDll::load("d3d11.dll").expect("d3d11.dll didn't load");
+        // SAFETY: D3D11CreateDevice matches `Create`; on success `device` is an owned COM pointer.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
-            assert!(!module.is_null(), "d3d11.dll didn't load");
-            let create: Create = std::mem::transmute(
-                GetProcAddress(module, c"D3D11CreateDevice".as_ptr().cast()).expect("export"),
-            );
+            let create: Create = dll.symbol(c"D3D11CreateDevice").expect("export");
             let mut device: *mut c_void = std::ptr::null_mut();
             let mut level = 0i32;
             let hr = create(
@@ -605,10 +551,7 @@ mod tests {
                 std::ptr::null_mut(),
             );
             if !device.is_null() {
-                let vtable = *device.cast::<*const usize>();
-                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    std::mem::transmute(*vtable.add(2));
-                release(device);
+                drop(IUnknown::from_raw(device));
             }
             hr
         }
@@ -619,7 +562,8 @@ mod tests {
     /// 0 when it started.
     fn start_with_parent(parent: u32) -> u32 {
         use std::ffi::c_void;
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::Threading::{
             CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
             EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
@@ -629,15 +573,18 @@ mod tests {
         };
         let system = super::imp::system_path().unwrap_or_default();
         let cmd = system.split(';').next().unwrap_or_default().to_owned() + "\\cmd.exe";
-        let app: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
-        let mut line: Vec<u16> = "cmd.exe /c exit".encode_utf16().chain([0]).collect();
-        // SAFETY: standard extended-startup-info process creation; every handle and the attribute
-        // list are released before returning.
+        let app = crate::sys::wide(&cmd);
+        let mut line = crate::sys::wide("cmd.exe /c exit");
+        // SAFETY: opens parent process; wrapped in `OwnedHandle` immediately.
+        let Some(parent_handle) =
+            (unsafe { crate::sys::owned_handle(OpenProcess(PROCESS_CREATE_PROCESS, 0, parent)) })
+        else {
+            return crate::sys::last_error();
+        };
+        let mut raw_parent: HANDLE = parent_handle.as_raw_handle().cast();
+        // SAFETY: standard extended-startup-info process creation; handles are owned by OwnedHandle
+        // and the attribute list is deleted before returning.
         unsafe {
-            let mut handle: HANDLE = OpenProcess(PROCESS_CREATE_PROCESS, 0, parent);
-            if handle.is_null() {
-                return GetLastError();
-            }
             let mut size = 0usize;
             InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut size);
             let mut buffer = vec![0u64; size.div_ceil(8)];
@@ -647,15 +594,15 @@ mod tests {
                 list,
                 0,
                 PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-                (&raw mut handle).cast::<c_void>(),
+                (&raw mut raw_parent).cast::<c_void>(),
                 size_of::<HANDLE>(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             );
-            let mut info: STARTUPINFOEXW = std::mem::zeroed();
+            let mut info = STARTUPINFOEXW::default();
             info.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(0);
             info.lpAttributeList = list;
-            let mut process: PROCESS_INFORMATION = std::mem::zeroed();
+            let mut process = PROCESS_INFORMATION::default();
             let ok = CreateProcessW(
                 app.as_ptr(),
                 line.as_mut_ptr(),
@@ -669,15 +616,16 @@ mod tests {
                 &raw mut process,
             );
             let error = if ok == 0 {
-                GetLastError()
+                crate::sys::last_error()
             } else {
-                WaitForSingleObject(process.hProcess, 5000);
-                CloseHandle(process.hProcess);
-                CloseHandle(process.hThread);
+                let proc = crate::sys::owned_handle(process.hProcess);
+                let _thread = crate::sys::owned_handle(process.hThread);
+                if let Some(proc) = proc {
+                    WaitForSingleObject(proc.as_raw_handle().cast(), 5000);
+                }
                 0
             };
             DeleteProcThreadAttributeList(list);
-            CloseHandle(handle);
             error
         }
     }
@@ -782,42 +730,36 @@ mod tests {
 
     /// Ids of the threads running in process `pid`.
     fn threads_of(pid: u32) -> Vec<u32> {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         };
         let mut ids = Vec::new();
-        // SAFETY: a thread snapshot walked with a THREADENTRY32 whose dwSize is set; closed once.
+        // SAFETY: a thread snapshot walked with a THREADENTRY32 whose dwSize is set.
         unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            assert_ne!(snapshot, INVALID_HANDLE_VALUE);
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(0);
-            let mut more = Thread32First(snapshot, &raw mut entry) != 0;
+            let snapshot = crate::sys::owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))
+                .expect("snapshot");
+            let mut entry = THREADENTRY32 {
+                dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(0),
+                ..THREADENTRY32::default()
+            };
+            let mut more = Thread32First(snapshot.as_raw_handle().cast(), &raw mut entry) != 0;
             while more {
                 if entry.th32OwnerProcessID == pid {
                     ids.push(entry.th32ThreadID);
                 }
-                more = Thread32Next(snapshot, &raw mut entry) != 0;
+                more = Thread32Next(snapshot.as_raw_handle().cast(), &raw mut entry) != 0;
             }
-            CloseHandle(snapshot);
         }
         ids
     }
 
     /// Opens thread `tid` with `access` and closes it again: Ok, or the Windows error.
     fn open_thread(tid: u32, access: u32) -> Result<(), u32> {
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::System::Threading::OpenThread;
-        // SAFETY: opens a thread by id; the handle is closed at once.
-        unsafe {
-            let handle = OpenThread(access, 0, tid);
-            if handle.is_null() {
-                return Err(GetLastError());
-            }
-            CloseHandle(handle);
-        }
-        Ok(())
+        // SAFETY: opens a thread by id; dropped immediately via `OwnedHandle`.
+        let handle = unsafe { crate::sys::owned_handle(OpenThread(access, 0, tid)) };
+        handle.map(|_| ()).ok_or_else(crate::sys::last_error)
     }
 
     /// Loads Passw0rd's core DLL at run time, as the app does, and applies `wanted` through its
@@ -852,8 +794,9 @@ mod tests {
 
     impl WithoutPrivileges {
         fn enter() -> Self {
+            use std::os::windows::io::AsRawHandle;
             use std::ptr;
-            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::Foundation::HANDLE;
             use windows_sys::Win32::Security::{
                 AdjustTokenPrivileges, DuplicateTokenEx, SecurityImpersonation,
                 TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
@@ -863,7 +806,7 @@ mod tests {
                 GetCurrentProcess, OpenProcessToken, SetThreadToken,
             };
             let mut proc_token: HANDLE = ptr::null_mut();
-            // SAFETY: valid current-process pseudo-handle; `proc_token` is closed below.
+            // SAFETY: valid current-process pseudo-handle; `proc_token` is owned below.
             let opened = unsafe {
                 OpenProcessToken(
                     GetCurrentProcess(),
@@ -872,11 +815,13 @@ mod tests {
                 )
             };
             assert_ne!(opened, 0);
+            // SAFETY: `proc_token` was opened above.
+            let proc_token = unsafe { crate::sys::owned_handle(proc_token) }.expect("proc token");
             let mut imp_token: HANDLE = ptr::null_mut();
-            // SAFETY: `proc_token` has TOKEN_DUPLICATE; `imp_token` is closed below.
+            // SAFETY: `proc_token` has TOKEN_DUPLICATE; `imp_token` is owned below.
             let dup = unsafe {
                 DuplicateTokenEx(
-                    proc_token,
+                    proc_token.as_raw_handle().cast(),
                     TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
                     ptr::null(),
                     SecurityImpersonation,
@@ -884,13 +829,13 @@ mod tests {
                     &raw mut imp_token,
                 )
             };
-            // SAFETY: `proc_token` was opened above.
-            unsafe { CloseHandle(proc_token) };
             assert_ne!(dup, 0);
+            // SAFETY: `imp_token` was duplicated above.
+            let imp_token = unsafe { crate::sys::owned_handle(imp_token) }.expect("imp token");
             // SAFETY: `imp_token` has TOKEN_ADJUST_PRIVILEGES; DisableAllPrivileges=1 accepts null.
             let adj = unsafe {
                 AdjustTokenPrivileges(
-                    imp_token,
+                    imp_token.as_raw_handle().cast(),
                     1,
                     ptr::null(),
                     0,
@@ -900,9 +845,7 @@ mod tests {
             };
             assert_ne!(adj, 0);
             // SAFETY: null thread handle targets the current thread; `imp_token` is an impersonation token.
-            let set = unsafe { SetThreadToken(ptr::null(), imp_token) };
-            // SAFETY: `imp_token` was duplicated above.
-            unsafe { CloseHandle(imp_token) };
+            let set = unsafe { SetThreadToken(ptr::null(), imp_token.as_raw_handle().cast()) };
             assert_ne!(set, 0);
             Self
         }
@@ -953,7 +896,6 @@ mod tests {
     fn threads_are_protected_in(mode: Option<&str>, dll: Option<&std::path::Path>) {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::System::Diagnostics::Debug::{
             DebugActiveProcess, DebugActiveProcessStop,
         };
@@ -1082,20 +1024,13 @@ mod tests {
                     }
                 }
             }
-            // SAFETY: opens the child's process object; closed at once if it opened.
-            let vm_read = unsafe {
-                let handle = OpenProcess(PROCESS_VM_READ, 0, pid);
-                if handle.is_null() {
-                    GetLastError()
-                } else {
-                    CloseHandle(handle);
-                    0
-                }
-            };
+            // SAFETY: opens the child's process object; dropped immediately via `OwnedHandle`.
+            let vm_read = unsafe { crate::sys::owned_handle(OpenProcess(PROCESS_VM_READ, 0, pid)) }
+                .map_or_else(crate::sys::last_error, |_| 0);
             // SAFETY: tries to attach as a debugger; detaches again at once if that worked.
             let debug = unsafe {
                 if DebugActiveProcess(pid) == 0 {
-                    GetLastError()
+                    crate::sys::last_error()
                 } else {
                     DebugActiveProcessStop(pid);
                     0
@@ -1142,7 +1077,6 @@ mod tests {
     #[test]
     fn microsoft_signed_dlls_only() {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::System::Diagnostics::Debug::{
             GetErrorMode, SEM_FAILCRITICALERRORS,
         };
@@ -1175,8 +1109,7 @@ mod tests {
                     .collect();
                 // SAFETY: plain DLL load by path; it must fail.
                 let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-                // SAFETY: plain call.
-                let error = unsafe { GetLastError() };
+                let error = crate::sys::last_error();
                 println!("unsigned={} error={error}", module.is_null());
             }
             return;

@@ -118,7 +118,11 @@ fn slot_command(slot: u32) -> Result<u8, YubiKeyError> {
 
 #[cfg(windows)]
 mod hid {
-    use std::ffi::c_void;
+    use std::ffi::{OsString, c_void};
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
@@ -129,11 +133,8 @@ mod hid {
         HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
         HidD_SetFeature, HidP_GetCaps,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::System::Threading::Sleep;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     use windows_sys::core::GUID;
 
     use super::YubiKeyError;
@@ -141,16 +142,24 @@ mod hid {
     const YUBICO_VID: u16 = 0x1050;
 
     /// An open OTP HID interface of a YubiKey.
-    pub(super) struct Device(HANDLE);
+    pub(super) struct Device(File);
 
-    impl Drop for Device {
-        fn drop(&mut self) {
-            // SAFETY: the handle came from CreateFileW and is closed once.
-            unsafe { CloseHandle(self.0) };
+    impl Device {
+        fn raw(&self) -> HANDLE {
+            self.0.as_raw_handle().cast()
         }
     }
 
-    fn interface_paths() -> Vec<Vec<u16>> {
+    struct PreparsedData(isize);
+
+    impl Drop for PreparsedData {
+        fn drop(&mut self) {
+            // SAFETY: frees what HidD_GetPreparsedData allocated.
+            unsafe { HidD_FreePreparsedData(self.0) };
+        }
+    }
+
+    fn interface_paths() -> Vec<OsString> {
         let mut guid = GUID::from_u128(0);
         // SAFETY: HidD_GetHidGuid writes one GUID.
         unsafe { HidD_GetHidGuid(&mut guid) };
@@ -183,11 +192,7 @@ mod hid {
         }
         buf.split(|&c| c == 0)
             .filter(|p| !p.is_empty())
-            .map(|p| {
-                let mut v = p.to_vec();
-                v.push(0);
-                v
-            })
+            .map(OsString::from_wide)
             .collect()
     }
 
@@ -195,44 +200,38 @@ mod hid {
     pub(super) fn open_all() -> Vec<Device> {
         let mut out = Vec::new();
         for path in interface_paths() {
-            // SAFETY: `path` is NUL-terminated. Access 0: feature reports need no read/write
-            // access, and Windows refuses read access to keyboards.
-            let h = unsafe {
-                CreateFileW(
-                    path.as_ptr(),
-                    0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-            if h == INVALID_HANDLE_VALUE || h.is_null() {
+            // Access 0: feature reports need no read/write access, and Windows refuses read access
+            // to keyboards.
+            let Ok(file) = OpenOptions::new()
+                .access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+            else {
                 continue;
-            }
-            let dev = Device(h);
+            };
+            let dev = Device(file);
             let mut attrs = HIDD_ATTRIBUTES {
-                Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+                Size: u32::try_from(size_of::<HIDD_ATTRIBUTES>()).unwrap_or(0),
                 VendorID: 0,
                 ProductID: 0,
                 VersionNumber: 0,
             };
             // SAFETY: valid handle and out structure with its size set.
-            if unsafe { HidD_GetAttributes(dev.0, &mut attrs) } == 0 || attrs.VendorID != YUBICO_VID
+            if unsafe { HidD_GetAttributes(dev.raw(), &mut attrs) } == 0
+                || attrs.VendorID != YUBICO_VID
             {
                 continue;
             }
             let mut pp = 0isize;
-            // SAFETY: valid handle; the preparsed data is freed below.
-            if unsafe { HidD_GetPreparsedData(dev.0, &mut pp) } == 0 {
+            // SAFETY: valid handle; wrapped in `PreparsedData` immediately to guarantee free.
+            if unsafe { HidD_GetPreparsedData(dev.raw(), &mut pp) } == 0 {
                 continue;
             }
+            let pp = PreparsedData(pp);
             let mut caps = HIDP_CAPS::default();
-            // SAFETY: `pp` is valid preparsed data.
-            let status = unsafe { HidP_GetCaps(pp, &mut caps) };
-            // SAFETY: frees what HidD_GetPreparsedData allocated.
-            unsafe { HidD_FreePreparsedData(pp) };
+            // SAFETY: `pp.0` is valid preparsed data.
+            let status = unsafe { HidP_GetCaps(pp.0, &mut caps) };
+            drop(pp);
             if status == HIDP_STATUS_SUCCESS
                 && caps.UsagePage == 0x01
                 && caps.Usage == 0x06
@@ -248,7 +247,7 @@ mod hid {
         pub(super) fn get(&self) -> Result<[u8; 8], YubiKeyError> {
             let mut buf = [0u8; 9];
             // SAFETY: a 9-byte buffer (report id 0 + 8 bytes).
-            let ok = unsafe { HidD_GetFeature(self.0, buf.as_mut_ptr().cast::<c_void>(), 9) };
+            let ok = unsafe { HidD_GetFeature(self.raw(), buf.as_mut_ptr().cast::<c_void>(), 9) };
             if ok == 0 {
                 return Err(YubiKeyError::Io("reading from the key failed".into()));
             }
@@ -261,17 +260,12 @@ mod hid {
             let mut buf = [0u8; 9];
             buf[1..].copy_from_slice(report);
             // SAFETY: a 9-byte buffer (report id 0 + 8 bytes).
-            let ok = unsafe { HidD_SetFeature(self.0, buf.as_ptr().cast::<c_void>(), 9) };
+            let ok = unsafe { HidD_SetFeature(self.raw(), buf.as_ptr().cast::<c_void>(), 9) };
             if ok == 0 {
                 return Err(YubiKeyError::Io("writing to the key failed".into()));
             }
             Ok(())
         }
-    }
-
-    pub(super) fn sleep_ms(ms: u32) {
-        // SAFETY: plain sleep.
-        unsafe { Sleep(ms) };
     }
 }
 
@@ -309,7 +303,7 @@ impl Device {
                     YubiKeyError::Timeout
                 });
             }
-            hid::sleep_ms(step);
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(step)));
             waited += step;
             step = (step * 2).min(50);
         }

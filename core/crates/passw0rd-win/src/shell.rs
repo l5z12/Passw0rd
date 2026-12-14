@@ -73,12 +73,27 @@ mod imp {
     const SW_SHOWNORMAL: i32 = 1;
 
     pub(super) fn system_directory() -> Option<String> {
-        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-        let mut buf = [0u16; 260];
-        // SAFETY: `buf` holds the length passed.
-        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), u32::try_from(buf.len()).ok()?) };
-        let n = usize::try_from(n).ok()?;
-        (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
+        crate::sys::system_directory()
+    }
+
+    /// Balances `CoInitializeEx` with `CoUninitialize` on the same thread (`!Send`).
+    struct ComGuard(std::marker::PhantomData<*const ()>);
+
+    impl ComGuard {
+        fn init() -> Result<Self, ShellError> {
+            // SAFETY: paired with `CoUninitialize` in `Drop` on this thread.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .map(|()| Self(std::marker::PhantomData))
+                .map_err(|e| ShellError::Failed(e.message()))
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: `CoInitializeEx` succeeded on this thread in `ComGuard::init`.
+            unsafe { CoUninitialize() };
+        }
     }
 
     pub(super) fn execute(
@@ -90,14 +105,8 @@ mod imp {
         let (file, parameters, verb) = (file.to_owned(), parameters.to_owned(), verb.to_owned());
         // A thread of its own, so the caller's COM apartment doesn't matter.
         std::thread::spawn(move || {
-            // SAFETY: paired with CoUninitialize below on this thread.
-            if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
-                return Err(ShellError::Failed(e.message()));
-            }
-            let result = run(&file, &parameters, &verb, show);
-            // SAFETY: CoInitializeEx succeeded on this thread.
-            unsafe { CoUninitialize() };
-            result
+            let _com = ComGuard::init()?;
+            run(&file, &parameters, &verb, show)
         })
         .join()
         .unwrap_or_else(|_| Err(ShellError::Failed("the launch thread failed".into())))

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Google.Protobuf;
 using Passw0rd.Core.Interop;
@@ -13,14 +15,27 @@ public sealed partial class CoreClient : IDisposable
 {
     private static readonly Lock s_gate = new();
     private static CoreClient? s_current;
+    private static long s_nextToken;
+    private static readonly ConcurrentDictionary<nint, TaskCompletionSource<Response>> s_pending = new();
+    private static readonly ConcurrentDictionary<nint, Action<Event>> s_eventHandlers = new();
 
-    private readonly Action<Event>? _onEvent;
-    private GCHandle _self;
+    private readonly nint _eventToken;
     private int _disposed;
 
-    private CoreClient(Action<Event>? onEvent)
+    private CoreClient(nint eventToken)
     {
-        _onEvent = onEvent;
+        _eventToken = eventToken;
+    }
+
+    private static nint NextToken()
+    {
+        nint token;
+        do
+        {
+            token = (nint)Interlocked.Increment(ref s_nextToken);
+        }
+        while (token == 0);
+        return token;
     }
 
     /// <summary>The initialized core, or <c>null</c> before <see cref="Initialize"/>.</summary>
@@ -28,7 +43,8 @@ public sealed partial class CoreClient : IDisposable
 
     /// <summary>
     /// Loads and starts the core. <paramref name="onEvent"/> is invoked on a core worker thread;
-    /// marshal to the UI thread yourself.
+    /// marshal to the UI thread yourself without blocking synchronously on the thread calling
+    /// <see cref="Dispose"/> or re-entering <see cref="Dispose"/>.
     /// </summary>
     public static unsafe CoreClient Initialize(InitConfig config, Action<Event>? onEvent = null)
     {
@@ -42,9 +58,14 @@ public sealed partial class CoreClient : IDisposable
             if (abi != CoreNative.ExpectedAbiVersion)
                 throw new CoreException($"passw0rd_core ABI {abi} does not match expected {CoreNative.ExpectedAbiVersion}.");
 
-            var client = new CoreClient(onEvent);
-            client._self = GCHandle.Alloc(client);
             var bytes = config.ToByteArray();
+            nint eventToken = 0;
+            if (onEvent is not null)
+            {
+                eventToken = NextToken();
+                s_eventHandlers[eventToken] = onEvent;
+            }
+            var client = new CoreClient(eventToken);
             CoreStatus status;
             fixed (byte* p = bytes)
             {
@@ -52,11 +73,12 @@ public sealed partial class CoreClient : IDisposable
                     p,
                     (nuint)bytes.Length,
                     onEvent is null ? null : &OnEvent,
-                    GCHandle.ToIntPtr(client._self));
+                    eventToken);
             }
             if (status != CoreStatus.Ok)
             {
-                client._self.Free();
+                if (eventToken != 0)
+                    s_eventHandlers.TryRemove(eventToken, out _);
                 throw new CoreException(status, "init");
             }
             s_current = client;
@@ -70,21 +92,22 @@ public sealed partial class CoreClient : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        var tcs = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handle = GCHandle.Alloc(tcs);
         var bytes = request.ToByteArray();
+        var tcs = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = NextToken();
+        s_pending[token] = tcs;
         CoreStatus status;
         fixed (byte* p = bytes)
         {
-            status = (CoreStatus)CoreNative.Call(p, (nuint)bytes.Length, &OnComplete, GCHandle.ToIntPtr(handle));
+            status = (CoreStatus)CoreNative.Call(p, (nuint)bytes.Length, &OnComplete, token);
         }
         if (status != CoreStatus.Ok)
         {
             // The core never invokes the callback when the call is rejected synchronously.
-            handle.Free();
+            s_pending.TryRemove(token, out _);
             return Task.FromException<Response>(new CoreException(status, request.OpCase.ToString()));
         }
-        // The core does not support cancellation yet; stop waiting but let the callback free the handle.
+        // The core does not support cancellation yet; stop waiting but let the callback complete and remove the entry.
         return cancellationToken.CanBeCanceled ? tcs.Task.WaitAsync(cancellationToken) : tcs.Task;
     }
 
@@ -117,25 +140,23 @@ public sealed partial class CoreClient : IDisposable
             return;
         lock (s_gate)
         {
+            if (_eventToken != 0)
+                s_eventHandlers.TryRemove(_eventToken, out _);
             // Pending calls complete with CANCELLED from inside p0_shutdown.
             _ = CoreNative.Shutdown();
-            if (_self.IsAllocated)
-                _self.Free();
             if (ReferenceEquals(s_current, this))
                 s_current = null;
         }
     }
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnComplete(nint ctx, byte* data, nuint len)
     {
         // Exceptions must never escape into native code.
-        TaskCompletionSource<Response>? tcs = null;
+        if (!s_pending.TryRemove(ctx, out var tcs))
+            return;
         try
         {
-            var handle = GCHandle.FromIntPtr(ctx);
-            tcs = (TaskCompletionSource<Response>)handle.Target!;
-            handle.Free();
             var response = Response.Parser.ParseFrom(new ReadOnlySpan<byte>(data, checked((int)len)));
             tcs.TrySetResult(response);
         }
@@ -143,18 +164,19 @@ public sealed partial class CoreClient : IDisposable
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            tcs?.TrySetException(ex);
+            tcs.TrySetException(ex);
         }
     }
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnEvent(nint ctx, byte* data, nuint len)
     {
+        if (!s_eventHandlers.TryGetValue(ctx, out var handler))
+            return;
         try
         {
-            var client = (CoreClient)GCHandle.FromIntPtr(ctx).Target!;
             var evt = Event.Parser.ParseFrom(new ReadOnlySpan<byte>(data, checked((int)len)));
-            client._onEvent?.Invoke(evt);
+            handler(evt);
         }
 #pragma warning disable CA1031 // Native callback: a faulty handler must not crash the core thread.
         catch (Exception)

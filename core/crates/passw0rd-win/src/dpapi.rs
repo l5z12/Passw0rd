@@ -48,15 +48,33 @@ mod imp {
         })
     }
 
-    /// Copies the system-allocated output, wiping and freeing it.
+    /// Copies the system-allocated output, wiping and freeing it even on unwind.
+    struct DpapiOutput(CRYPT_INTEGER_BLOB);
+
+    impl Drop for DpapiOutput {
+        fn drop(&mut self) {
+            if !self.0.pbData.is_null() {
+                if self.0.cbData > 0 {
+                    // SAFETY: DPAPI returned `cbData` writable bytes at `pbData`.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize)
+                    }
+                    .zeroize();
+                }
+                // SAFETY: the buffer was LocalAlloc'd by DPAPI and is freed exactly once.
+                unsafe { LocalFree(self.0.pbData as HLOCAL) };
+            }
+        }
+    }
+
     fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
+        let guard = DpapiOutput(out);
+        if guard.0.pbData.is_null() || guard.0.cbData == 0 {
+            return Zeroizing::new(Vec::new());
+        }
         // SAFETY: on success DPAPI returns `cbData` valid bytes at `pbData`.
-        let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
-        let copy = Zeroizing::new(slice.to_vec());
-        slice.zeroize();
-        // SAFETY: the buffer was LocalAlloc'd by DPAPI and is freed exactly once.
-        unsafe { LocalFree(out.pbData as HLOCAL) };
-        copy
+        let slice = unsafe { std::slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize) };
+        Zeroizing::new(slice.to_vec())
     }
 
     pub(super) fn protect(data: &[u8]) -> Result<Vec<u8>, DpapiError> {

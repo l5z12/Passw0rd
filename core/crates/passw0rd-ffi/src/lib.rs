@@ -8,29 +8,86 @@
 //!   buffer is only valid for the duration of the callback and is zeroized afterwards.
 //! * Callbacks must not call back into `p0_shutdown`.
 
+#[forbid(unsafe_code)]
 mod browser;
+#[forbid(unsafe_code)]
 mod bw;
+#[forbid(unsafe_code)]
 mod convert;
+#[forbid(unsafe_code)]
 mod core;
+#[forbid(unsafe_code)]
 mod dispatch;
+#[forbid(unsafe_code)]
 mod hardware;
+#[forbid(unsafe_code)]
 mod health;
+#[forbid(unsafe_code)]
 mod icons;
+#[forbid(unsafe_code)]
 mod interchange;
+#[forbid(unsafe_code)]
 mod kdbx_settings;
+#[forbid(unsafe_code)]
 mod limits;
+#[forbid(unsafe_code)]
 mod local;
+#[forbid(unsafe_code)]
 mod passkeys;
+#[forbid(unsafe_code)]
 mod secure_input;
+#[forbid(unsafe_code)]
 mod sends;
+#[forbid(unsafe_code)]
 mod settings;
+#[forbid(unsafe_code)]
 mod ssh;
+#[forbid(unsafe_code)]
 mod vaults;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub use crate::core::{CompletionFn, EventFn};
+use zeroize::Zeroize;
+
+/// Completion callback: `(ctx, response_ptr, response_len)`. The buffer is only valid during the call.
+pub type CompletionFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+/// Event callback: `(ctx, event_ptr, event_len)`. The buffer is only valid during the call.
+pub type EventFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+
+/// Caller-supplied C callback paired with its opaque context token.
+///
+/// The shell owns the meaning of `ctx` and guarantees `cb` remains valid and callable from any
+/// worker thread for the lifetime established at the FFI call.
+#[derive(Clone, Copy)]
+pub(crate) struct Callback {
+    cb: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    ctx: *mut c_void,
+}
+
+// SAFETY: `ctx` is never dereferenced by Rust; it is only handed back to the caller, which
+// documents it as thread-agnostic.
+unsafe impl Send for Callback {}
+// SAFETY: see above; no shared access to the pointee happens on the Rust side.
+unsafe impl Sync for Callback {}
+
+impl Callback {
+    /// # Safety
+    /// `cb` must be safe to call from any worker thread with `ctx` and a valid `(ptr, len)` slice
+    /// for the full lifetime of this handle.
+    unsafe fn new(
+        cb: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        ctx: *mut c_void,
+    ) -> Self {
+        Self { cb, ctx }
+    }
+
+    pub(crate) fn deliver(&self, mut buf: Vec<u8>) {
+        // SAFETY: guaranteed by `Callback::new`; `buf` is valid for `buf.len()` bytes during the call.
+        unsafe { (self.cb)(self.ctx, buf.as_ptr(), buf.len()) };
+        buf.zeroize();
+    }
+}
 
 /// Every heap block freed anywhere in the core is wiped first (decrypted documents, serde
 /// scratch buffers, Vec/String growth leftovers), not only the values that remember to zeroize.
@@ -102,7 +159,9 @@ pub unsafe extern "C" fn p0_init(
         let Some(bytes) = (unsafe { input_slice(cfg, cfg_len) }) else {
             return P0_E_INVALID_ARG;
         };
-        crate::core::init(bytes, event_cb, event_ctx)
+        // SAFETY: caller guarantees `event_cb` and `event_ctx` stay valid until `p0_shutdown` returns.
+        let events = event_cb.map(|cb| unsafe { Callback::new(cb, event_ctx) });
+        crate::core::init(bytes, events)
     })
 }
 
@@ -127,7 +186,9 @@ pub unsafe extern "C" fn p0_call(
         let Some(bytes) = (unsafe { input_slice(req, req_len) }) else {
             return P0_E_INVALID_ARG;
         };
-        crate::core::submit(bytes, cb, ctx)
+        // SAFETY: caller guarantees `cb` and `ctx` stay valid until this completion runs.
+        let callback = unsafe { Callback::new(cb, ctx) };
+        crate::core::submit(bytes, callback)
     })
 }
 

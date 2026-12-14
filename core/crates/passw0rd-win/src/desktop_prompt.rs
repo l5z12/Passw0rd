@@ -124,10 +124,9 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{Entry, Outcome, PromptError, PromptText};
+    use crate::sys::{SecurityDescriptor, last_error, wide};
     use std::cell::RefCell;
-    use windows_sys::Win32::Foundation::{
-        GetLastError, HLOCAL, HWND, LPARAM, LRESULT, LocalFree, RECT, SIZE, WPARAM,
-    };
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
         CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS,
@@ -136,10 +135,7 @@ mod imp {
         HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
         SetBkMode, SetTextColor, TRANSPARENT,
     };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, GetThreadDesktop,
@@ -171,7 +167,7 @@ mod imp {
     /// What Passw0rd's own handle (the one creating the desktop returns) may do: create windows
     /// and menus, read, write and enumerate objects, switch to it. Not `DESKTOP_HOOKCONTROL`
     /// (0x08), `DESKTOP_JOURNALRECORD` (0x10), `DESKTOP_JOURNALPLAYBACK` (0x20) or any DACL
-    /// rights. Nobody else gets anything (see [`Descriptor`]).
+    /// rights. Nobody else gets anything (see [`desktop_descriptor`]).
     pub(crate) const OWN_ACCESS: u32 = 0x01 | 0x02 | 0x04 | 0x40 | 0x80 | 0x100;
     /// Tests type into the prompt with `SendInput`, which needs `DESKTOP_JOURNALPLAYBACK` on the
     /// thread's desktop handle. Only Passw0rd's own handle gets it, and only in tests.
@@ -180,46 +176,17 @@ mod imp {
     #[cfg(not(test))]
     const TEST_ACCESS: u32 = 0;
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
     fn failed(what: &str) -> PromptError {
-        // SAFETY: plain call.
-        PromptError::Failed(format!("{what}, error {}", unsafe { GetLastError() }))
+        PromptError::Failed(format!("{what}, error {}", last_error()))
     }
 
     /// The desktop's security descriptor: SYSTEM full control, nobody else anything. The
     /// `OWNER RIGHTS` entry grants no rights, which takes away the owner's implicit ones (reading
     /// and changing the DACL): any handle at all would let a program move a thread onto the
     /// desktop and read keys there.
-    pub(crate) struct Descriptor(PSECURITY_DESCRIPTOR);
-
-    impl Descriptor {
-        pub(crate) fn new() -> Result<Self, PromptError> {
-            let sddl = wide("D:P(A;;GA;;;SY)(A;;0x0;;;OW)");
-            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            // SAFETY: `sddl` is NUL-terminated; the descriptor is freed in Drop.
-            let ok = unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    SDDL_REVISION_1,
-                    &raw mut sd,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                return Err(failed("security descriptor"));
-            }
-            Ok(Self(sd))
-        }
-    }
-
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-            unsafe { LocalFree(self.0 as HLOCAL) };
-        }
+    fn desktop_descriptor() -> Result<SecurityDescriptor, PromptError> {
+        SecurityDescriptor::from_sddl("D:P(A;;GA;;;SY)(A;;0x0;;;OW)")
+            .map_err(|e| PromptError::Failed(format!("security descriptor, error {e}")))
     }
 
     /// A desktop handle closed on drop.
@@ -234,7 +201,7 @@ mod imp {
 
     /// Creates the prompt's desktop (not shown yet) under a fresh name.
     pub(crate) fn create_desktop() -> Result<(Desktop, String), PromptError> {
-        let descriptor = Descriptor::new()?;
+        let descriptor = desktop_descriptor()?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -242,7 +209,7 @@ mod imp {
         let name = format!("Passw0rd-{}-{stamp:x}", std::process::id());
         let attributes = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
-            lpSecurityDescriptor: descriptor.0,
+            lpSecurityDescriptor: descriptor.as_ptr(),
             bInheritHandle: 0,
         };
         let wide_name = wide(&name);
@@ -569,65 +536,108 @@ mod imp {
         }
     }
 
-    fn font(px: i32, weight: u32, face: &str) -> HFONT {
-        let face = wide(face);
-        // SAFETY: plain font creation; the caller deletes it.
-        unsafe {
-            CreateFontW(
-                -px,
-                0,
-                0,
-                0,
-                i32::try_from(weight).unwrap_or(400),
-                0,
-                0,
-                0,
-                u32::from(DEFAULT_CHARSET),
-                0,
-                0,
-                u32::from(CLEARTYPE_QUALITY),
-                0,
-                face.as_ptr(),
-            )
+    /// An owned GDI font deleted on drop.
+    struct Font(HFONT);
+
+    impl Font {
+        fn new(px: i32, weight: u32, face: &str) -> Self {
+            let face = wide(face);
+            // SAFETY: plain font creation; deleted in Drop.
+            Self(unsafe {
+                CreateFontW(
+                    -px,
+                    0,
+                    0,
+                    0,
+                    i32::try_from(weight).unwrap_or(400),
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET),
+                    0,
+                    0,
+                    u32::from(CLEARTYPE_QUALITY),
+                    0,
+                    face.as_ptr(),
+                )
+            })
         }
     }
 
-    /// Fills `r` with a rounded rectangle in `fill`, outlined in `outline`.
-    ///
-    /// # Safety
-    /// `dc` is a valid device context.
-    unsafe fn rounded(dc: HDC, r: &RECT, radius: i32, fill: u32, outline: u32) {
-        // SAFETY: GDI objects are created, selected, restored and deleted here.
-        unsafe {
-            let brush = CreateSolidBrush(fill);
-            let pen = CreatePen(PS_SOLID, 1, outline);
-            let old_brush = SelectObject(dc, brush as HGDIOBJ);
-            let old_pen = SelectObject(dc, pen as HGDIOBJ);
-            RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(brush as HGDIOBJ);
-            DeleteObject(pen as HGDIOBJ);
+    impl Drop for Font {
+        fn drop(&mut self) {
+            // SAFETY: font created in `Font::new` and not selected into any DC.
+            unsafe { DeleteObject(self.0 as HGDIOBJ) };
         }
     }
 
-    /// # Safety
-    /// `dc` is a valid device context.
-    unsafe fn text_in(dc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, format: u32) {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut r = *r;
-        // SAFETY: the font is selected only for the call and restored.
-        unsafe {
-            let old = SelectObject(dc, font as HGDIOBJ);
-            SetTextColor(dc, color);
-            DrawTextW(
-                dc,
-                w.as_ptr(),
-                i32::try_from(w.len()).unwrap_or(0),
-                &raw mut r,
-                format | DT_NOPREFIX,
-            );
-            SelectObject(dc, old);
+    /// Safe drawing wrapper around a valid device context (`HDC`).
+    struct Canvas(HDC);
+
+    impl Canvas {
+        /// # Safety
+        /// `dc` must remain valid for the lifetime of this `Canvas`.
+        unsafe fn new(dc: HDC) -> Self {
+            Self(dc)
+        }
+
+        fn transparent_bg(&self) {
+            // SAFETY: `self.0` is a valid DC.
+            unsafe { SetBkMode(self.0, TRANSPARENT as i32) };
+        }
+
+        fn fill_rect(&self, r: &RECT, color: u32) {
+            // SAFETY: `self.0` is a valid DC; the brush is created and deleted here.
+            unsafe {
+                let brush = CreateSolidBrush(color);
+                FillRect(self.0, r, brush);
+                DeleteObject(brush as HGDIOBJ);
+            }
+        }
+
+        fn rounded(&self, r: &RECT, radius: i32, fill: u32, outline: u32) {
+            // SAFETY: `self.0` is a valid DC; GDI objects are selected, restored, and deleted here.
+            unsafe {
+                let brush = CreateSolidBrush(fill);
+                let pen = CreatePen(PS_SOLID, 1, outline);
+                let old_brush = SelectObject(self.0, brush as HGDIOBJ);
+                let old_pen = SelectObject(self.0, pen as HGDIOBJ);
+                RoundRect(self.0, r.left, r.top, r.right, r.bottom, radius, radius);
+                SelectObject(self.0, old_brush);
+                SelectObject(self.0, old_pen);
+                DeleteObject(brush as HGDIOBJ);
+                DeleteObject(pen as HGDIOBJ);
+            }
+        }
+
+        fn text_in(&self, s: &str, r: &RECT, font: &Font, color: u32, format: u32) {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let mut r = *r;
+            // SAFETY: `self.0` is a valid DC; the font is selected only for the call and restored.
+            unsafe {
+                let old = SelectObject(self.0, font.0 as HGDIOBJ);
+                SetTextColor(self.0, color);
+                DrawTextW(
+                    self.0,
+                    w.as_ptr(),
+                    i32::try_from(w.len()).unwrap_or(0),
+                    &raw mut r,
+                    format | DT_NOPREFIX,
+                );
+                SelectObject(self.0, old);
+            }
+        }
+
+        fn char_width(&self, ch: u16, font: &Font) -> i32 {
+            let unit = [ch];
+            let mut size = SIZE::default();
+            // SAFETY: `self.0` is a valid DC; the font is restored before returning.
+            unsafe {
+                let old = SelectObject(self.0, font.0 as HGDIOBJ);
+                GetTextExtentPoint32W(self.0, unit.as_ptr(), 1, &raw mut size);
+                SelectObject(self.0, old);
+            }
+            size.cx
         }
     }
 
@@ -642,7 +652,8 @@ mod imp {
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
             let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
-            draw(dc, &client);
+            let canvas = Canvas::new(dc);
+            draw(&canvas, &client);
             BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old_bitmap);
             DeleteObject(bitmap as HGDIOBJ);
@@ -652,10 +663,7 @@ mod imp {
     }
 
     /// Draws the prompt as this thread's [`WINDOW`] state says, filling `client`.
-    ///
-    /// # Safety
-    /// `dc` is a valid device context covering `client`.
-    unsafe fn draw(dc: HDC, client: &RECT) {
+    fn draw(canvas: &Canvas, client: &RECT) {
         let (title, message, dark, count, hover, caret, dpi) = WINDOW.with(|w| {
             let w = w.borrow();
             let t = w.text.clone().unwrap_or(PromptText {
@@ -675,141 +683,110 @@ mod imp {
         });
         let p = palette(dark);
         let s = |v: i32| v * i32::try_from(dpi).unwrap_or(96) / 96;
-        // SAFETY: `dc` is valid (the caller's promise); every GDI object made here is deleted
-        // before returning.
-        unsafe {
-            SetBkMode(dc, TRANSPARENT as i32);
+        canvas.transparent_bg();
+        canvas.fill_rect(client, p.backdrop);
 
-            let backdrop = CreateSolidBrush(p.backdrop);
-            FillRect(dc, client, backdrop);
-            DeleteObject(backdrop as HGDIOBJ);
+        let l = layout(client, dpi);
+        canvas.rounded(&l.card, s(16), p.card, p.border);
 
-            let l = layout(client, dpi);
-            rounded(dc, &l.card, s(16), p.card, p.border);
+        let icon_font = Font::new(s(28), FW_NORMAL, "Segoe Fluent Icons");
+        let title_font = Font::new(s(22), FW_SEMIBOLD, "Segoe UI Variable Display");
+        let body_font = Font::new(s(14), FW_NORMAL, "Segoe UI Variable Text");
+        let small_font = Font::new(s(12), FW_NORMAL, "Segoe UI Variable Text");
+        let bullet_font = Font::new(s(16), FW_NORMAL, "Segoe UI");
 
-            let icon_font = font(s(28), FW_NORMAL, "Segoe Fluent Icons");
-            let title_font = font(s(22), FW_SEMIBOLD, "Segoe UI Variable Display");
-            let body_font = font(s(14), FW_NORMAL, "Segoe UI Variable Text");
-            let small_font = font(s(12), FW_NORMAL, "Segoe UI Variable Text");
-            let bullet_font = font(s(16), FW_NORMAL, "Segoe UI");
+        // U+E72E: the lock glyph the app's unlock page shows.
+        canvas.text_in(
+            "\u{E72E}",
+            &l.icon,
+            &icon_font,
+            p.accent,
+            DT_SINGLELINE | DT_VCENTER,
+        );
+        canvas.text_in(
+            &title,
+            &l.title,
+            &title_font,
+            p.text,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        canvas.text_in(&message, &l.message, &body_font, p.secondary, DT_WORDBREAK);
 
-            // U+E72E: the lock glyph the app's unlock page shows.
-            text_in(
-                dc,
-                "\u{E72E}",
-                &l.icon,
-                icon_font,
-                p.accent,
-                DT_SINGLELINE | DT_VCENTER,
-            );
-            text_in(
-                dc,
-                &title,
-                &l.title,
-                title_font,
-                p.text,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-            text_in(
-                dc,
-                &message,
-                &l.message,
-                body_font,
-                p.secondary,
-                DT_WORDBREAK,
-            );
-
-            rounded(dc, &l.field, s(8), p.field, p.accent);
-            let mut inner = l.field;
-            inner.left += s(14);
-            inner.right -= s(14);
-            // Long passwords: the bullets that fit, the newest at the end; the caret after them.
-            let bullet = [0x25CF_u16];
-            let mut one = SIZE::default();
-            let old = SelectObject(dc, bullet_font as HGDIOBJ);
-            GetTextExtentPoint32W(dc, bullet.as_ptr(), 1, &raw mut one);
-            SelectObject(dc, old);
-            let fit = if one.cx > 0 {
-                usize::try_from((inner.right - inner.left - s(4)) / one.cx).unwrap_or(0)
-            } else {
-                0
-            };
-            let visible = count.min(fit);
-            if count == 0 {
-                text_in(
-                    dc,
-                    "Master password",
-                    &inner,
-                    body_font,
-                    p.tertiary,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-                );
-            } else {
-                let bullets: String = "\u{25CF}".repeat(visible);
-                text_in(
-                    dc,
-                    &bullets,
-                    &inner,
-                    bullet_font,
-                    p.text,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-                );
-            }
-            if caret {
-                let advance = one.cx * i32::try_from(visible).unwrap_or(0);
-                let x = (inner.left + advance + s(1)).min(inner.right);
-                let bar = rect(
-                    x,
-                    l.field.top + s(10),
-                    s(1).max(1),
-                    l.field.bottom - l.field.top - s(20),
-                );
-                let brush = CreateSolidBrush(p.text);
-                FillRect(dc, &raw const bar, brush);
-                DeleteObject(brush as HGDIOBJ);
-            }
-
-            let cancel_fill = if hover == Some(Button::Cancel) {
-                p.neutral_hover
-            } else {
-                p.neutral
-            };
-            rounded(dc, &l.cancel, s(8), cancel_fill, p.border);
-            text_in(
-                dc,
-                "Cancel",
-                &l.cancel,
-                body_font,
-                p.text,
-                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-            );
-            let unlock_fill = if hover == Some(Button::Unlock) {
-                p.accent_hover
-            } else {
-                p.accent
-            };
-            rounded(dc, &l.unlock, s(8), unlock_fill, unlock_fill);
-            text_in(
-                dc,
-                "Unlock",
-                &l.unlock,
-                body_font,
-                p.on_accent,
-                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-            );
-            text_in(
-                dc,
-                "Other programs on your desktop can't see this screen or what you type.",
-                &l.note,
-                small_font,
+        canvas.rounded(&l.field, s(8), p.field, p.accent);
+        let mut inner = l.field;
+        inner.left += s(14);
+        inner.right -= s(14);
+        // Long passwords: the bullets that fit, the newest at the end; the caret after them.
+        let bullet_width = canvas.char_width(0x25CF, &bullet_font);
+        let fit = if bullet_width > 0 {
+            usize::try_from((inner.right - inner.left - s(4)) / bullet_width).unwrap_or(0)
+        } else {
+            0
+        };
+        let visible = count.min(fit);
+        if count == 0 {
+            canvas.text_in(
+                "Master password",
+                &inner,
+                &body_font,
                 p.tertiary,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
             );
-
-            for f in [icon_font, title_font, body_font, small_font, bullet_font] {
-                DeleteObject(f as HGDIOBJ);
-            }
+        } else {
+            let bullets: String = "\u{25CF}".repeat(visible);
+            canvas.text_in(
+                &bullets,
+                &inner,
+                &bullet_font,
+                p.text,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+            );
         }
+        if caret {
+            let advance = bullet_width * i32::try_from(visible).unwrap_or(0);
+            let x = (inner.left + advance + s(1)).min(inner.right);
+            let bar = rect(
+                x,
+                l.field.top + s(10),
+                s(1).max(1),
+                l.field.bottom - l.field.top - s(20),
+            );
+            canvas.fill_rect(&bar, p.text);
+        }
+
+        let cancel_fill = if hover == Some(Button::Cancel) {
+            p.neutral_hover
+        } else {
+            p.neutral
+        };
+        canvas.rounded(&l.cancel, s(8), cancel_fill, p.border);
+        canvas.text_in(
+            "Cancel",
+            &l.cancel,
+            &body_font,
+            p.text,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+        let unlock_fill = if hover == Some(Button::Unlock) {
+            p.accent_hover
+        } else {
+            p.accent
+        };
+        canvas.rounded(&l.unlock, s(8), unlock_fill, unlock_fill);
+        canvas.text_in(
+            "Unlock",
+            &l.unlock,
+            &body_font,
+            p.on_accent,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+        canvas.text_in(
+            "Other programs on your desktop can't see this screen or what you type.",
+            &l.note,
+            &small_font,
+            p.tertiary,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
     }
 
     fn redraw(hwnd: HWND) {
@@ -1021,7 +998,8 @@ mod imp {
                     right: width,
                     bottom: height,
                 };
-                super::draw(dc, &client);
+                let canvas = super::Canvas::new(dc);
+                super::draw(&canvas, &client);
                 std::ptr::copy_nonoverlapping(bits.cast::<u8>(), pixels.as_mut_ptr(), len);
                 SelectObject(dc, old);
                 DeleteObject(dib as HGDIOBJ);
@@ -1112,8 +1090,7 @@ mod imp {
                     i32::try_from(size_of::<INPUT>()).unwrap_or(0),
                 )
             };
-            // SAFETY: plain call.
-            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            let error = crate::sys::last_error();
             if let Ok(mut t) = TYPED.lock() {
                 *t = Some((sent, inputs.len(), error));
             }
@@ -1317,15 +1294,13 @@ mod tests {
         use std::path::Path;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
-        use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, TRUE, WPARAM};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::System::StationsAndDesktops::{
             EnumDesktopWindows, EnumDesktopsW, GetProcessWindowStation, GetUserObjectInformationW,
             HDESK, OpenDesktopW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
         };
-        use windows_sys::Win32::System::Threading::{
-            AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
-        };
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardState};
         use windows_sys::Win32::UI::Input::{
             GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -1357,12 +1332,11 @@ mod tests {
         }
 
         fn error() -> u32 {
-            // SAFETY: plain call.
-            unsafe { GetLastError() }
+            crate::sys::last_error()
         }
 
         fn wide(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain([0]).collect()
+            crate::sys::wide(s)
         }
 
         pub(super) fn run(stop: &Path) {
@@ -1404,10 +1378,7 @@ mod tests {
             // SAFETY: `list` is the Vec passed below; `name` a NUL-terminated string.
             unsafe {
                 let list = &mut *(list as *mut Vec<String>);
-                let len = (0..).take_while(|&i| *name.add(i) != 0).count();
-                list.push(String::from_utf16_lossy(std::slice::from_raw_parts(
-                    name, len,
-                )));
+                list.push(crate::sys::wide_to_string(name));
             }
             TRUE
         }
@@ -1463,10 +1434,10 @@ mod tests {
 
         unsafe extern "system" fn add_thread(hwnd: HWND, list: LPARAM) -> i32 {
             let mut pid = 0u32;
-            // SAFETY: `list` is the Vec passed below.
+            // SAFETY: `list` is the HashSet passed below.
             unsafe {
                 let tid = GetWindowThreadProcessId(hwnd, &raw mut pid);
-                if pid != GetCurrentProcessId() {
+                if pid != std::process::id() {
                     (*(list as *mut HashSet<u32>)).insert(tid);
                 }
             }

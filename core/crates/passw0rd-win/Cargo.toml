@@ -39,7 +39,6 @@ windows-sys = { workspace = true, features = [
   "Win32_System_IO",
   "Win32_System_Ole",
   "Win32_System_Pipes",
-  "Win32_System_Registry",
   "Win32_System_StationsAndDesktops",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
@@ -65,6 +64,8 @@ windows = { version = "0.101", features = [
 ] }
 # Names the IAsyncOperation that the UserConsentVerifier interop returns (part of windows-rs).
 windows-future = "0.101"
+# Safe Windows registry wrapper (already pinned in Cargo.lock).
+windows-registry = "0.6"
 
 # This crate talks to Win32 directly, so it cannot inherit `unsafe_code = "forbid"`.
 # Every unsafe block must carry a `// SAFETY:` justification.

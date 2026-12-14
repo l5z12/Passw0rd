@@ -259,6 +259,7 @@ mod imp {
         Assertion, Attachment, Attestation, Credential, GetAssertion, MakeCredential,
         PRF_OUTPUT_LEN, PlatformCredential, UserVerification, WebAuthnError,
     };
+    use crate::sys::{OwnedPtr, SystemDll, raw_bytes as bytes, wide_to_string as string};
     use windows_sys::Win32::Foundation::{HWND, NTE_EXISTS, NTE_NOT_FOUND, NTE_USER_CANCELLED};
     use windows_sys::Win32::Networking::WindowsWebServices::{
         WEBAUTHN_ASSERTION, WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
@@ -281,9 +282,6 @@ mod imp {
         WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED,
         WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED,
         WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
     use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 
@@ -336,41 +334,26 @@ mod imp {
         API.get_or_init(load).as_ref()
     }
 
-    /// Looks up an export and casts it to the function pointer type the context expects.
-    macro_rules! export {
-        ($module:expr, $name:literal) => {
-            GetProcAddress($module, concat!($name, "\0").as_ptr())
-                .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f))
-        };
-    }
-
     fn load() -> Option<Api> {
-        let name: Vec<u16> = "webauthn.dll\0".encode_utf16().collect();
-        // SAFETY: `name` is NUL-terminated; the search is restricted to System32. The module is
-        // never freed, so the cached function pointers stay valid for the process lifetime.
-        let module =
-            unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: `module` is a loaded module and the names are NUL-terminated. Each pointer is
-        // cast to the documented signature of that export (webauthn.h), named by the field type.
+        let dll = SystemDll::load("webauthn.dll")?;
+        // SAFETY: each export is cast to its documented webauthn.h signature, named by the field
+        // type on `Api`.
         unsafe {
-            let version: GetApiVersionFn = export!(module, "WebAuthNGetApiVersionNumber")?;
+            let version: GetApiVersionFn = dll.symbol(c"WebAuthNGetApiVersionNumber")?;
             Some(Api {
                 version: version(),
-                get_assertion: export!(module, "WebAuthNAuthenticatorGetAssertion")?,
-                free_assertion: export!(module, "WebAuthNFreeAssertion")?,
-                make_credential: export!(module, "WebAuthNAuthenticatorMakeCredential")
-                    .zip(export!(module, "WebAuthNFreeCredentialAttestation")),
-                is_platform_available: export!(
-                    module,
-                    "WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable"
-                ),
-                platform_credentials: export!(module, "WebAuthNGetPlatformCredentialList")
-                    .zip(export!(module, "WebAuthNFreePlatformCredentialList")),
-                delete_platform_credential: export!(module, "WebAuthNDeletePlatformCredential"),
-                error_name: export!(module, "WebAuthNGetErrorName"),
+                get_assertion: dll.symbol(c"WebAuthNAuthenticatorGetAssertion")?,
+                free_assertion: dll.symbol(c"WebAuthNFreeAssertion")?,
+                make_credential: dll
+                    .symbol(c"WebAuthNAuthenticatorMakeCredential")
+                    .zip(dll.symbol(c"WebAuthNFreeCredentialAttestation")),
+                is_platform_available: dll
+                    .symbol(c"WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable"),
+                platform_credentials: dll
+                    .symbol(c"WebAuthNGetPlatformCredentialList")
+                    .zip(dll.symbol(c"WebAuthNFreePlatformCredentialList")),
+                delete_platform_credential: dll.symbol(c"WebAuthNDeletePlatformCredential"),
+                error_name: dll.symbol(c"WebAuthNGetErrorName"),
             })
         }
     }
@@ -383,37 +366,11 @@ mod imp {
         if s.contains('\0') {
             return Err(WebAuthnError::Invalid("NUL in a string"));
         }
-        Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
+        Ok(crate::sys::wide(s))
     }
 
     fn len32(n: usize) -> Result<u32, WebAuthnError> {
         u32::try_from(n).map_err(|_| WebAuthnError::Invalid("too large"))
-    }
-
-    /// Copies `n` bytes at `p` (empty for a null pointer).
-    ///
-    /// # Safety
-    /// `p` must be null or valid for reads of `n` bytes.
-    unsafe fn bytes(p: *const u8, n: u32) -> Vec<u8> {
-        if p.is_null() || n == 0 {
-            return Vec::new();
-        }
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec()
-    }
-
-    /// Copies a NUL-terminated UTF-16 string (empty for a null pointer).
-    ///
-    /// # Safety
-    /// `p` must be null or point to a NUL-terminated UTF-16 string.
-    unsafe fn string(p: PCWSTR) -> String {
-        if p.is_null() {
-            return String::new();
-        }
-        // SAFETY: `p` is NUL-terminated, so reading up to the terminator is in bounds.
-        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-        // SAFETY: `len` u16s before the terminator are readable.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
     }
 
     fn error(api: &Api, hr: HRESULT) -> WebAuthnError {
@@ -563,14 +520,19 @@ mod imp {
                 &raw mut out,
             )
         };
-        if hr < 0 || out.is_null() {
-            return Err(error(api, if hr < 0 { hr } else { NTE_NOT_FOUND }));
+        // SAFETY: if non-null, `out` came from WebAuthNAuthenticatorGetAssertion.
+        let out = unsafe { OwnedPtr::new(out, |p| (api.free_assertion)(p)) };
+        if hr < 0 {
+            return Err(error(api, hr));
         }
-        // SAFETY: on success `out` points to an assertion owned by webauthn.dll until freed, and
-        // each (pointer, length) pair describes a readable buffer. Fields added after version 1
+        let Some(out) = out else {
+            return Err(error(api, NTE_NOT_FOUND));
+        };
+        // SAFETY: on success `out` points to an assertion owned by webauthn.dll until `out` drops,
+        // and each (pointer, length) pair describes a readable buffer. Fields added after version 1
         // (the PRF output, version 3) are read only when the returned version has them.
         let assertion = unsafe {
-            let a = &*out;
+            let a = out.as_ref();
             let prf = if prf_input.is_some() && a.dwVersion >= 3 && !a.pHmacSecret.is_null() {
                 let s = &*a.pHmacSecret;
                 Some(zeroize::Zeroizing::new(bytes(s.pbFirst, s.cbFirst)))
@@ -587,8 +549,7 @@ mod imp {
                 prf,
             }
         };
-        // SAFETY: `out` came from WebAuthNAuthenticatorGetAssertion and is freed exactly once.
-        unsafe { (api.free_assertion)(out) };
+        drop(out);
         if assertion.authenticator_data.len() < 37 || assertion.signature.is_empty() {
             return Err(WebAuthnError::Failed(
                 "incomplete answer from Windows".into(),
@@ -673,14 +634,19 @@ mod imp {
                 &raw mut out,
             )
         };
-        if hr < 0 || out.is_null() {
-            return Err(error(api, if hr < 0 { hr } else { NTE_NOT_FOUND }));
+        // SAFETY: if non-null, `out` came from WebAuthNAuthenticatorMakeCredential.
+        let out = unsafe { OwnedPtr::new(out, |p| free(p)) };
+        if hr < 0 {
+            return Err(error(api, hr));
         }
-        // SAFETY: on success `out` points to an attestation owned by webauthn.dll until freed;
+        let Some(out) = out else {
+            return Err(error(api, NTE_NOT_FOUND));
+        };
+        // SAFETY: on success `out` points to an attestation owned by webauthn.dll until `out` drops;
         // each (pointer, length) pair describes a readable buffer, and fields added after
         // version 1 are read only when the returned version has them.
         let attestation = unsafe {
-            let a = &*out;
+            let a = out.as_ref();
             Attestation {
                 credential_id: bytes(a.pbCredentialId, a.cbCredentialId),
                 authenticator_data: bytes(a.pbAuthenticatorData, a.cbAuthenticatorData),
@@ -694,8 +660,7 @@ mod imp {
                 resident_key: (a.dwVersion >= 4).then_some(a.bResidentKey != 0),
             }
         };
-        // SAFETY: `out` came from WebAuthNAuthenticatorMakeCredential and is freed exactly once.
-        unsafe { free(out) };
+        drop(out);
         // RP id hash, flags, counter, then at least the AAGUID and the id length.
         if attestation.credential_id.is_empty() || attestation.authenticator_data.len() < 55 {
             return Err(WebAuthnError::Failed(
@@ -721,24 +686,35 @@ mod imp {
         let mut out: *mut WEBAUTHN_CREDENTIAL_DETAILS_LIST = ptr::null_mut();
         // SAFETY: `options` and `rp_id` outlive the call; `out` is a valid out pointer.
         let hr = unsafe { get(&raw const options, &raw mut out) };
+        // SAFETY: if non-null, `out` came from WebAuthNGetPlatformCredentialList.
+        let out = unsafe { OwnedPtr::new(out, |p| free(p)) };
         if hr == NTE_NOT_FOUND {
             return Ok(Vec::new());
         }
-        if hr < 0 || out.is_null() {
-            return Err(error(api, if hr < 0 { hr } else { NTE_NOT_FOUND }));
+        if hr < 0 {
+            return Err(error(api, hr));
         }
+        let Some(out) = out else {
+            return Err(error(api, NTE_NOT_FOUND));
+        };
         let mut credentials = Vec::new();
-        // SAFETY: on success `out` points to a list owned by webauthn.dll until freed, with
+        // SAFETY: on success `out` points to a list owned by webauthn.dll until `out` drops, with
         // `cCredentialDetails` entries; null entries and null RP / user pointers are skipped.
         // Only version 1 fields are read.
         unsafe {
-            let list = &*out;
-            for i in 0..list.cCredentialDetails as usize {
-                let d = *list.ppCredentialDetails.add(i);
-                if d.is_null() {
+            let list = out.as_ref();
+            let entries = if list.ppCredentialDetails.is_null() || list.cCredentialDetails == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(
+                    list.ppCredentialDetails,
+                    list.cCredentialDetails as usize,
+                )
+            };
+            for &d in entries {
+                let Some(d) = d.as_ref() else {
                     continue;
-                }
-                let d = &*d;
+                };
                 let (user_id, user_name) = match d.pUserInformation.as_ref() {
                     Some(u) => (bytes(u.pbId, u.cbId), string(u.pwszName)),
                     None => (Vec::new(), String::new()),
@@ -754,7 +730,6 @@ mod imp {
                     removable: d.bRemovable != 0,
                 });
             }
-            free(out);
         }
         Ok(credentials)
     }
