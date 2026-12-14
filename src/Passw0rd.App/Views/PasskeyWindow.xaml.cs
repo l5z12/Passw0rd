@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -41,17 +42,23 @@ public sealed partial class PasskeyWindow : Window
 
     private enum UnlockMode { Hello, Password, Pin }
 
+    private readonly record struct VaultSummary(string Id, bool Unlocked, string Name, string Path, VaultKind Kind, bool HelloEnabled, bool PinEnabled);
+
     private readonly PasskeySession _session;
     private readonly HashSet<string> _helloAutoPrompted = [];
     private List<VaultInfo> _locked = [];
     private List<VaultInfo> _targets = [];
     private List<PasskeyChoice> _targetLogins = [];
+    private List<PasskeyChoice> _signInChoices = [];
+    private List<VaultSummary> _renderedVaults = [];
     private UnlockMode _unlockMode = UnlockMode.Password;
     private bool _helloChecked;
     private bool _helloAvailable;
     private bool _activated;
     private bool _busy;
     private bool _closed;
+    private bool _syncingPickers;
+    private bool _vaultsRefreshQueued;
 
     internal static void Open(PasskeySession session)
     {
@@ -77,17 +84,19 @@ public sealed partial class PasskeyWindow : Window
         }
         CaptureProtection.Apply(this, App.Settings.Current.CaptureProtection);
         Activated += OnActivated;
+        App.Vaults.Vaults.CollectionChanged += OnVaultsChanged;
         session.Ended += (_, _) => DispatcherQueue.TryEnqueue(CloseOnce);
         AppWindow.Closing += (_, _) => ReturnFocusToCaller();
         Closed += (_, _) =>
         {
             _closed = true;
+            App.Vaults.Vaults.CollectionChanged -= OnVaultsChanged;
             if (s_open == this)
                 s_open = null;
             if (!_session.IsEnded)
                 EndUnanswered();
         };
-        _ = ShowAsync(fetch: false);
+        _ = ShowAsync(fetch: false, resetExpander: true);
     }
 
     private nint Hwnd => WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -153,13 +162,40 @@ public sealed partial class PasskeyWindow : Window
         bar.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private async Task ShowAsync(bool fetch)
+    private static List<VaultSummary> SnapshotVaults(IReadOnlyList<VaultInfo> vaults) =>
+        vaults.Select(v => new VaultSummary(v.Id, v.Unlocked, v.Name, v.Path, v.Kind, v.HelloEnabled, v.PinEnabled)).ToList();
+
+    private static HashSet<string> UnlockedIds(IEnumerable<VaultSummary> vaults) =>
+        vaults.Where(v => v.Unlocked).Select(v => v.Id).ToHashSet();
+
+    private static string VaultListName(List<VaultInfo> vaults, string vaultId, string fallback) =>
+        vaults.FirstOrDefault(v => v.Id == vaultId) is { } v ? ShellPage.ListName(v) : fallback;
+
+    private void OnVaultsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_closed || _busy || _vaultsRefreshQueued)
+            return;
+        _vaultsRefreshQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _vaultsRefreshQueued = false;
+            if (_closed || _busy)
+                return;
+            var current = SnapshotVaults(App.Vaults.Vaults);
+            if (current.SequenceEqual(_renderedVaults))
+                return;
+            var unlockedChanged = !UnlockedIds(_renderedVaults).SetEquals(UnlockedIds(current));
+            _ = ShowAsync(fetch: unlockedChanged);
+        });
+    }
+
+    private async Task ShowAsync(bool fetch, string? preferTargetVaultId = null, bool resetExpander = false)
     {
         try
         {
             if (fetch)
                 _session.Request = await App.Core.PasskeyChoicesAsync(_session.Request.RequestId);
-            var vaults = await App.Core.ListVaultsAsync();
+            var vaults = App.Vaults.Vaults.ToList();
             if (!_helloChecked && vaults.Any(v => !v.Unlocked && v.HelloEnabled))
             {
                 _helloChecked = true;
@@ -171,18 +207,24 @@ public sealed partial class PasskeyWindow : Window
                 {
                     _helloAvailable = false;
                 }
+                vaults = App.Vaults.Vaults.ToList();
             }
-            Render(vaults);
+            if (_closed)
+                return;
+            Render(vaults, preferTargetVaultId, resetExpander);
         }
         catch (CoreException ex)
         {
-            ShowError(Dialogs.Describe(ex));
+            if (!_closed)
+                ShowError(Dialogs.Describe(ex));
         }
     }
 
-    private void Render(IReadOnlyList<VaultInfo> vaults)
+    private void Render(List<VaultInfo> vaults, string? preferTargetVaultId = null, bool resetExpander = false)
     {
+        _renderedVaults = SnapshotVaults(vaults);
         var r = _session.Request;
+        var prevLocked = SelectedLocked;
         _locked = vaults.Where(v => !v.Unlocked).ToList();
         Heading.Text = _session.IsCreate ? "Save a passkey" : "Sign in with a passkey";
 
@@ -203,59 +245,103 @@ public sealed partial class PasskeyWindow : Window
         if (_locked.Count > 0)
         {
             var allLocked = _locked.Count == vaults.Count;
-            var which = _locked.Count == 1 ? _locked[0].Name : allLocked ? "a vault" : "another vault";
+            var which = _locked.Count == 1 ? ShellPage.ListName(_locked[0]) : allLocked ? "a vault" : "another vault";
             UnlockHeader.Text = allLocked
                 ? $"Unlock {which} to continue"
                 : _session.IsCreate ? $"Unlock {which} to save there" : $"Unlock {which} to look there too";
-            UnlockExpander.IsExpanded = allLocked;
+            if (allLocked || resetExpander)
+                UnlockExpander.IsExpanded = allLocked;
             LockedVaultBox.Visibility = _locked.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-            var keep = LockedVaultBox.SelectedIndex;
-            LockedVaultBox.ItemsSource = _locked.Select(v => v.Name).ToList();
-            LockedVaultBox.SelectedIndex = keep >= 0 && keep < _locked.Count ? keep : 0;
-            TryAutoPromptHello();
+            var lockedIndex = prevLocked is null ? -1 : _locked.FindIndex(v => v.Id == prevLocked.Id);
+            if (lockedIndex < 0)
+                lockedIndex = 0;
+            _syncingPickers = true;
+            try
+            {
+                LockedVaultBox.ItemsSource = _locked;
+                LockedVaultBox.SelectedIndex = lockedIndex;
+            }
+            finally
+            {
+                _syncingPickers = false;
+            }
+            ApplySelectedLocked(resetMode: prevLocked?.Id != SelectedLocked?.Id);
+        }
+        else
+        {
+            _syncingPickers = true;
+            try
+            {
+                LockedVaultBox.ItemsSource = null;
+            }
+            finally
+            {
+                _syncingPickers = false;
+            }
         }
 
         if (_session.IsCreate)
-            RenderCreate(r, vaults);
+            RenderCreate(r, vaults, preferTargetVaultId);
         else
-            RenderSignIn(r);
+            RenderSignIn(r, vaults);
     }
 
-    private void RenderCreate(PasskeyRequest r, IReadOnlyList<VaultInfo> vaults)
+    private void RenderCreate(PasskeyRequest r, List<VaultInfo> vaults, string? preferTargetVaultId)
     {
         ConfirmButton.Content = "Save passkey";
         if (r.Excluded is { } excluded)
         {
             // The site already knows a passkey of this account (WebAuthn's excludeCredentials).
-            ShowMessage(Notice, $"You already have a passkey for this account in {excluded.VaultName} ({excluded.ItemName}). The site doesn't need another one.");
+            ShowMessage(Notice, $"You already have a passkey for this account in {VaultListName(vaults, excluded.VaultId, excluded.VaultName)} ({excluded.ItemName}). The site doesn't need another one.");
             CreatePanel.Visibility = Visibility.Collapsed;
             UnlockExpander.Visibility = Visibility.Collapsed;
             ConfirmButton.Visibility = Visibility.Collapsed;
             CancelButton.Content = "Close";
             return;
         }
+        var keepId = preferTargetVaultId ?? SelectedTarget?.Id;
         _targets = vaults.Where(v => v.Unlocked).ToList();
         CreatePanel.Visibility = _targets.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         ConfirmButton.IsEnabled = _targets.Count > 0;
         if (_targets.Count == 0)
+        {
+            _syncingPickers = true;
+            try
+            {
+                TargetVaultBox.ItemsSource = null;
+            }
+            finally
+            {
+                _syncingPickers = false;
+            }
             return;
+        }
         // With one vault the new-login row names it; a box with a single choice only adds noise.
         TargetVaultBox.Visibility = _targets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        var keep = TargetVaultBox.SelectedIndex;
-        TargetVaultBox.ItemsSource = _targets.Select(v => v.Name).ToList();
-        TargetVaultBox.SelectedIndex = keep >= 0 && keep < _targets.Count ? keep : 0;
+        var targetIndex = keepId is null ? -1 : _targets.FindIndex(v => v.Id == keepId);
+        if (targetIndex < 0)
+            targetIndex = 0;
+        _syncingPickers = true;
+        try
+        {
+            TargetVaultBox.ItemsSource = _targets;
+            TargetVaultBox.SelectedIndex = targetIndex;
+        }
+        finally
+        {
+            _syncingPickers = false;
+        }
         ShowTargetLogins();
     }
 
     private void ShowTargetLogins()
     {
-        if (TargetVaultBox.SelectedIndex < 0 || TargetVaultBox.SelectedIndex >= _targets.Count)
+        if (SelectedTarget is not { } vault)
             return;
-        var vault = _targets[TargetVaultBox.SelectedIndex];
         _targetLogins = _session.Request.Choices.Where(c => c.VaultId == vault.Id).ToList();
         var r = _session.Request;
         var newName = r.RpName.Length > 0 ? r.RpName : r.RpId;
-        var rows = new List<PasskeyChoiceRow> { new(PasskeyChoiceRow.NewGlyph, "New login", $"{newName} · {vault.Name}") };
+        var rows = new List<PasskeyChoiceRow> { new(PasskeyChoiceRow.NewGlyph, "New login", $"{newName} · {ShellPage.ListName(vault)}") };
         rows.AddRange(_targetLogins.Select(c =>
             new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.ItemName, c.UserName.Length > 0 ? c.UserName : "No username", c.HasPasskey)));
         TargetList.ItemsSource = rows;
@@ -265,13 +351,23 @@ public sealed partial class PasskeyWindow : Window
     private void OnTargetChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e) =>
         ConfirmButton.Content = TargetList.SelectedItem is PasskeyChoiceRow { Replaces: true } ? "Replace passkey" : "Save passkey";
 
-    private void RenderSignIn(PasskeyRequest r)
+    private void RenderSignIn(PasskeyRequest r, List<VaultInfo> vaults)
     {
         ConfirmButton.Content = "Sign in";
-        var rows = r.Choices
-            .Select(c => c.UserName.Length > 0
-                ? new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.UserName, $"{c.ItemName} · {c.VaultName}")
-                : new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.ItemName, c.VaultName))
+        var rank = new Dictionary<string, int>(vaults.Count);
+        for (var i = 0; i < vaults.Count; i++)
+            rank[vaults[i].Id] = i;
+        _signInChoices = r.Choices
+            .OrderBy(c => rank.GetValueOrDefault(c.VaultId, int.MaxValue))
+            .ToList();
+        var rows = _signInChoices
+            .Select(c =>
+            {
+                var vaultName = VaultListName(vaults, c.VaultId, c.VaultName);
+                return c.UserName.Length > 0
+                    ? new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.UserName, $"{c.ItemName} · {vaultName}")
+                    : new PasskeyChoiceRow(PasskeyChoiceRow.AccountGlyph, c.ItemName, vaultName);
+            })
             .ToList();
         SignInList.ItemsSource = rows;
         SignInPanel.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -302,6 +398,9 @@ public sealed partial class PasskeyWindow : Window
     private VaultInfo? SelectedLocked =>
         LockedVaultBox.SelectedIndex >= 0 && LockedVaultBox.SelectedIndex < _locked.Count ? _locked[LockedVaultBox.SelectedIndex] : null;
 
+    private VaultInfo? SelectedTarget =>
+        TargetVaultBox.SelectedIndex >= 0 && TargetVaultBox.SelectedIndex < _targets.Count ? _targets[TargetVaultBox.SelectedIndex] : null;
+
     private void OnActivated(object sender, WindowActivatedEventArgs args)
     {
         _activated = args.WindowActivationState != WindowActivationState.Deactivated;
@@ -314,9 +413,17 @@ public sealed partial class PasskeyWindow : Window
 
     private void OnLockedVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e)
     {
+        if (_syncingPickers)
+            return;
+        ApplySelectedLocked(resetMode: true);
+    }
+
+    private void ApplySelectedLocked(bool resetMode)
+    {
         var vault = SelectedLocked;
-        _unlockMode = ShouldPreferHello(vault) ? UnlockMode.Hello : UnlockMode.Password;
-        UpdateSecretMode();
+        if (resetMode)
+            _unlockMode = ShouldPreferHello(vault) ? UnlockMode.Hello : UnlockMode.Password;
+        UpdateSecretMode(clearSecret: resetMode);
         TryAutoPromptHello();
     }
 
@@ -334,14 +441,17 @@ public sealed partial class PasskeyWindow : Window
         Secret.Focus(FocusState.Programmatic);
     }
 
-    private void UpdateSecretMode()
+    private void UpdateSecretMode(bool clearSecret = true)
     {
         var vault = SelectedLocked;
         var helloUsable = _helloAvailable && vault?.HelloEnabled == true;
         var helloMode = _unlockMode == UnlockMode.Hello && helloUsable;
         if (!helloMode && _unlockMode == UnlockMode.Hello)
             _unlockMode = UnlockMode.Password;
-        Secret.Clear();
+        if (_unlockMode == UnlockMode.Pin && vault?.PinEnabled != true)
+            _unlockMode = UnlockMode.Password;
+        if (clearSecret)
+            Secret.Clear();
         Secret.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
         Secret.Header = _unlockMode == UnlockMode.Pin ? "PIN" : "Master password";
         UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
@@ -395,7 +505,7 @@ public sealed partial class PasskeyWindow : Window
                 return;
             Secret.Clear();
             // Unlocking verified the user for this request, too.
-            await ShowAsync(fetch: true);
+            await ShowAsync(fetch: true, preferTargetVaultId: vaultId, resetExpander: true);
         }
         catch (CoreException ex)
         {
@@ -414,17 +524,7 @@ public sealed partial class PasskeyWindow : Window
                 if (_closed)
                     return;
                 Secret.Clear();
-                try
-                {
-                    var vaults = await App.Core.ListVaultsAsync();
-                    if (_closed)
-                        return;
-                    Render(vaults);
-                }
-                catch (CoreException)
-                {
-                    // Keep the existing list if refreshing fails.
-                }
+                Render(App.Vaults.Vaults.ToList());
                 _unlockMode = SelectedLocked?.PinEnabled == true ? UnlockMode.Pin : UnlockMode.Password;
                 UpdateSecretMode();
                 ShowError(ex.Code == ErrorCode.AuthenticationFailed
@@ -446,14 +546,18 @@ public sealed partial class PasskeyWindow : Window
                 if (_session.IsCreate)
                     ConfirmButton.IsEnabled = _targets.Count > 0;
                 else
-                    ConfirmButton.IsEnabled = _session.Request.Choices.Count > 0;
+                    ConfirmButton.IsEnabled = _signInChoices.Count > 0;
             }
         }
     }
 
     // ---- answering ----
 
-    private void OnTargetVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e) => ShowTargetLogins();
+    private void OnTargetVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e)
+    {
+        if (!_syncingPickers)
+            ShowTargetLogins();
+    }
 
     private void OnChoiceDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => OnConfirm(sender, new RoutedEventArgs());
 
@@ -462,15 +566,13 @@ public sealed partial class PasskeyWindow : Window
     {
         if (_session.IsCreate)
         {
-            if (TargetVaultBox.SelectedIndex < 0 || TargetVaultBox.SelectedIndex >= _targets.Count)
+            if (SelectedTarget is not { } target)
                 return null;
-            var vault = _targets[TargetVaultBox.SelectedIndex].Id;
             var index = TargetList.SelectedIndex;
-            return index <= 0 || index > _targetLogins.Count ? (vault, "") : (vault, _targetLogins[index - 1].ItemId);
+            return index <= 0 || index > _targetLogins.Count ? (target.Id, "") : (target.Id, _targetLogins[index - 1].ItemId);
         }
-        var choices = _session.Request.Choices;
         var i = SignInList.SelectedIndex;
-        return i >= 0 && i < choices.Count ? (choices[i].VaultId, choices[i].ItemId) : null;
+        return i >= 0 && i < _signInChoices.Count ? (_signInChoices[i].VaultId, _signInChoices[i].ItemId) : null;
     }
 
     private async void OnConfirm(object sender, RoutedEventArgs e)

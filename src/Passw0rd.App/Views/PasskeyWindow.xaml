@@ -4,6 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Passw0rd.App.Controls"
+    xmlns:proto="using:Passw0rd.Core.Protocol"
     xmlns:views="using:Passw0rd.App.Views"
     Title="Passw0rd">
 
@@ -13,6 +14,13 @@
 
     <Grid>
         <Grid.Resources>
+            <!-- Like the vault menu and unlock page: the provider's icon, and same-named files get their folder. -->
+            <DataTemplate x:Key="VaultNameTemplate" x:DataType="proto:VaultInfo">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <FontIcon Glyph="{x:Bind views:ShellPage.ProviderGlyph(Kind)}" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Text="{x:Bind views:ShellPage.ListName(Name, Kind, Path)}" VerticalAlignment="Center" />
+                </StackPanel>
+            </DataTemplate>
             <!-- One row of the save-to and sign-in lists: icon, title, detail, and a warning when saving replaces a passkey. -->
             <DataTemplate x:Key="ChoiceTemplate" x:DataType="views:PasskeyChoiceRow">
                 <Grid Padding="0,10" ColumnSpacing="12">
@@ -75,7 +83,7 @@
 
                 <!-- Saving: which vault (when there is a choice), then a new login or one of the site's logins. -->
                 <StackPanel x:Name="CreatePanel" Spacing="8" Visibility="Collapsed">
-                    <ComboBox x:Name="TargetVaultBox" Header="Vault" HorizontalAlignment="Stretch" Margin="0,0,0,8" SelectionChanged="OnTargetVaultChanged" />
+                    <ComboBox x:Name="TargetVaultBox" Header="Vault" HorizontalAlignment="Stretch" Margin="0,0,0,8" ItemTemplate="{StaticResource VaultNameTemplate}" SelectionChanged="OnTargetVaultChanged" />
                     <TextBlock Text="Save to" Style="{StaticResource BodyStrongTextBlockStyle}" />
                     <Border Style="{StaticResource CardBorderStyle}" Padding="4">
                         <ListView
@@ -112,7 +120,7 @@
                         </StackPanel>
                     </Expander.Header>
                     <StackPanel Spacing="10">
-                        <ComboBox x:Name="LockedVaultBox" Header="Vault" HorizontalAlignment="Stretch" SelectionChanged="OnLockedVaultChanged" />
+                        <ComboBox x:Name="LockedVaultBox" Header="Vault" HorizontalAlignment="Stretch" ItemTemplate="{StaticResource VaultNameTemplate}" SelectionChanged="OnLockedVaultChanged" />
                         <controls:SecureInputBox x:Name="Secret" Header="Master password" Submitted="OnSecretSubmitted" />
                         <Grid>
                             <Grid.ColumnDefinitions>
