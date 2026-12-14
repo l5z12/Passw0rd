@@ -95,6 +95,7 @@ public sealed partial class SettingsPage : Page
         CaptureToggle.IsOn = s.CaptureProtection;
         IdleSimulatedToggle.IsOn = s.IdleCountsSimulatedInput;
         SecureDesktopToggle.IsOn = s.SecureDesktopPassword;
+        PreferHelloToggle.IsOn = s.PreferWindowsHello;
         _ = ShowSecuritySettingsNoteAsync();
         ThemeBox.SelectedItem = s.Theme;
         PasskeyAutofillToggle.IsOn = s.PasskeyAutofill;
@@ -768,6 +769,14 @@ public sealed partial class SettingsPage : Page
             return;
         var on = SecureDesktopToggle.IsOn;
         await SaveProtectedAsync(s => s.SecureDesktopPassword = on, () => SecureDesktopToggle.IsOn = App.Settings.Current.SecureDesktopPassword);
+    }
+
+    private void OnPreferHelloToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        var on = PreferHelloToggle.IsOn;
+        App.Settings.Update(s => s.PreferWindowsHello = on);
     }
 
     // ---- passkey provider ----

@@ -28,7 +28,11 @@ public sealed unsafe partial class SessionMonitor : IDisposable
 
     public event EventHandler? SessionLocked;
 
+    public event EventHandler? SessionUnlocked;
+
     public event EventHandler? Suspending;
+
+    public event EventHandler? Resumed;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
     private static LRESULT SubclassProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam, nuint id, nuint refData)
@@ -37,10 +41,20 @@ public sealed unsafe partial class SessionMonitor : IDisposable
         {
             if (GCHandle.FromIntPtr((nint)refData).Target is SessionMonitor monitor)
             {
-                if (msg == PInvoke.WM_WTSSESSION_CHANGE && wParam.Value == PInvoke.WTS_SESSION_LOCK)
-                    monitor.SessionLocked?.Invoke(monitor, EventArgs.Empty);
-                else if (msg == PInvoke.WM_POWERBROADCAST && wParam.Value == PInvoke.PBT_APMSUSPEND)
-                    monitor.Suspending?.Invoke(monitor, EventArgs.Empty);
+                if (msg == PInvoke.WM_WTSSESSION_CHANGE)
+                {
+                    if (wParam.Value == PInvoke.WTS_SESSION_LOCK)
+                        monitor.SessionLocked?.Invoke(monitor, EventArgs.Empty);
+                    else if (wParam.Value == PInvoke.WTS_SESSION_UNLOCK)
+                        monitor.SessionUnlocked?.Invoke(monitor, EventArgs.Empty);
+                }
+                else if (msg == PInvoke.WM_POWERBROADCAST)
+                {
+                    if (wParam.Value == PInvoke.PBT_APMSUSPEND)
+                        monitor.Suspending?.Invoke(monitor, EventArgs.Empty);
+                    else if (wParam.Value == PInvoke.PBT_APMRESUMESUSPEND)
+                        monitor.Resumed?.Invoke(monitor, EventArgs.Empty);
+                }
             }
         }
 #pragma warning disable CA1031 // A window procedure must never throw into native code.

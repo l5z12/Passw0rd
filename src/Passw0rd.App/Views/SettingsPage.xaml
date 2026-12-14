@@ -84,6 +84,14 @@
                 </toolkit:SettingsExpander.ItemsHeader>
             </toolkit:SettingsExpander>
 
+            <TextBlock Text="Unlock" Style="{StaticResource SectionHeaderStyle}" />
+            <toolkit:SettingsCard
+                Header="Prefer Windows Hello over master password"
+                Description="When a vault has Windows Hello unlock turned on, offer Windows Hello first and prompt automatically. Each vault can override this in its settings.">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE928;" /></toolkit:SettingsCard.HeaderIcon>
+                <ToggleSwitch x:Name="PreferHelloToggle" AutomationProperties.Name="Prefer Windows Hello over master password" Toggled="OnPreferHelloToggled" />
+            </toolkit:SettingsCard>
+
             <TextBlock Text="Passkeys" Style="{StaticResource SectionHeaderStyle}" />
             <toolkit:SettingsCard Header="Save and use passkeys with Passw0rd">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xEE7E;" /></toolkit:SettingsCard.HeaderIcon>

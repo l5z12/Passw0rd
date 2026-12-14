@@ -153,11 +153,22 @@
             </toolkit:SettingsCard>
 
             <TextBlock Text="Unlock on this device" Style="{StaticResource SectionHeaderStyle}" />
-            <toolkit:SettingsCard Header="Unlock with Windows Hello">
-                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE928;" /></toolkit:SettingsCard.HeaderIcon>
-                <toolkit:SettingsCard.Description><TextBlock x:Name="HelloDetail" Text="Face, fingerprint or Windows PIN, on this device only." /></toolkit:SettingsCard.Description>
+            <!-- Opens when Windows Hello unlock is turned on; its preference stays visible but disabled while it is off. -->
+            <toolkit:SettingsExpander x:Name="HelloExpander" Header="Unlock with Windows Hello">
+                <toolkit:SettingsExpander.HeaderIcon><FontIcon Glyph="&#xE928;" /></toolkit:SettingsExpander.HeaderIcon>
+                <toolkit:SettingsExpander.Description><TextBlock x:Name="HelloDetail" Text="Face, fingerprint or Windows PIN, on this device only." /></toolkit:SettingsExpander.Description>
                 <ToggleSwitch x:Name="HelloToggle" AutomationProperties.Name="Unlock with Windows Hello" Toggled="OnHelloToggled" />
-            </toolkit:SettingsCard>
+                <toolkit:SettingsExpander.Items>
+                    <toolkit:SettingsCard x:Name="PreferHelloCard" Header="Preferred unlock method">
+                        <toolkit:SettingsCard.Description><TextBlock x:Name="PreferHelloDetail" TextWrapping="Wrap" /></toolkit:SettingsCard.Description>
+                        <ComboBox x:Name="PreferHelloBox" MinWidth="160" SelectionChanged="OnPreferHelloChanged" AutomationProperties.Name="Preferred unlock method">
+                            <ComboBoxItem Content="Use default" />
+                            <ComboBoxItem Content="Windows Hello" />
+                            <ComboBoxItem Content="Master password" />
+                        </ComboBox>
+                    </toolkit:SettingsCard>
+                </toolkit:SettingsExpander.Items>
+            </toolkit:SettingsExpander>
             <toolkit:SettingsCard Header="Unlock with a PIN">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE75F;" /></toolkit:SettingsCard.HeaderIcon>
                 <toolkit:SettingsCard.Description><TextBlock x:Name="PinDetail" Text="On this device only. Turned off after 5 wrong attempts." /></toolkit:SettingsCard.Description>

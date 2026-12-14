@@ -13,6 +13,12 @@ internal static class Dialogs
     /// <summary>Completes when the last open dialog closes, for <see cref="NoticeAsync"/>.</summary>
     private static TaskCompletionSource? s_allClosed;
 
+    /// <summary>Whether a modal <see cref="ContentDialog"/> is currently open.</summary>
+    public static bool IsOpen => s_open > 0;
+
+    /// <summary>Raised on the UI thread when the last open dialog closes.</summary>
+    public static event EventHandler? AllClosed;
+
     /// <summary>
     /// Shows a dialog over the main window with the modern style. WinUI shows one ContentDialog
     /// at a time: while another is open this throws a COMException.
@@ -29,10 +35,14 @@ internal static class Dialogs
         }
         finally
         {
-            if (--s_open == 0 && s_allClosed is { } closed)
+            if (--s_open == 0)
             {
-                s_allClosed = null;
-                closed.SetResult();
+                if (s_allClosed is { } closed)
+                {
+                    s_allClosed = null;
+                    closed.SetResult();
+                }
+                AllClosed?.Invoke(null, EventArgs.Empty);
             }
         }
     }

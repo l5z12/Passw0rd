@@ -39,11 +39,17 @@ public sealed partial class PasskeyWindow : Window
     /// <summary>A passkey request is waiting for the user.</summary>
     internal static bool IsOpen => s_open is not null;
 
+    private enum UnlockMode { Hello, Password, Pin }
+
     private readonly PasskeySession _session;
+    private readonly HashSet<string> _helloAutoPrompted = [];
     private List<VaultInfo> _locked = [];
     private List<VaultInfo> _targets = [];
     private List<PasskeyChoice> _targetLogins = [];
-    private bool _usePin;
+    private UnlockMode _unlockMode = UnlockMode.Password;
+    private bool _helloChecked;
+    private bool _helloAvailable;
+    private bool _activated;
     private bool _busy;
     private bool _closed;
 
@@ -70,6 +76,7 @@ public sealed partial class PasskeyWindow : Window
             p.IsMinimizable = false;
         }
         CaptureProtection.Apply(this, App.Settings.Current.CaptureProtection);
+        Activated += OnActivated;
         session.Ended += (_, _) => DispatcherQueue.TryEnqueue(CloseOnce);
         AppWindow.Closing += (_, _) => ReturnFocusToCaller();
         Closed += (_, _) =>
@@ -153,6 +160,18 @@ public sealed partial class PasskeyWindow : Window
             if (fetch)
                 _session.Request = await App.Core.PasskeyChoicesAsync(_session.Request.RequestId);
             var vaults = await App.Core.ListVaultsAsync();
+            if (!_helloChecked && vaults.Any(v => !v.Unlocked && v.HelloEnabled))
+            {
+                _helloChecked = true;
+                try
+                {
+                    _helloAvailable = (await App.Core.GetHelloStatusAsync()).Available;
+                }
+                catch (CoreException)
+                {
+                    _helloAvailable = false;
+                }
+            }
             Render(vaults);
         }
         catch (CoreException ex)
@@ -193,6 +212,7 @@ public sealed partial class PasskeyWindow : Window
             var keep = LockedVaultBox.SelectedIndex;
             LockedVaultBox.ItemsSource = _locked.Select(v => v.Name).ToList();
             LockedVaultBox.SelectedIndex = keep >= 0 && keep < _locked.Count ? keep : 0;
+            TryAutoPromptHello();
         }
 
         if (_session.IsCreate)
@@ -271,7 +291,8 @@ public sealed partial class PasskeyWindow : Window
     {
         _busy = busy;
         Busy.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        ConfirmButton.IsEnabled = UnlockButton.IsEnabled = HelloButton.IsEnabled = !busy;
+        ConfirmButton.IsEnabled = UnlockButton.IsEnabled = HelloPrimaryButton.IsEnabled = HelloButton.IsEnabled = !busy;
+        LockedVaultBox.IsEnabled = PasswordLink.IsEnabled = PinLink.IsEnabled = !busy;
         if (busy)
             ShowMessage(Error, null);
     }
@@ -281,26 +302,70 @@ public sealed partial class PasskeyWindow : Window
     private VaultInfo? SelectedLocked =>
         LockedVaultBox.SelectedIndex >= 0 && LockedVaultBox.SelectedIndex < _locked.Count ? _locked[LockedVaultBox.SelectedIndex] : null;
 
+    private void OnActivated(object sender, WindowActivatedEventArgs args)
+    {
+        _activated = args.WindowActivationState != WindowActivationState.Deactivated;
+        if (_activated)
+            TryAutoPromptHello();
+    }
+
+    private bool ShouldPreferHello(VaultInfo? vault) =>
+        _helloAvailable && vault is not null && App.Settings.ShouldPreferWindowsHello(vault);
+
     private void OnLockedVaultChanged(object sender, Microsoft.UI.Xaml.Controls.SelectionChangedEventArgs e)
     {
         var vault = SelectedLocked;
-        HelloButton.Visibility = vault?.HelloEnabled == true ? Visibility.Visible : Visibility.Collapsed;
-        PinLink.Visibility = vault?.PinEnabled == true ? Visibility.Visible : Visibility.Collapsed;
-        _usePin = false;
+        _unlockMode = ShouldPreferHello(vault) ? UnlockMode.Hello : UnlockMode.Password;
         UpdateSecretMode();
+        TryAutoPromptHello();
     }
 
-    private void OnTogglePin(object sender, RoutedEventArgs e)
+    private void OnUsePassword(object sender, RoutedEventArgs e)
     {
-        _usePin = !_usePin;
+        _unlockMode = UnlockMode.Password;
         UpdateSecretMode();
+        Secret.Focus(FocusState.Programmatic);
+    }
+
+    private void OnUsePin(object sender, RoutedEventArgs e)
+    {
+        _unlockMode = UnlockMode.Pin;
+        UpdateSecretMode();
+        Secret.Focus(FocusState.Programmatic);
     }
 
     private void UpdateSecretMode()
     {
+        var vault = SelectedLocked;
+        var helloUsable = _helloAvailable && vault?.HelloEnabled == true;
+        var helloMode = _unlockMode == UnlockMode.Hello && helloUsable;
+        if (!helloMode && _unlockMode == UnlockMode.Hello)
+            _unlockMode = UnlockMode.Password;
         Secret.Clear();
-        Secret.Header = _usePin ? "PIN" : "Master password";
-        PinLink.Content = _usePin ? "Use master password" : "Use PIN";
+        Secret.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
+        Secret.Header = _unlockMode == UnlockMode.Pin ? "PIN" : "Master password";
+        UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
+        HelloPrimaryButton.Visibility = helloMode ? Visibility.Visible : Visibility.Collapsed;
+        HelloButton.Visibility = !helloMode && helloUsable ? Visibility.Visible : Visibility.Collapsed;
+        PasswordLink.Visibility = _unlockMode != UnlockMode.Password ? Visibility.Visible : Visibility.Collapsed;
+        PinLink.Visibility = _unlockMode != UnlockMode.Pin && vault?.PinEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+        UnlockLinks.Visibility = PasswordLink.Visibility == Visibility.Visible || PinLink.Visibility == Visibility.Visible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OnUnlockExpanderExpanding(Microsoft.UI.Xaml.Controls.Expander sender, Microsoft.UI.Xaml.Controls.ExpanderExpandingEventArgs args) =>
+        TryAutoPromptHello(expanding: true);
+
+    private void TryAutoPromptHello(bool expanding = false)
+    {
+        if (_closed || _busy || !_activated || !(expanding || UnlockExpander.IsExpanded) || _unlockMode != UnlockMode.Hello)
+            return;
+        if (SelectedLocked is not { } vault || !ShouldPreferHello(vault))
+            return;
+        if (!_helloAutoPrompted.Add(vault.Id))
+            return;
+        _ = UnlockAsync(vault.Id, () => App.Core.UnlockWithHelloAsync(vault.Id, Hwnd), isHello: true);
     }
 
     private void OnSecretSubmitted(object? sender, EventArgs e) => OnUnlock(sender!, new RoutedEventArgs());
@@ -310,39 +375,79 @@ public sealed partial class PasskeyWindow : Window
         if (_busy || SelectedLocked is not { } vault || Secret.Length == 0)
             return;
         var buffer = Secret.Buffer;
-        await UnlockAsync(() => _usePin ? App.Core.UnlockWithPinAsync(vault.Id, buffer) : App.Core.UnlockWithPasswordAsync(vault.Id, buffer));
+        await UnlockAsync(vault.Id, () => _unlockMode == UnlockMode.Pin ? App.Core.UnlockWithPinAsync(vault.Id, buffer) : App.Core.UnlockWithPasswordAsync(vault.Id, buffer));
     }
 
     private async void OnHello(object sender, RoutedEventArgs e)
     {
         if (!_busy && SelectedLocked is { } vault)
-            await UnlockAsync(() => App.Core.UnlockWithHelloAsync(vault.Id, Hwnd));
+            await UnlockAsync(vault.Id, () => App.Core.UnlockWithHelloAsync(vault.Id, Hwnd), isHello: true);
     }
 
-    private async Task UnlockAsync(Func<Task<VaultInfo>> unlock)
+    private async Task UnlockAsync(string vaultId, Func<Task<VaultInfo>> unlock, bool isHello = false)
     {
         SetBusy(true);
         try
         {
             var info = await unlock();
-            Secret.Clear();
             App.Vaults.Publish(info);
+            if (_closed)
+                return;
+            Secret.Clear();
             // Unlocking verified the user for this request, too.
             await ShowAsync(fetch: true);
         }
         catch (CoreException ex)
         {
-            if (ex.Code != ErrorCode.Cancelled)
-                ShowError(Dialogs.Describe(ex));
-            Secret.Clear();
+            if (isHello && ex.Code != ErrorCode.Cancelled)
+            {
+                if (ex.Code == ErrorCode.Unsupported)
+                    _helloAvailable = false;
+                try
+                {
+                    await App.Vaults.ReloadAsync(vaultId);
+                }
+                catch (CoreException)
+                {
+                    // Keep existing vault state if reloading fails.
+                }
+                if (_closed)
+                    return;
+                Secret.Clear();
+                try
+                {
+                    var vaults = await App.Core.ListVaultsAsync();
+                    if (_closed)
+                        return;
+                    Render(vaults);
+                }
+                catch (CoreException)
+                {
+                    // Keep the existing list if refreshing fails.
+                }
+                _unlockMode = SelectedLocked?.PinEnabled == true ? UnlockMode.Pin : UnlockMode.Password;
+                UpdateSecretMode();
+                ShowError(ex.Code == ErrorCode.AuthenticationFailed
+                    ? !string.IsNullOrWhiteSpace(ex.Message) ? ex.Message : "Windows Hello couldn't unlock this vault. Unlock with your master password instead."
+                    : Dialogs.Describe(ex));
+            }
+            else if (!_closed)
+            {
+                Secret.Clear();
+                if (ex.Code != ErrorCode.Cancelled)
+                    ShowError(Dialogs.Describe(ex));
+            }
         }
         finally
         {
-            SetBusy(false);
-            if (_session.IsCreate)
-                ConfirmButton.IsEnabled = _targets.Count > 0;
-            else
-                ConfirmButton.IsEnabled = _session.Request.Choices.Count > 0;
+            if (!_closed)
+            {
+                SetBusy(false);
+                if (_session.IsCreate)
+                    ConfirmButton.IsEnabled = _targets.Count > 0;
+                else
+                    ConfirmButton.IsEnabled = _session.Request.Choices.Count > 0;
+            }
         }
     }
 

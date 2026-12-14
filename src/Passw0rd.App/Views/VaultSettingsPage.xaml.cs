@@ -14,6 +14,7 @@ namespace Passw0rd.App.Views;
 public sealed partial class VaultSettingsPage : Page
 {
     private bool _loading = true;
+    private bool _helloAvailable = true;
     private BitwardenAccount? _account;
 
     public VaultSettingsPage()
@@ -47,22 +48,26 @@ public sealed partial class VaultSettingsPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        _loading = true;
         App.Vaults.StatusUpdated -= OnStatusUpdated;
         App.Vaults.StatusUpdated += OnStatusUpdated;
         ApproveRequestsToggle.IsOn = App.Settings.Current.ApproveLoginRequests;
         ShowVault();
 
         var hello = await App.Core.GetHelloStatusAsync();
-        if (!hello.Available)
+        _helloAvailable = hello.Available;
+        if (!_helloAvailable)
         {
-            HelloToggle.IsEnabled = false;
+            HelloToggle.IsEnabled = Vault.HelloEnabled;
             HelloDetail.Text = "Windows Hello is not set up on this device (Settings › Accounts › Sign-in options).";
+            ShowPreferHello();
         }
         _loading = false;
     }
 
     private void ShowVault()
     {
+        var wasLoading = _loading;
         _loading = true;
         var account = Vault.Kind == VaultKind.Bitwarden;
         PageTitle.Text = account ? "Account" : "Vault settings";
@@ -85,6 +90,9 @@ public sealed partial class VaultSettingsPage : Page
         if (account)
             _ = ShowAccountAsync();
         HelloToggle.IsOn = Vault.HelloEnabled;
+        HelloToggle.IsEnabled = _helloAvailable || Vault.HelloEnabled;
+        HelloExpander.IsExpanded = Vault.HelloEnabled;
+        ShowPreferHello();
         HardwareToggle.IsOn = Vault.HardwareUnlockEnabled;
         HardwareDetail.Text = Vault.HardwareUnlockEnabled
             ? (Vault.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey") + ", on this device only."
@@ -121,7 +129,7 @@ public sealed partial class VaultSettingsPage : Page
             VaultKind.Kdbx => "Save a copy as a Passw0rd vault (.pw0vault). The original file stays on disk.",
             _ => "Save your personal items as a Passw0rd vault (.pw0vault) or KeePass database (.kdbx).",
         };
-        _loading = false;
+        _loading = wasLoading;
     }
 
     // ---- KeePass encryption settings ----
@@ -482,6 +490,49 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     // ---- unlock on this device ----
+
+    /// <summary>The vault the preference row was filled for: saving never follows a switch to another vault.</summary>
+    private string _preferHelloPath = "";
+
+    private void ShowPreferHello()
+    {
+        _preferHelloPath = Vault.Path;
+        PreferHelloCard.IsEnabled = Vault.HelloEnabled && _helloAvailable;
+        var chosen = App.Settings.VaultPreferWindowsHelloFor(_preferHelloPath);
+        PreferHelloBox.SelectedIndex = chosen switch { true => 1, false => 2, null => 0 };
+        UpdatePreferHelloDetail();
+    }
+
+    private void UpdatePreferHelloDetail()
+    {
+        if (!_helloAvailable)
+        {
+            PreferHelloDetail.Text = "Windows Hello is not set up on this device.";
+            return;
+        }
+        if (!Vault.HelloEnabled)
+        {
+            PreferHelloDetail.Text = "Turn on Unlock with Windows Hello above to choose whether it is offered first for this vault.";
+            return;
+        }
+        PreferHelloDetail.Text = PreferHelloBox.SelectedIndex switch
+        {
+            1 => "Offers Windows Hello first and prompts automatically for this vault.",
+            2 => "Shows the master password (or PIN) first instead of prompting with Windows Hello.",
+            _ => App.Settings.Current.PreferWindowsHello
+                ? "Follows Settings: offers Windows Hello first and prompts automatically."
+                : "Follows Settings: shows the master password (or PIN) first instead of prompting with Windows Hello.",
+        };
+    }
+
+    private void OnPreferHelloChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || PreferHelloBox.SelectedIndex < 0)
+            return;
+        bool? prefer = PreferHelloBox.SelectedIndex switch { 1 => true, 2 => false, _ => null };
+        App.Settings.SetVaultPreferWindowsHello(_preferHelloPath, prefer);
+        UpdatePreferHelloDetail();
+    }
 
     private async void OnHelloToggled(object sender, RoutedEventArgs e)
     {

@@ -33,10 +33,18 @@ public sealed partial class MainWindow : Window
         if (!RestorePlacement())
             AppWindow.Resize(new SizeInt32((int)(1200 * scale), (int)(780 * scale)));
         _restored = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y, AppWindow.Size.Width, AppWindow.Size.Height);
+        Activated += (_, args) => IsActive = args.WindowActivationState != WindowActivationState.Deactivated;
         AppWindow.Changed += OnAppWindowChanged;
         Closed += (_, _) => SavePlacement();
         CaptureExcluded = CaptureProtection.Apply(this, App.Settings.Current.CaptureProtection);
     }
+
+    /// <summary>Whether this window currently has activation.</summary>
+    public bool IsActive { get; private set; }
+
+    /// <summary>Whether this window is visible, not minimized, and currently active.</summary>
+    public bool IsVisibleAndActive =>
+        IsActive && AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
 
     /// <summary>Whether this window is currently hidden from screen capture.</summary>
     public bool CaptureExcluded { get; private set; }
@@ -106,6 +114,20 @@ public sealed partial class MainWindow : Window
         // Always re-create the page: no view state (revealed secrets, edit buffers) survives a lock.
         RootFrame.Navigate(page, null, new SuppressNavigationTransitionInfo());
         RootFrame.BackStack.Clear();
+    }
+
+    /// <summary>When the unlock page is showing a Hello-preferred vault, prompt Windows Hello for an external unlock request.</summary>
+    public void PromptUnlockIfPreferred()
+    {
+        if (RootFrame.Content is UnlockPage page)
+            page.TryPromptHelloFromExternalRequest();
+    }
+
+    /// <summary>The user returned from Windows lock or sleep/hibernate: let an open unlock page prompt Hello if waiting.</summary>
+    public void NotifySessionReturned()
+    {
+        if (RootFrame.Content is UnlockPage page)
+            page.OnSessionReturned();
     }
 
     private UIElement? _pageTitleBar;

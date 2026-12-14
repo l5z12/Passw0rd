@@ -92,8 +92,9 @@ impl From<passw0rd_win::hello::HelloError> for Failure {
         use passw0rd_win::hello::HelloError;
         let code = match e {
             HelloError::NotAvailable => ErrorCode::Unsupported,
+            HelloError::KeyMissing => ErrorCode::NotFound,
             HelloError::Cancelled => ErrorCode::Cancelled,
-            HelloError::Failed(_) => ErrorCode::AuthenticationFailed,
+            HelloError::Failed(_) => ErrorCode::Internal,
         };
         fail(code, e.to_string())
     }
@@ -563,7 +564,14 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             };
             let challenge = LocalUnlockStore::new_hello_challenge()?;
             // The prompt can take a while: do not hold the vault lock meanwhile.
-            let signature = passw0rd_win::hello::sign(&challenge)?;
+            let signature = {
+                let _one_at_a_time = crate::core::hello_prompt();
+                passw0rd_win::hello::sign_with_window(
+                    r.hwnd,
+                    passw0rd_win::hello::CREDENTIAL_NAME,
+                    &challenge,
+                )?
+            };
             let mut v = state.vaults();
             v.unlock
                 .enable_hello(&r.vault_id, &challenge, &signature, &key)?;
@@ -1269,17 +1277,76 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             }
         }
         Method::WindowsHello(_) => {
-            let challenge = state.vaults().unlock.hello_challenge(&id)?.ok_or_else(|| {
+            let disable_stale = |state: &State, id: &str| {
+                let _ = state.vaults().unlock.disable_hello(id);
+                let _ = forget_unused_local_key(state, id);
                 fail(
-                    ErrorCode::NotFound,
-                    "Windows Hello is not enabled for this vault",
+                    ErrorCode::InvalidArgument,
+                    "Windows Hello unlock no longer matches this vault and was turned off. \
+                     Unlock with your master password, then turn Windows Hello on again.",
                 )
-            })?;
-            let signature = passw0rd_win::hello::sign(&challenge)?;
-            let key = state.vaults().unlock.unlock_hello(&id, &signature)?;
-            match bitwarden {
-                Some(a) => bw::unlock_local(state, &id, a, &key)?,
-                None => state.vaults().get_mut(&id)?.unlock_with_key(key)?,
+            };
+            let challenge_result = {
+                let v = state.vaults();
+                let had_hello = v.unlock.status(&id).1;
+                (had_hello, v.unlock.hello_challenge(&id))
+            };
+            let challenge = match challenge_result {
+                (_, Ok(Some(challenge))) => challenge,
+                (true, Ok(None)) => return Err(disable_stale(state, &id)),
+                (false, Ok(None)) => {
+                    return Err(fail(
+                        ErrorCode::NotFound,
+                        "Windows Hello is not enabled for this vault",
+                    ));
+                }
+                (_, Err(e)) => return Err(e.into()),
+            };
+            let signature = {
+                let _one_at_a_time = crate::core::hello_prompt();
+                passw0rd_win::hello::sign_existing_with_window(
+                    r.hwnd,
+                    passw0rd_win::hello::CREDENTIAL_NAME,
+                    &challenge,
+                )
+            };
+            let signature = match signature {
+                Ok(sig) => sig,
+                Err(passw0rd_win::hello::HelloError::KeyMissing) => {
+                    let _ = state.vaults().unlock.disable_hello(&id);
+                    let _ = forget_unused_local_key(state, &id);
+                    return Err(fail(
+                        ErrorCode::NotFound,
+                        "Windows Hello unlock was turned off because its key on this PC is gone. \
+                         Unlock with your master password, then turn Windows Hello on again.",
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let unwrapped = state.vaults().unlock.unlock_hello(&id, &signature);
+            let key = match unwrapped {
+                Ok(key) => key,
+                Err(VaultError::Authentication | VaultError::Corrupt(_) | VaultError::NotFound) => {
+                    return Err(disable_stale(state, &id));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let unlocked = match bitwarden {
+                Some(a) => bw::unlock_local(state, &id, a, &key),
+                None => state
+                    .vaults()
+                    .get_mut(&id)?
+                    .unlock_with_key(key)
+                    .map_err(Failure::from),
+            };
+            if let Err(err) = unlocked {
+                if matches!(
+                    err.code,
+                    ErrorCode::AuthenticationFailed | ErrorCode::InvalidArgument
+                ) {
+                    return Err(disable_stale(state, &id));
+                }
+                return Err(err);
             }
         }
     }
@@ -1484,5 +1551,26 @@ mod tests {
         }
         let error = super::open_link("not a link").err().map(|f| f.code);
         assert_eq!(error, Some(ErrorCode::InvalidArgument));
+    }
+
+    #[test]
+    fn hello_errors_map_to_expected_error_codes() {
+        use passw0rd_win::hello::HelloError;
+        assert_eq!(
+            super::Failure::from(HelloError::NotAvailable).code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            super::Failure::from(HelloError::KeyMissing).code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            super::Failure::from(HelloError::Cancelled).code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(
+            super::Failure::from(HelloError::Failed("status 2".into())).code,
+            ErrorCode::Internal
+        );
     }
 }
