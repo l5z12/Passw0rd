@@ -109,6 +109,7 @@ public sealed partial class SettingsPage : Page
         MinimizeToTrayToggle.IsOn = s.MinimizeToTray;
         IconsToggle.IsOn = s.ShowWebsiteIcons;
         ExpiryNoticeBox.SelectedIndex = Math.Max(0, Array.IndexOf(s_expiryNoticeDays, s.ExpiryNoticeDays));
+        HealthProgressBox.SelectedIndex = Math.Max(0, Array.IndexOf(s_healthProgressModes, HealthProgressMode.Normalize(s.HealthProgressDetail)));
         LanguageBox.SelectedIndex = s.Language switch { "en-US" => 1, "qps-ploc" => 2, _ => 0 };
         CloseToTrayToggle.IsOn = s.CloseToTray;
         await ShowStartupAsync();
@@ -580,6 +581,17 @@ public sealed partial class SettingsPage : Page
             return;
         var days = s_expiryNoticeDays[ExpiryNoticeBox.SelectedIndex];
         App.Settings.Update(s => s.ExpiryNoticeDays = days);
+    }
+
+    private static readonly string[] s_healthProgressModes =
+        [HealthProgressMode.Off, HealthProgressMode.Step, HealthProgressMode.Progress, HealthProgressMode.Log];
+
+    private void OnHealthProgressChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || HealthProgressBox.SelectedIndex < 0)
+            return;
+        var mode = s_healthProgressModes[HealthProgressBox.SelectedIndex];
+        App.Settings.Update(s => s.HealthProgressDetail = mode);
     }
 
     private void OnIconsToggled(object sender, RoutedEventArgs e)

@@ -234,6 +234,7 @@ message Event {
     BrowserFillLimitEvent browser_fill_limit = 9;
     PairedBrowsersChangedEvent paired_browsers_changed = 10;
     PromptExpiredEvent prompt_expired = 11;
+    HealthProgressEvent health_progress = 12;
   }
 }
 

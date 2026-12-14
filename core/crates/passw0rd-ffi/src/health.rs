@@ -1,14 +1,17 @@
 //! The vault health report and the Bitwarden breach report.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use passw0rd_bitwarden::public;
 use passw0rd_kdbx::placeholders::has_reference;
+use passw0rd_proto::v1::event;
 use passw0rd_proto::v1::item::Data;
 use passw0rd_proto::v1::response::Result as R;
 use passw0rd_proto::v1::{
-    Breach, BreachReport, BreachReportRequest, HealthEntry, HealthIssue, HealthIssueKind,
-    HealthReport, HealthReportRequest, Item,
+    Breach, BreachReport, BreachReportRequest, Event, HealthCheckStage, HealthEntry, HealthIssue,
+    HealthIssueKind, HealthProgressEvent, HealthReport, HealthReportRequest, Item,
 };
 use passw0rd_tools::health::{self, Issue};
 use passw0rd_vault::{document, now_ms};
@@ -57,11 +60,88 @@ fn issue(kind: HealthIssueKind, value: u64, detail: &str) -> HealthIssue {
     }
 }
 
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const TWO_FACTOR_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+struct CachedTwoFactor {
+    fetched_at: Instant,
+    domains: Arc<HashSet<String>>,
+}
+
+/// In-memory only (cleared on process exit, never stored on disk).
+static TWO_FACTOR_CACHE: Mutex<Option<CachedTwoFactor>> = Mutex::new(None);
+
+fn cached_two_factor_domains() -> Option<Arc<HashSet<String>>> {
+    let guard = TWO_FACTOR_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .filter(|c| c.fetched_at.elapsed() < TWO_FACTOR_CACHE_TTL)
+        .map(|c| Arc::clone(&c.domains))
+}
+
+fn cache_two_factor_domains(domains: Arc<HashSet<String>>) {
+    let mut guard = TWO_FACTOR_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(CachedTwoFactor {
+        fetched_at: Instant::now(),
+        domains,
+    });
+}
+
+struct ProgressEmitter<'a> {
+    state: &'a State,
+    vault_id: &'a str,
+    last_stage: Option<HealthCheckStage>,
+    last_emit: Option<Instant>,
+}
+
+impl<'a> ProgressEmitter<'a> {
+    fn new(state: &'a State, vault_id: &'a str) -> Self {
+        Self {
+            state,
+            vault_id,
+            last_stage: None,
+            last_emit: None,
+        }
+    }
+
+    fn emit(&mut self, stage: HealthCheckStage, completed: usize, total: usize) {
+        let stage_changed = self.last_stage != Some(stage);
+        let is_boundary = completed == 0 || (total > 0 && completed >= total);
+        let now = Instant::now();
+        if !stage_changed
+            && !is_boundary
+            && self
+                .last_emit
+                .is_some_and(|t| now.duration_since(t) < PROGRESS_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_stage = Some(stage);
+        self.last_emit = Some(now);
+        self.state.emit(&Event {
+            event: Some(event::Event::HealthProgress(HealthProgressEvent {
+                vault_id: self.vault_id.to_owned(),
+                stage: stage as i32,
+                completed: u32::try_from(completed).unwrap_or(u32::MAX),
+                total: u32::try_from(total).unwrap_or(u32::MAX),
+            })),
+        });
+    }
+}
+
 pub(crate) fn report(state: &State, r: &HealthReportRequest) -> Result<R, Failure> {
+    let mut progress = ProgressEmitter::new(state, &r.vault_id);
+    progress.emit(HealthCheckStage::ReadingVault, 0, 0);
     let items = items_of(state, &r.vault_id)?;
     let mut by_item: HashMap<String, Vec<HealthIssue>> = HashMap::new();
     let now = now_ms();
-    for f in health::analyze(&items, now) {
+    for f in health::analyze_with_progress(&items, now, |done, total| {
+        progress.emit(HealthCheckStage::AnalyzingPasswords, done, total);
+    }) {
         let list = by_item.entry(f.item_id).or_default();
         for i in f.issues {
             list.push(match i {
@@ -75,6 +155,17 @@ pub(crate) fn report(state: &State, r: &HealthReportRequest) -> Result<R, Failur
         }
     }
     let mut notes = Vec::new();
+    let cached_domains = if r.check_two_factor {
+        cached_two_factor_domains()
+    } else {
+        None
+    };
+    // Overlap the 2fa.directory download with the HIBP requests when both are enabled.
+    let two_factor_task = if r.check_exposed && r.check_two_factor && cached_domains.is_none() {
+        Some(tokio::runtime::Handle::current().spawn(public::two_factor_directory()))
+    } else {
+        None
+    };
 
     if r.check_exposed {
         let hashes = health::password_hashes(&items);
@@ -84,7 +175,12 @@ pub(crate) fn report(state: &State, r: &HealthReportRequest) -> Result<R, Failur
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        match block(public::pwned_ranges(&prefixes)) {
+        match block(public::pwned_ranges_with_progress(
+            &prefixes,
+            |done, total| {
+                progress.emit(HealthCheckStage::CheckingExposed, done, total);
+            },
+        )) {
             Ok(ranges) => {
                 let bodies: HashMap<String, String> = ranges.into_iter().collect();
                 for (hash, ids) in &hashes {
@@ -107,10 +203,34 @@ pub(crate) fn report(state: &State, r: &HealthReportRequest) -> Result<R, Failur
     }
 
     if r.check_two_factor {
-        match block(public::two_factor_directory()) {
-            Ok(list) => {
-                let domains = health::two_factor_domains(&list);
-                for (id, domain) in health::missing_two_factor(&items, &domains) {
+        let domains = if let Some(domains) = cached_domains {
+            Ok(domains)
+        } else {
+            let fetched = if let Some(task) = two_factor_task {
+                if !task.is_finished() {
+                    progress.emit(HealthCheckStage::DownloadingTwoFactor, 0, 0);
+                }
+                match block(task) {
+                    Ok(res) => res.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                progress.emit(HealthCheckStage::DownloadingTwoFactor, 0, 0);
+                block(public::two_factor_directory()).map_err(|e| e.to_string())
+            };
+            fetched.map(|list| {
+                let domains = Arc::new(health::two_factor_domains(&list));
+                cache_two_factor_domains(Arc::clone(&domains));
+                domains
+            })
+        };
+        match domains {
+            Ok(domains) => {
+                for (id, domain) in
+                    health::missing_two_factor_with_progress(&items, &domains, |done, total| {
+                        progress.emit(HealthCheckStage::CheckingTwoFactor, done, total);
+                    })
+                {
                     by_item.entry(id).or_default().push(issue(
                         HealthIssueKind::MissingTwoFactor,
                         0,
@@ -124,29 +244,37 @@ pub(crate) fn report(state: &State, r: &HealthReportRequest) -> Result<R, Failur
 
     // Expired, or expiring within 30 days, as KeePassXC's health check reports them.
     const DAY: i64 = 86_400_000;
-    for i in items
+    let expirable: Vec<&Item> = items
         .iter()
         .filter(|i| i.deleted_date == 0 && i.expiry_date != 0)
-    {
-        let left = i.expiry_date - now;
-        let found = if left <= 0 {
-            issue(
-                HealthIssueKind::Expired,
-                u64::try_from(-left / DAY).unwrap_or(0),
-                "",
-            )
-        } else if left <= 30 * DAY {
-            // Whole days left, rounded up: "1 day" until the last moment.
-            let days = (left + DAY - 1) / DAY;
-            issue(
-                HealthIssueKind::Expiring,
-                u64::try_from(days).unwrap_or(0),
-                "",
-            )
-        } else {
-            continue;
-        };
-        by_item.entry(i.id.clone()).or_default().push(found);
+        .collect();
+    if !expirable.is_empty() {
+        let total = expirable.len();
+        progress.emit(HealthCheckStage::CheckingExpiry, 0, total);
+        for (idx, i) in expirable.into_iter().enumerate() {
+            let left = i.expiry_date - now;
+            let found = if left <= 0 {
+                Some(issue(
+                    HealthIssueKind::Expired,
+                    u64::try_from(-left / DAY).unwrap_or(0),
+                    "",
+                ))
+            } else if left <= 30 * DAY {
+                // Whole days left, rounded up: "1 day" until the last moment.
+                let days = (left + DAY - 1) / DAY;
+                Some(issue(
+                    HealthIssueKind::Expiring,
+                    u64::try_from(days).unwrap_or(0),
+                    "",
+                ))
+            } else {
+                None
+            };
+            if let Some(found) = found {
+                by_item.entry(i.id.clone()).or_default().push(found);
+            }
+            progress.emit(HealthCheckStage::CheckingExpiry, idx + 1, total);
+        }
     }
 
     let count = |kind: HealthIssueKind| {
