@@ -198,6 +198,15 @@
                     <x:String>Or within 30 days</x:String>
                 </ComboBox>
             </toolkit:SettingsCard>
+            <toolkit:SettingsCard Header="Vault health check progress" Description="Shows what Passw0rd is doing while a vault health check runs. Turn off to show only a spinner.">
+                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE95E;" /></toolkit:SettingsCard.HeaderIcon>
+                <ComboBox x:Name="HealthProgressBox" AutomationProperties.Name="Vault health check progress" MinWidth="180" SelectionChanged="OnHealthProgressChanged">
+                    <x:String>Off</x:String>
+                    <x:String>Current step only</x:String>
+                    <x:String>Step and progress</x:String>
+                    <x:String>Step log</x:String>
+                </ComboBox>
+            </toolkit:SettingsCard>
 
             <TextBlock Text="Appearance" Style="{StaticResource SectionHeaderStyle}" />
             <toolkit:SettingsCard Header="Show website icons" Description="Asks the icons service (Bitwarden's, or your server's) for each website's icon, so that service learns which sites are in your vaults. Icons are kept on this device, encrypted.">

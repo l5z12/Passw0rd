@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -16,6 +17,8 @@ use crate::{BwError, Result};
 
 const PWNED_RANGE: &str = "https://api.pwnedpasswords.com/range/";
 const TWO_FACTOR_DIRECTORY: &str = "https://api.2fa.directory/v3/totp.json";
+/// Concurrent Have I Been Pwned range requests (multiplexed over HTTP/2).
+const PWNED_CONCURRENCY: usize = 16;
 /// Icons larger than this are not icons.
 const ICON_MAX: usize = 256 * 1024;
 
@@ -47,14 +50,39 @@ async fn get_text(client: &reqwest::Client, url: &str, padding: bool) -> Result<
 
 /// Range counts for SHA-1 prefixes (5 hex characters each). Returns (prefix, body).
 pub async fn pwned_ranges(prefixes: &[String]) -> Result<Vec<(String, String)>> {
+    pwned_ranges_with_progress(prefixes, |_, _| {}).await
+}
+
+/// Like [`pwned_ranges`], reporting `(completed, total)` prefixes as each range finishes.
+pub async fn pwned_ranges_with_progress(
+    prefixes: &[String],
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<(String, String)>> {
+    let valid: Vec<&String> = prefixes
+        .iter()
+        .filter(|p| p.len() == 5 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    let total = valid.len();
+    on_progress(0, total);
+    if total == 0 {
+        return Ok(Vec::new());
+    }
     let client = client()?;
-    let mut out = Vec::with_capacity(prefixes.len());
-    for p in prefixes {
-        if p.len() != 5 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let body = get_text(&client, &format!("{PWNED_RANGE}{p}"), true).await?;
-        out.push((p.clone(), body));
+    let mut out = Vec::with_capacity(total);
+    let mut stream = stream::iter(valid)
+        .map(|p| {
+            let client = &client;
+            async move {
+                let body = get_text(client, &format!("{PWNED_RANGE}{p}"), true).await?;
+                Ok::<_, BwError>((p.clone(), body))
+            }
+        })
+        .buffer_unordered(PWNED_CONCURRENCY);
+    let mut done = 0usize;
+    while let Some(res) = stream.next().await {
+        out.push(res?);
+        done += 1;
+        on_progress(done, total);
     }
     Ok(out)
 }
@@ -128,4 +156,23 @@ pub async fn icon(base: &str, domain: &str) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     Ok(Some(bytes.to_vec()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pwned_ranges_with_progress_handles_empty_and_invalid_prefixes() {
+        let mut steps = Vec::new();
+        let prefixes = vec!["short".into(), "ZZZZZ".into()];
+        let ranges = pwned_ranges_with_progress(&prefixes, |done, total| {
+            steps.push((done, total));
+        })
+        .await
+        .unwrap();
+        assert!(ranges.is_empty());
+        assert_eq!(steps, vec![(0, 0)]);
+    }
 }

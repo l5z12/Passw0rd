@@ -4,6 +4,7 @@
 //! list, fetched by the caller). Everything is computed in memory; nothing is stored.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use passw0rd_crypto::sha1;
 use passw0rd_proto::v1::Item;
@@ -69,58 +70,129 @@ pub fn strength(password: &str, inputs: &[&str]) -> u8 {
 /// The local checks (weak, reused, old, insecure URIs). `now_ms` decides "old".
 #[must_use]
 pub fn analyze(items: &[Item], now_ms: i64) -> Vec<Finding> {
-    let mut by_password: HashMap<[u8; 20], u32> = HashMap::new();
-    for item in items {
-        if let Some(l) = login_of(item)
-            && !l.password.is_empty()
-        {
-            *by_password.entry(sha1(l.password.as_bytes())).or_default() += 1;
+    analyze_with_progress(items, now_ms, |_, _| {})
+}
+
+fn analyze_login(
+    item: &Item,
+    l: &passw0rd_proto::v1::Login,
+    by_password: &HashMap<[u8; 20], u32>,
+    now_ms: i64,
+) -> Option<Finding> {
+    let mut issues = Vec::new();
+    if !l.password.is_empty() {
+        let domains: Vec<String> = l.uris.iter().map(|u| domain_of(&u.uri)).collect();
+        let mut inputs: Vec<&str> = vec![l.username.as_str(), item.name.as_str()];
+        inputs.extend(domains.iter().map(String::as_str));
+        let score = strength(&l.password, &inputs);
+        if score <= 2 {
+            issues.push(Issue::Weak(score));
+        }
+        let count = by_password
+            .get(&sha1(l.password.as_bytes()))
+            .copied()
+            .unwrap_or(0);
+        if count > 1 {
+            issues.push(Issue::Reused(count));
+        }
+        let changed = if l.password_revision_date > 0 {
+            l.password_revision_date
+        } else {
+            item.creation_date
+        };
+        if changed > 0 && now_ms - changed > OLD_AFTER_MS {
+            let days = (now_ms - changed) / (24 * 60 * 60 * 1000);
+            issues.push(Issue::Old(u32::try_from(days).unwrap_or(u32::MAX)));
         }
     }
-    let mut out = Vec::new();
+    if let Some(u) = l
+        .uris
+        .iter()
+        .find(|u| u.uri.trim().to_lowercase().starts_with("http://"))
+    {
+        issues.push(Issue::InsecureUri(u.uri.clone()));
+    }
+    if issues.is_empty() {
+        None
+    } else {
+        Some(Finding {
+            item_id: item.id.clone(),
+            issues,
+        })
+    }
+}
+
+/// Like [`analyze`], reporting `(completed, total)` logins as they are checked.
+#[must_use]
+pub fn analyze_with_progress(
+    items: &[Item],
+    now_ms: i64,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<Finding> {
+    let mut by_password: HashMap<[u8; 20], u32> = HashMap::new();
+    let mut logins: Vec<(&Item, &passw0rd_proto::v1::Login)> = Vec::new();
     for item in items {
-        let Some(l) = login_of(item) else { continue };
-        let mut issues = Vec::new();
-        if !l.password.is_empty() {
-            let domains: Vec<String> = l.uris.iter().map(|u| domain_of(&u.uri)).collect();
-            let mut inputs: Vec<&str> = vec![l.username.as_str(), item.name.as_str()];
-            inputs.extend(domains.iter().map(String::as_str));
-            let score = strength(&l.password, &inputs);
-            if score <= 2 {
-                issues.push(Issue::Weak(score));
-            }
-            let count = by_password
-                .get(&sha1(l.password.as_bytes()))
-                .copied()
-                .unwrap_or(0);
-            if count > 1 {
-                issues.push(Issue::Reused(count));
-            }
-            let changed = if l.password_revision_date > 0 {
-                l.password_revision_date
-            } else {
-                item.creation_date
-            };
-            if changed > 0 && now_ms - changed > OLD_AFTER_MS {
-                let days = (now_ms - changed) / (24 * 60 * 60 * 1000);
-                issues.push(Issue::Old(u32::try_from(days).unwrap_or(u32::MAX)));
+        if let Some(l) = login_of(item) {
+            logins.push((item, l));
+            if !l.password.is_empty() {
+                *by_password.entry(sha1(l.password.as_bytes())).or_default() += 1;
             }
         }
-        if let Some(u) = l
-            .uris
-            .iter()
-            .find(|u| u.uri.trim().to_lowercase().starts_with("http://"))
-        {
-            issues.push(Issue::InsecureUri(u.uri.clone()));
+    }
+    let total = logins.len();
+    on_progress(0, total);
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(total);
+    if workers <= 1 || total < 8 {
+        let mut out = Vec::new();
+        for (i, (item, l)) in logins.into_iter().enumerate() {
+            if let Some(f) = analyze_login(item, l, &by_password, now_ms) {
+                out.push(f);
+            }
+            on_progress(i + 1, total);
         }
-        if !issues.is_empty() {
-            out.push(Finding {
-                item_id: item.id.clone(),
-                issues,
+        return out;
+    }
+
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Finding>)>();
+    let mut indexed = Vec::new();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let logins = &logins;
+            let by_password = &by_password;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(item, l)) = logins.get(idx) else {
+                        break;
+                    };
+                    let finding = analyze_login(item, l, by_password, now_ms);
+                    if tx.send((idx, finding)).is_err() {
+                        break;
+                    }
+                }
             });
         }
-    }
-    out
+        drop(tx);
+        let mut done = 0usize;
+        for (idx, finding) in rx {
+            if let Some(f) = finding {
+                indexed.push((idx, f));
+            }
+            done += 1;
+            on_progress(done, total);
+        }
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, f)| f).collect()
 }
 
 /// The SHA-1 of every distinct login password, upper-case hex (Have I Been Pwned's form),
@@ -182,28 +254,42 @@ pub fn two_factor_domains(json: &serde_json::Value) -> HashSet<String> {
 /// have no TOTP. Returns (item id, domain).
 #[must_use]
 pub fn missing_two_factor(items: &[Item], domains: &HashSet<String>) -> Vec<(String, String)> {
+    missing_two_factor_with_progress(items, domains, |_, _| {})
+}
+
+/// Like [`missing_two_factor`], reporting `(completed, total)` logins as they are checked.
+#[must_use]
+pub fn missing_two_factor_with_progress(
+    items: &[Item],
+    domains: &HashSet<String>,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<(String, String)> {
+    let total = items.iter().filter(|i| login_of(i).is_some()).count();
+    on_progress(0, total);
     let mut out = Vec::new();
+    let mut done = 0usize;
     for item in items {
         let Some(l) = login_of(item) else { continue };
-        if !l.totp.is_empty() {
-            continue;
-        }
-        let hit = l.uris.iter().find_map(|u| {
-            let host = domain_of(&u.uri);
-            let mut d = host.as_str();
-            loop {
-                if domains.contains(d) {
-                    return Some(d.to_owned());
+        if l.totp.is_empty() {
+            let hit = l.uris.iter().find_map(|u| {
+                let host = domain_of(&u.uri);
+                let mut d = host.as_str();
+                loop {
+                    if domains.contains(d) {
+                        return Some(d.to_owned());
+                    }
+                    match d.split_once('.') {
+                        Some((_, rest)) if rest.contains('.') => d = rest,
+                        _ => return None,
+                    }
                 }
-                match d.split_once('.') {
-                    Some((_, rest)) if rest.contains('.') => d = rest,
-                    _ => return None,
-                }
+            });
+            if let Some(d) = hit {
+                out.push((item.id.clone(), d));
             }
-        });
-        if let Some(d) = hit {
-            out.push((item.id.clone(), d));
         }
+        done += 1;
+        on_progress(done, total);
     }
     out
 }

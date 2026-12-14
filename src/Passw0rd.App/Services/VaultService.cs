@@ -144,6 +144,9 @@ public sealed partial class VaultService : ObservableObject
     /// <summary>The browser extension asks for the window: to unlock, to show a login, or to start one.</summary>
     public event EventHandler<ShowWindowEvent>? ShowWindowRequested;
 
+    /// <summary>Progress of a running vault health check.</summary>
+    public event EventHandler<HealthProgressEvent>? HealthProgress;
+
     public async Task<VaultInfo> OpenAsync(string path)
     {
         var info = await Core.OpenLocalVaultAsync(path);
@@ -334,6 +337,9 @@ public sealed partial class VaultService : ObservableObject
                     break;
                 case Event.EventOneofCase.ShowWindow:
                     ShowWindowRequested?.Invoke(this, evt.ShowWindow);
+                    break;
+                case Event.EventOneofCase.HealthProgress:
+                    HealthProgress?.Invoke(this, evt.HealthProgress);
                     break;
             }
         });

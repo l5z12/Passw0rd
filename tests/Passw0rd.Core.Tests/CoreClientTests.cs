@@ -88,10 +88,12 @@ public sealed class CoreFixture : IDisposable
             // Never the real TPM (wrong PINs count towards its lockout) or Windows Hello prompts.
             SoftwarePins = true,
             TestWithoutWindowsHello = true,
-        });
+        }, evt => EventReceived?.Invoke(evt));
     }
 
     public CoreClient Client { get; }
+
+    public event Action<Event>? EventReceived;
 
     public void Dispose() => Client.Dispose();
 }

@@ -47,10 +47,37 @@
                 <StackPanel Spacing="8">
                     <CheckBox x:Name="ExposedBox" Content="Check for exposed passwords (Have I Been Pwned: only the first 5 characters of each password's SHA-1 hash are sent)" />
                     <CheckBox x:Name="TwoFactorBox" Content="Find sites that support two-step login (downloads the 2fa.directory list)" />
-                    <StackPanel Orientation="Horizontal" Spacing="12">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
                         <Button x:Name="RunButton" Style="{StaticResource AccentButtonStyle}" Content="Check now" Click="OnRun" />
-                        <ProgressRing x:Name="Busy" IsActive="False" Width="20" Height="20" />
-                    </StackPanel>
+                        <Grid Grid.Column="1" VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <ProgressRing x:Name="Busy" IsActive="False" Width="20" Height="20" Margin="0,0,10,0" VerticalAlignment="Center" Visibility="Collapsed" />
+                            <TextBlock
+                                x:Name="ProgressText"
+                                Grid.Column="1"
+                                VerticalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                Visibility="Collapsed"
+                                AutomationProperties.LiveSetting="Polite" />
+                        </Grid>
+                    </Grid>
+                    <ProgressBar
+                        x:Name="ProgressMeter"
+                        IsIndeterminate="True"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="Vault health check progress" />
+                    <StackPanel
+                        x:Name="ProgressLogPanel"
+                        Spacing="4"
+                        Visibility="Collapsed" />
                 </StackPanel>
             </Border>
 

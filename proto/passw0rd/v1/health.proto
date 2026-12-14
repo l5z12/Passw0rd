@@ -58,6 +58,33 @@ message HealthReport {
   uint32 expiring = 11;
 }
 
+enum HealthCheckStage {
+  HEALTH_CHECK_STAGE_UNSPECIFIED = 0;
+  // Reading vault items (and resolving KeePass field references when needed).
+  HEALTH_CHECK_STAGE_READING_VAULT = 1;
+  // Local checks: password strength (zxcvbn), reuse, age and http:// websites.
+  HEALTH_CHECK_STAGE_ANALYZING_PASSWORDS = 2;
+  // Querying Have I Been Pwned's range API (5-character SHA-1 prefixes).
+  HEALTH_CHECK_STAGE_CHECKING_EXPOSED = 3;
+  // Downloading 2fa.directory's list of sites that support two-step login.
+  HEALTH_CHECK_STAGE_DOWNLOADING_TWO_FACTOR = 4;
+  // Matching logins against the 2fa.directory list.
+  HEALTH_CHECK_STAGE_CHECKING_TWO_FACTOR = 5;
+  // Checking item expiry dates.
+  HEALTH_CHECK_STAGE_CHECKING_EXPIRY = 6;
+}
+
+// Progress of an in-flight HealthReportRequest for `vault_id`.
+// Never carries secret material, item names, URLs or password hashes.
+message HealthProgressEvent {
+  string vault_id = 1;
+  HealthCheckStage stage = 2;
+  // Completed items/prefixes within `stage` (0 when `total` is 0).
+  uint32 completed = 3;
+  // Total items/prefixes in `stage` (0 when indeterminate).
+  uint32 total = 4;
+}
+
 // Bitwarden accounts with premium: breaches the e-mail address appears in.
 message BreachReportRequest {
   string vault_id = 1;

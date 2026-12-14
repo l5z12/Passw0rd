@@ -183,6 +183,65 @@ public sealed class VaultClientTests(CoreFixture fixture) : IDisposable
         await _core.CloseVaultAsync(srcId, ct);
     }
 
+    [Fact]
+    public async Task Health_report_emits_progress_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = Path.Combine(_dir, "HealthProgress.pw0vault");
+        using var password = Typed("health progress test password");
+        var created = await _core.CreateLocalVaultAsync(path, "Health", password, ct);
+        var id = created.Vault.Id;
+
+        await _core.SaveItemAsync(id, new Item
+        {
+            Name = "First",
+            Login = new Login { Username = "u1", Password = "password", Uris = { new LoginUri { Uri = "http://first.example" } } },
+        }, keepBlankSecrets: false, ct);
+        await _core.SaveItemAsync(id, new Item
+        {
+            Name = "Second",
+            Login = new Login { Username = "u2", Password = "correct-Horse-battery-staple-42!" },
+        }, keepBlankSecrets: false, ct);
+
+        var events = new System.Collections.Concurrent.ConcurrentQueue<HealthProgressEvent>();
+        void Capture(Event evt)
+        {
+            if (evt.EventCase == Event.EventOneofCase.HealthProgress && evt.HealthProgress.VaultId == id)
+                events.Enqueue(evt.HealthProgress);
+        }
+
+        fixture.EventReceived += Capture;
+        try
+        {
+            var report = await _core.HealthReportAsync(id, checkExposed: false, checkTwoFactor: false, ct);
+            Assert.Equal(2u, report.Checked);
+            var list = events.ToArray();
+            Assert.Contains(list, e => e.Stage == HealthCheckStage.ReadingVault);
+            Assert.Contains(list, e => e.Stage == HealthCheckStage.AnalyzingPasswords && e.Completed == 2u && e.Total == 2u);
+            Assert.DoesNotContain(list, e => e.Stage == HealthCheckStage.CheckingExpiry);
+
+            // Adding an item with an expiry date includes the expiry stage.
+            while (events.TryDequeue(out _)) { }
+            await _core.SaveItemAsync(id, new Item
+            {
+                Name = "Expiring",
+                ExpiryDate = DateTimeOffset.UtcNow.AddDays(5).ToUnixTimeMilliseconds(),
+                Login = new Login { Username = "u3", Password = "another-Strong-password-99!" },
+            }, keepBlankSecrets: false, ct);
+
+            var secondReport = await _core.HealthReportAsync(id, checkExposed: false, checkTwoFactor: false, ct);
+            Assert.Equal(1u, secondReport.Expiring);
+            var secondList = events.ToArray();
+            Assert.Contains(secondList, e => e.Stage == HealthCheckStage.AnalyzingPasswords && e.Completed == 3u && e.Total == 3u);
+            Assert.Contains(secondList, e => e.Stage == HealthCheckStage.CheckingExpiry && e.Completed == 1u && e.Total == 1u);
+        }
+        finally
+        {
+            fixture.EventReceived -= Capture;
+            await _core.CloseVaultAsync(id, ct);
+        }
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }

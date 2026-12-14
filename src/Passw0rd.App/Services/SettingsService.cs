@@ -69,8 +69,25 @@ public sealed class AppSettings
     /// <summary>After a vault unlocks, say how many of its items have expired or expire within
     /// <see cref="ExpiryNoticeDays"/> days, as KeePassXC does; -1: don't.</summary>
     public int ExpiryNoticeDays { get; set; } = 3;
+    /// <summary>What to show while a vault health check runs (<see cref="HealthProgressMode"/>).</summary>
+    public string HealthProgressDetail { get; set; } = HealthProgressMode.Progress;
     /// <summary>Widths the user dragged panes to (menu, item list, Send list), by pane; missing: the default.</summary>
     public Dictionary<string, double> PaneWidths { get; set; } = [];
+}
+
+/// <summary>How much detail to show while a vault health check runs.</summary>
+public static class HealthProgressMode
+{
+    public const string Off = "off";
+    public const string Step = "step";
+    public const string Progress = "progress";
+    public const string Log = "log";
+
+    public static string Normalize(string? value) => value switch
+    {
+        Off or Step or Progress or Log => value,
+        _ => Progress,
+    };
 }
 
 /// <summary>Main window bounds in physical pixels (as <c>AppWindow</c> reports them) and whether it was maximized.</summary>
