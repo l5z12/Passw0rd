@@ -142,20 +142,17 @@ fn pkcs1(input: &[u8]) -> Option<RsaKeypair> {
     for _ in 0..9 {
         let (value, rest) = der(seq, 0x02)?;
         seq = rest;
-        ints.push(Mpint::from_positive_bytes(value).ok()?);
+        if value.is_empty() || value[0] & 0x80 != 0 {
+            return None;
+        }
+        ints.push(Mpint::from_bytes(value).ok()?);
     }
     let mut it = ints.into_iter().skip(1);
     let (n, e, d, p, q) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
     let qinv = it.nth(2)?;
-    Some(RsaKeypair {
-        public: RsaPublicKey { e, n },
-        private: RsaPrivateKey {
-            d,
-            iqmp: qinv,
-            p,
-            q,
-        },
-    })
+    let public = RsaPublicKey::new(e, n).ok()?;
+    let private = RsaPrivateKey::new(d, qinv, p, q).ok()?;
+    RsaKeypair::new(public, private).ok()
 }
 
 /// MD5 (RFC 1321), only for deriving legacy PEM keys from a passphrase.
