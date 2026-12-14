@@ -135,7 +135,11 @@ public sealed class SettingsService
         try
         {
             if (File.Exists(_path))
-                return JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
+            {
+                var loaded = JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
+                loaded.VaultPreferWindowsHello ??= [];
+                return loaded;
+            }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -306,7 +310,7 @@ public sealed class SettingsService
 
     /// <summary>The vault's own override for preferring Windows Hello (null: follow <see cref="AppSettings.PreferWindowsHello"/>).</summary>
     public bool? VaultPreferWindowsHelloFor(string path) =>
-        path.Length > 0 && Current.VaultPreferWindowsHello.TryGetValue(path.ToUpperInvariant(), out var prefer) ? prefer : null;
+        path.Length > 0 && Current.VaultPreferWindowsHello?.TryGetValue(path.ToUpperInvariant(), out var prefer) == true ? prefer : null;
 
     /// <summary>Whether unlocking <paramref name="vault"/> should prefer Windows Hello over the master password.</summary>
     public bool ShouldPreferWindowsHello(VaultInfo vault)
@@ -323,10 +327,11 @@ public sealed class SettingsService
         var key = path.ToUpperInvariant();
         Update(s =>
         {
+            var overrides = s.VaultPreferWindowsHello ??= [];
             if (prefer is { } value)
-                s.VaultPreferWindowsHello[key] = value;
+                overrides[key] = value;
             else
-                s.VaultPreferWindowsHello.Remove(key);
+                overrides.Remove(key);
         });
     }
 
@@ -338,7 +343,7 @@ public sealed class SettingsService
             s.RecentVaults.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             s.VaultOrder.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             s.LockedVaultNames.Remove(key);
-            s.VaultPreferWindowsHello.Remove(key);
+            s.VaultPreferWindowsHello?.Remove(key);
             if (string.Equals(s.LastVaultPath, path, StringComparison.OrdinalIgnoreCase))
                 s.LastVaultPath = s.RecentVaults.FirstOrDefault();
         });

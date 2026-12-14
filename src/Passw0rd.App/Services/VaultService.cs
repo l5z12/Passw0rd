@@ -109,7 +109,7 @@ public sealed partial class VaultService : ObservableObject
             _settings.Update(s =>
             {
                 s.VaultOrder.RemoveAll(p => SamePath(p, v.Path));
-                s.VaultPreferWindowsHello.Remove(v.Path.ToUpperInvariant());
+                s.VaultPreferWindowsHello?.Remove(v.Path.ToUpperInvariant());
             });
         }
         if (Current?.Id == vaultId)
@@ -187,7 +187,7 @@ public sealed partial class VaultService : ObservableObject
 
     private bool _justLocked;
     private bool _promptOnReturn;
-    private bool _pendingPromptOnReturn;
+    private int _pendingReturnLocks;
 
     /// <summary>
     /// Consumes whether the current vault just transitioned from unlocked to locked (and whether
@@ -203,7 +203,8 @@ public sealed partial class VaultService : ObservableObject
 
     public async Task LockAsync(string vaultId, bool promptOnReturn = false)
     {
-        _pendingPromptOnReturn = promptOnReturn;
+        if (promptOnReturn)
+            _pendingReturnLocks++;
         try
         {
             await Core.LockAsync(vaultId);
@@ -211,7 +212,8 @@ public sealed partial class VaultService : ObservableObject
         }
         finally
         {
-            _pendingPromptOnReturn = false;
+            if (promptOnReturn)
+                _pendingReturnLocks--;
         }
     }
 
@@ -219,7 +221,8 @@ public sealed partial class VaultService : ObservableObject
     {
         if (Vaults.All(v => !v.Unlocked))
             return;
-        _pendingPromptOnReturn = promptOnReturn;
+        if (promptOnReturn)
+            _pendingReturnLocks++;
         try
         {
             await Core.LockAsync();
@@ -227,7 +230,8 @@ public sealed partial class VaultService : ObservableObject
         }
         finally
         {
-            _pendingPromptOnReturn = false;
+            if (promptOnReturn)
+                _pendingReturnLocks--;
         }
     }
 
@@ -358,7 +362,7 @@ public sealed partial class VaultService : ObservableObject
             if (wasUnlocked != status.Vault.Unlocked)
             {
                 _justLocked = wasUnlocked && !status.Vault.Unlocked;
-                _promptOnReturn = false;
+                _promptOnReturn = _justLocked && _pendingReturnLocks > 0;
                 StateChanged?.Invoke(this, EventArgs.Empty);
             }
         }
@@ -423,9 +427,7 @@ public sealed partial class VaultService : ObservableObject
         if (changed)
         {
             _justLocked = wasSameUnlocked;
-            _promptOnReturn = wasSameUnlocked && _pendingPromptOnReturn;
-            if (wasSameUnlocked)
-                _pendingPromptOnReturn = false;
+            _promptOnReturn = wasSameUnlocked && _pendingReturnLocks > 0;
         }
         Current = info;
         OnPropertyChanged(nameof(IsCurrentUnlocked));

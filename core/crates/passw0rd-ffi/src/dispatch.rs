@@ -1277,9 +1277,22 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             }
         }
         Method::WindowsHello(_) => {
-            let disable_stale = |state: &State, id: &str| {
-                let _ = state.vaults().unlock.disable_hello(id);
-                let _ = forget_unused_local_key(state, id);
+            let disable_matching_hello = |state: &State, id: &str, expected: Option<[u8; 32]>| {
+                let disabled = {
+                    let mut v = state.vaults();
+                    let matches = expected
+                        .is_none_or(|c| v.unlock.hello_challenge(id).ok().flatten() == Some(c));
+                    if matches {
+                        let _ = v.unlock.disable_hello(id);
+                    }
+                    matches
+                };
+                if disabled {
+                    let _ = forget_unused_local_key(state, id);
+                }
+            };
+            let disable_stale = |state: &State, id: &str, expected: Option<[u8; 32]>| {
+                disable_matching_hello(state, id, expected);
                 fail(
                     ErrorCode::InvalidArgument,
                     "Windows Hello unlock no longer matches this vault and was turned off. \
@@ -1293,11 +1306,20 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             };
             let challenge = match challenge_result {
                 (_, Ok(Some(challenge))) => challenge,
-                (true, Ok(None)) => return Err(disable_stale(state, &id)),
+                (true, Ok(None)) => return Err(disable_stale(state, &id, None)),
                 (false, Ok(None)) => {
                     return Err(fail(
                         ErrorCode::NotFound,
                         "Windows Hello is not enabled for this vault",
+                    ));
+                }
+                (_, Err(VaultError::Corrupt(_))) => {
+                    let _ = state.vaults().unlock.forget(&id);
+                    let _ = forget_unused_local_key(state, &id);
+                    return Err(fail(
+                        ErrorCode::InvalidArgument,
+                        "The saved unlock data for this vault was damaged and was reset. \
+                         Unlock with your master password, then turn Windows Hello on again.",
                     ));
                 }
                 (_, Err(e)) => return Err(e.into()),
@@ -1313,8 +1335,7 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             let signature = match signature {
                 Ok(sig) => sig,
                 Err(passw0rd_win::hello::HelloError::KeyMissing) => {
-                    let _ = state.vaults().unlock.disable_hello(&id);
-                    let _ = forget_unused_local_key(state, &id);
+                    disable_matching_hello(state, &id, Some(challenge));
                     return Err(fail(
                         ErrorCode::NotFound,
                         "Windows Hello unlock was turned off because its key on this PC is gone. \
@@ -1327,7 +1348,7 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             let key = match unwrapped {
                 Ok(key) => key,
                 Err(VaultError::Authentication | VaultError::Corrupt(_) | VaultError::NotFound) => {
-                    return Err(disable_stale(state, &id));
+                    return Err(disable_stale(state, &id, Some(challenge)));
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -1344,7 +1365,7 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
                     err.code,
                     ErrorCode::AuthenticationFailed | ErrorCode::InvalidArgument
                 ) {
-                    return Err(disable_stale(state, &id));
+                    return Err(disable_stale(state, &id, Some(challenge)));
                 }
                 return Err(err);
             }

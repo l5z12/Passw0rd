@@ -166,7 +166,7 @@ public sealed class VaultUiTests : AppSession
         window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
         Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "the vault shell", 30);
 
-        // Global default on Settings page starts On and persists when toggled Off.
+        // Global default on Settings page starts On, persists Off, and toggles back On.
         Select(window.FindFirstDescendant(cf.ByName("Settings").And(cf.ByControlType(ControlType.ListItem))));
         var preferToggle = Wait(() => window.FindFirstDescendant(cf.ByName("Prefer Windows Hello over master password").And(cf.ByControlType(ControlType.Button))), "the prefer Windows Hello toggle");
         Assert.Equal(ToggleState.On, preferToggle.Patterns.Toggle.Pattern.ToggleState.Value);
@@ -177,8 +177,15 @@ public sealed class VaultUiTests : AppSession
             return doc.RootElement.TryGetProperty("PreferWindowsHello", out var p) && !p.GetBoolean() ? "ok" : null;
         }, TimeSpan.FromSeconds(5), ignoreException: true).Result;
         Assert.Equal("ok", persistedOff);
+        preferToggle.Patterns.Toggle.Pattern.Toggle();
+        var persistedOn = Retry.WhileNull(() =>
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(settingsPath));
+            return doc.RootElement.TryGetProperty("PreferWindowsHello", out var p) && p.GetBoolean() ? "ok" : null;
+        }, TimeSpan.FromSeconds(5), ignoreException: true).Result;
+        Assert.Equal("ok", persistedOn);
 
-        // Vault settings page shows the per-vault override inside the Windows Hello expander.
+        // Vault settings page shows the per-vault override ("Master password") even while the global default is On.
         Select(window.FindFirstDescendant(cf.ByName("Vault settings").And(cf.ByControlType(ControlType.ListItem))));
         var expander = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("HelloExpander")), "the Windows Hello expander");
         var expandControl = Wait(() => expander.FindAllDescendants().FirstOrDefault(e => e.Patterns.ExpandCollapse.IsSupported), "the Windows Hello expander button");
