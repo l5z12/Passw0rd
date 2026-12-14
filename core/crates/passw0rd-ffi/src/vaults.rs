@@ -92,7 +92,9 @@ impl Presence for HelloPresence {
         let _one_at_a_time = crate::core::hello_prompt();
         hello::sign_with(hello::SIGN_IN_CREDENTIAL_NAME, data).map_err(|e| match e {
             HelloError::Cancelled => BwError::Cancelled(e.to_string()),
-            HelloError::NotAvailable | HelloError::Failed(_) => BwError::Unsupported(e.to_string()),
+            HelloError::NotAvailable | HelloError::KeyMissing | HelloError::Failed(_) => {
+                BwError::Unsupported(e.to_string())
+            }
         })
     }
 }

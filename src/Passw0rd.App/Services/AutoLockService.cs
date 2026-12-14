@@ -32,10 +32,15 @@ public sealed class AutoLockService : IDisposable
         _idleTimer.Start();
 
         _session = new SessionMonitor(hwnd);
-        _session.SessionLocked += (_, _) => { if (_settings.Current.LockOnSystemLock) LockSoon(); };
-        _session.Suspending += (_, _) => { if (_settings.Current.LockOnSleep) LockSoon(); };
+        _session.SessionLocked += (_, _) => { if (_settings.Current.LockOnSystemLock) LockSoon(promptOnReturn: true); };
+        _session.SessionUnlocked += (_, _) => _ui.TryEnqueue(() => Returned?.Invoke(this, EventArgs.Empty));
+        _session.Suspending += (_, _) => { if (_settings.Current.LockOnSleep) LockSoon(promptOnReturn: true); };
+        _session.Resumed += (_, _) => _ui.TryEnqueue(() => Returned?.Invoke(this, EventArgs.Empty));
         _window.Changed += OnWindowChanged;
     }
+
+    /// <summary>The user returned from Windows lock or sleep/hibernate (raised on the UI thread).</summary>
+    public event EventHandler? Returned;
 
     private bool _policyBusy;
 
@@ -98,11 +103,11 @@ public sealed class AutoLockService : IDisposable
         if (args.DidPresenterChange || args.DidSizeChange)
         {
             if (_settings.Current.LockOnMinimize && sender.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
-                LockSoon();
+                LockSoon(promptOnReturn: true);
         }
     }
 
-    private void LockSoon() => _ui.TryEnqueue(async () => await _vaults.LockAllAsync());
+    private void LockSoon(bool promptOnReturn = false) => _ui.TryEnqueue(async () => await _vaults.LockAllAsync(promptOnReturn));
 
     public void Dispose()
     {

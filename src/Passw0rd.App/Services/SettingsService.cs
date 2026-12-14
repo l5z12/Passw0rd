@@ -19,6 +19,10 @@ public sealed class AppSettings
     public bool IdleCountsSimulatedInput { get; set; }
     /// <summary>Master passwords are typed in Windows' prompt on the secure desktop, where other programs can't read keystrokes.</summary>
     public bool SecureDesktopPassword { get; set; }
+    /// <summary>When Windows Hello unlock is turned on for a vault, offer Windows Hello first and prompt automatically (the default for vaults without their own setting).</summary>
+    public bool PreferWindowsHello { get; set; } = true;
+    /// <summary>Per-vault override of <see cref="PreferWindowsHello"/>, by upper-cased <c>VaultInfo.Path</c> (a file path, or <c>"bitwarden:"</c> and the user id). Missing: follow the global default.</summary>
+    public Dictionary<string, bool> VaultPreferWindowsHello { get; set; } = [];
     /// <summary>Base64 Windows Hello signature over <see cref="SettingsService.ProtectedText"/> (null: unsigned).</summary>
     public string? SecuritySignature { get; set; }
     /// <summary>Show login requests from other devices (login with device) for approval.</summary>
@@ -131,7 +135,11 @@ public sealed class SettingsService
         try
         {
             if (File.Exists(_path))
-                return JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
+            {
+                var loaded = JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
+                loaded.VaultPreferWindowsHello ??= [];
+                return loaded;
+            }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -300,13 +308,42 @@ public sealed class SettingsService
         });
     }
 
+    /// <summary>The vault's own override for preferring Windows Hello (null: follow <see cref="AppSettings.PreferWindowsHello"/>).</summary>
+    public bool? VaultPreferWindowsHelloFor(string path) =>
+        path.Length > 0 && Current.VaultPreferWindowsHello?.TryGetValue(path.ToUpperInvariant(), out var prefer) == true ? prefer : null;
+
+    /// <summary>Whether unlocking <paramref name="vault"/> should prefer Windows Hello over the master password.</summary>
+    public bool ShouldPreferWindowsHello(VaultInfo vault)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        return vault.HelloEnabled && (VaultPreferWindowsHelloFor(vault.Path) ?? Current.PreferWindowsHello);
+    }
+
+    /// <summary>Sets a vault's override for preferring Windows Hello; null follows the global default.</summary>
+    public void SetVaultPreferWindowsHello(string path, bool? prefer)
+    {
+        if (path.Length == 0)
+            return;
+        var key = path.ToUpperInvariant();
+        Update(s =>
+        {
+            var overrides = s.VaultPreferWindowsHello ??= [];
+            if (prefer is { } value)
+                overrides[key] = value;
+            else
+                overrides.Remove(key);
+        });
+    }
+
     public void ForgetVault(string path)
     {
+        var key = path.ToUpperInvariant();
         Update(s =>
         {
             s.RecentVaults.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             s.VaultOrder.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
-            s.LockedVaultNames.Remove(path.ToUpperInvariant());
+            s.LockedVaultNames.Remove(key);
+            s.VaultPreferWindowsHello?.Remove(key);
             if (string.Equals(s.LastVaultPath, path, StringComparison.OrdinalIgnoreCase))
                 s.LastVaultPath = s.RecentVaults.FirstOrDefault();
         });

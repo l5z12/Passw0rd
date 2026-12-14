@@ -106,7 +106,11 @@ public sealed partial class VaultService : ObservableObject
         {
             Vaults.Remove(v);
             // The account is forgotten on this device; logging in again lists it last.
-            _settings.Update(s => s.VaultOrder.RemoveAll(p => SamePath(p, v.Path)));
+            _settings.Update(s =>
+            {
+                s.VaultOrder.RemoveAll(p => SamePath(p, v.Path));
+                s.VaultPreferWindowsHello?.Remove(v.Path.ToUpperInvariant());
+            });
         }
         if (Current?.Id == vaultId)
             SetCurrent(Vaults.FirstOrDefault(), force: true);
@@ -181,18 +185,54 @@ public sealed partial class VaultService : ObservableObject
         return true;
     }
 
-    public async Task LockAsync(string vaultId)
+    private bool _justLocked;
+    private bool _promptOnReturn;
+    private int _pendingReturnLocks;
+
+    /// <summary>
+    /// Consumes whether the current vault just transitioned from unlocked to locked (and whether
+    /// the lock happened while stepping away, so Windows Hello should prompt again on return).
+    /// </summary>
+    public (bool JustLocked, bool PromptOnReturn) TakeLockTransition()
     {
-        await Core.LockAsync(vaultId);
-        await RefreshAsync();
+        var result = (_justLocked, _promptOnReturn);
+        _justLocked = false;
+        _promptOnReturn = false;
+        return result;
     }
 
-    public async Task LockAllAsync()
+    public async Task LockAsync(string vaultId, bool promptOnReturn = false)
+    {
+        if (promptOnReturn)
+            _pendingReturnLocks++;
+        try
+        {
+            await Core.LockAsync(vaultId);
+            await RefreshAsync();
+        }
+        finally
+        {
+            if (promptOnReturn)
+                _pendingReturnLocks--;
+        }
+    }
+
+    public async Task LockAllAsync(bool promptOnReturn = false)
     {
         if (Vaults.All(v => !v.Unlocked))
             return;
-        await Core.LockAsync();
-        await RefreshAsync();
+        if (promptOnReturn)
+            _pendingReturnLocks++;
+        try
+        {
+            await Core.LockAsync();
+            await RefreshAsync();
+        }
+        finally
+        {
+            if (promptOnReturn)
+                _pendingReturnLocks--;
+        }
     }
 
     public async Task CloseAsync(string vaultId)
@@ -254,7 +294,7 @@ public sealed partial class VaultService : ObservableObject
         foreach (var info in list)
             Upsert(info);
         if (Current is not null)
-            SetCurrent(list.FirstOrDefault(v => v.Id == Current.Id), force: true);
+            SetCurrent(list.FirstOrDefault(v => v.Id == Current.Id));
     }
 
     /// <summary>Core events arrive on a core thread.</summary>
@@ -320,7 +360,11 @@ public sealed partial class VaultService : ObservableObject
         {
             Current = status.Vault;
             if (wasUnlocked != status.Vault.Unlocked)
+            {
+                _justLocked = wasUnlocked && !status.Vault.Unlocked;
+                _promptOnReturn = _justLocked && _pendingReturnLocks > 0;
                 StateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
         StatusUpdated?.Invoke(this, status.Vault);
     }
@@ -378,7 +422,13 @@ public sealed partial class VaultService : ObservableObject
 
     private void SetCurrent(VaultInfo? info, bool force = false)
     {
+        var wasSameUnlocked = Current is { Unlocked: true } && info is { Unlocked: false } && Current.Id == info.Id;
         var changed = force || Current?.Id != info?.Id || Current?.Unlocked != info?.Unlocked;
+        if (changed)
+        {
+            _justLocked = wasSameUnlocked;
+            _promptOnReturn = wasSameUnlocked && _pendingReturnLocks > 0;
+        }
         Current = info;
         OnPropertyChanged(nameof(IsCurrentUnlocked));
         if (info is not null)

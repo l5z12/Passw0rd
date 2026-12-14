@@ -101,7 +101,7 @@ public partial class App : Application
         _ = PasskeyPlugin.Start(PasskeyBroker.Clsid, Passkeys);
 
         s_autoLock = new AutoLockService(Settings, Vaults, ui, Window.Hwnd, Window.AppWindow);
-        Vaults.StateChanged += (_, _) => Window.ShowState();
+        s_autoLock.Returned += (_, _) => Window.NotifySessionReturned();
         Vaults.StateChanged += (_, _) => LoginRequestDialogs.OnVaultsChanged();
         Vaults.StateChanged += (_, _) => UpdatePasskeyAutofill();
         Vaults.ContentChanged += (_, _) => UpdatePasskeyAutofill();
@@ -118,6 +118,8 @@ public partial class App : Application
             // the user expects the window in front, not flashing in the taskbar.
             RestoreFromTray(asked: true);
             BrowserRequests.Arrive(request);
+            if (request.Reason == "unlock")
+                Window.PromptUnlockIfPreferred();
         };
         Vaults.StatusUpdated += (_, info) => LoginRequestDialogs.OnStatusUpdated(info);
         Vaults.StatusUpdated += (_, info) => ServerRootDialog.OnStatusUpdated(info);
@@ -128,6 +130,7 @@ public partial class App : Application
             _ = StartSshAgentAsync();
         if (Settings.Current.BrowserIntegration && !PluginActivated)
             _ = StartBrowserIntegrationAsync();
+        Vaults.StateChanged += (_, _) => Window.ShowState();
         Window.ShowState();
         Passkeys.MarkReady();
         if (Settings.ProtectedSettingsReset && !PluginActivated)

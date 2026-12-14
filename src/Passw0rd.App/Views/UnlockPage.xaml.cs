@@ -8,23 +8,33 @@ namespace Passw0rd.App.Views;
 
 public sealed partial class UnlockPage : Page
 {
-    private enum Mode { Password, Pin, Recovery }
+    private enum Mode { Hello, Password, Pin, Recovery }
 
-    /// <summary>Windows Hello is offered automatically once per app run.</summary>
-    private static bool s_helloAutoPrompted;
+    /// <summary>Prevents overlapping Windows Hello prompts across page transitions.</summary>
+    private static bool s_helloPromptInFlight;
 
     private Mode _mode = Mode.Password;
     private bool _busy;
     private bool _isAccount;
     private bool _isKeePass;
+    private bool _helloAvailable;
+    private bool _autoPrompted;
+    private bool _waitForActivation;
 
     public UnlockPage()
     {
         InitializeComponent();
         Loaded += OnLoaded;
+        Unloaded += OnUnloaded;
     }
 
     private static VaultInfo? Vault => App.Vaults.Current;
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        App.Window.Activated -= OnWindowActivated;
+        Dialogs.AllClosed -= OnDialogsAllClosed;
+    }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -42,25 +52,114 @@ public sealed partial class UnlockPage : Page
         }
         VaultPath.Text = _isAccount ? $"Bitwarden · {v.Server}" : v.Path;
         CloseItem.Text = _isAccount ? "Log out" : "Close this vault";
-        HelloButton.Visibility = v.HelloEnabled ? Visibility.Visible : Visibility.Collapsed;
         HardwareButton.Visibility = v.HardwareUnlockEnabled ? Visibility.Visible : Visibility.Collapsed;
         HardwareButtonText.Text = v.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey";
         VaultPicker.ItemsSource = App.Vaults.Vaults;
         VaultPicker.SelectedItem = App.Vaults.Vaults.FirstOrDefault(x => x.Id == v.Id);
         VaultPicker.Visibility = App.Vaults.Vaults.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        SetMode(v.PinEnabled ? Mode.Pin : Mode.Password);
 
-        if (v.HelloEnabled && !s_helloAutoPrompted)
+        // Render the expected mode immediately to avoid flashing the password input while checking Hello status.
+        _helloAvailable = v.HelloEnabled;
+        var preferHello = _helloAvailable && App.Settings.ShouldPreferWindowsHello(v);
+        SetMode(preferHello ? Mode.Hello : v.PinEnabled ? Mode.Pin : Mode.Password);
+
+        var (justLocked, promptOnReturn) = App.Vaults.TakeLockTransition();
+        if (v.HelloEnabled)
         {
-            s_helloAutoPrompted = true;
-            await UnlockAsync(() => App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockWithHelloAsync(id, App.Window.Hwnd)));
+            _helloAvailable = await IsHelloAvailableAsync();
+            if (!IsLoaded || Vault?.Id != v.Id)
+                return;
+            if (!_helloAvailable)
+            {
+                SetMode(v.PinEnabled ? Mode.Pin : Mode.Password);
+                return;
+            }
         }
+        if (!preferHello)
+            return;
+
+        App.Window.Activated -= OnWindowActivated;
+        App.Window.Activated += OnWindowActivated;
+        Dialogs.AllClosed -= OnDialogsAllClosed;
+        Dialogs.AllClosed += OnDialogsAllClosed;
+
+        if (justLocked)
+        {
+            // Stay quietly locked when locked in front of the user; when locked while minimized,
+            // hidden, or stepping away, prompt once they return to Passw0rd.
+            _waitForActivation = promptOnReturn || !CanAutoPromptNow();
+            return;
+        }
+
+        if (CanAutoPromptNow())
+            await TryAutoPromptHelloAsync();
+        else
+            _waitForActivation = true;
+    }
+
+    private static async Task<bool> IsHelloAvailableAsync()
+    {
+        try
+        {
+            return (await App.Core.GetHelloStatusAsync()).Available;
+        }
+        catch (CoreException)
+        {
+            return false;
+        }
+    }
+
+    private static bool CanAutoPromptNow() => !App.NoActivate && !Dialogs.IsOpen && App.Window.IsVisibleAndActive;
+
+    private async void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated)
+            return;
+        await TryPromptWaitingHelloAsync();
+    }
+
+    private async void OnDialogsAllClosed(object? sender, EventArgs e) => await TryPromptWaitingHelloAsync();
+
+    internal async void OnSessionReturned() => await TryPromptWaitingHelloAsync();
+
+    private async Task TryPromptWaitingHelloAsync()
+    {
+        if (!_waitForActivation || !IsLoaded || _mode != Mode.Hello || !CanAutoPromptNow())
+            return;
+        _waitForActivation = false;
+        await TryAutoPromptHelloAsync();
+    }
+
+    internal void TryPromptHelloFromExternalRequest()
+    {
+        if (!IsLoaded || _busy || !_helloAvailable || _mode != Mode.Hello || Vault is not { } v || !App.Settings.ShouldPreferWindowsHello(v))
+            return;
+        _waitForActivation = false;
+        _autoPrompted = false;
+        if (CanAutoPromptNow())
+            _ = TryAutoPromptHelloAsync();
+        else
+            _waitForActivation = true;
+    }
+
+    private async Task TryAutoPromptHelloAsync()
+    {
+        if (_autoPrompted || _busy || s_helloPromptInFlight || !IsLoaded || !_helloAvailable || _mode != Mode.Hello)
+            return;
+        if (Vault is not { } v || !App.Settings.ShouldPreferWindowsHello(v))
+            return;
+        _autoPrompted = true;
+        _waitForActivation = false;
+        await UnlockWithHelloAsync();
     }
 
     private void SetMode(Mode mode)
     {
         _mode = mode;
         var v = Vault;
+        var helloMode = mode == Mode.Hello;
+        if (!helloMode)
+            _waitForActivation = false;
         Secret.Clear();
         // A placeholder rather than a header: the field is the page's only input, so a left-aligned
         // label above it only broke up the centred column. It is also the field's accessible name.
@@ -79,50 +178,107 @@ public sealed partial class UnlockPage : Page
             ? Visibility.Visible
             : Visibility.Collapsed;
         // With the secure desktop setting on, the master password is never typed in this window.
-        SecretRow.Visibility = AskOnSecureDesktop ? Visibility.Collapsed : Visibility.Visible;
+        SecretRow.Visibility = helloMode || AskOnSecureDesktop ? Visibility.Collapsed : Visibility.Visible;
         SecureDesktopButton.Visibility = mode == Mode.Password ? Visibility.Visible : Visibility.Collapsed;
+        UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
+        HelloPrimaryButton.Visibility = helloMode ? Visibility.Visible : Visibility.Collapsed;
+        HelloButton.Visibility = !helloMode && _helloAvailable && v?.HelloEnabled == true ? Visibility.Visible : Visibility.Collapsed;
         Error.IsOpen = false;
-        if (!AskOnSecureDesktop)
+        if (helloMode)
+            HelloPrimaryButton.Focus(FocusState.Programmatic);
+        else if (!AskOnSecureDesktop)
             Secret.Focus(FocusState.Programmatic);
     }
 
     /// <summary>The master password is asked on Passw0rd's own desktop (setting) rather than in this window.</summary>
     private bool AskOnSecureDesktop => _mode == Mode.Password && App.Settings.Current.SecureDesktopPassword;
 
-    private async Task UnlockAsync(Func<Task> unlock)
+    private void SetControlsEnabled(bool enabled)
+    {
+        UnlockButton.IsEnabled = HelloPrimaryButton.IsEnabled = HelloButton.IsEnabled = HardwareButton.IsEnabled = enabled;
+        VaultPicker.IsEnabled = UsePasswordLink.IsEnabled = UsePinLink.IsEnabled = UseRecoveryLink.IsEnabled = SecureDesktopButton.IsEnabled = enabled;
+    }
+
+    private async Task UnlockAsync(Func<Task> unlock, bool isHello = false)
     {
         if (_busy)
             return;
+        var vaultId = Vault?.Id;
         _busy = true;
         Error.IsOpen = false;
         Busy.Visibility = Visibility.Visible;
         var needsKey = _mode == Mode.Password && ((_isKeePass && YubiKeyBox.SelectedIndex > 0) || Vault?.RequiresHardwareKey == true);
         TouchHint.Visibility = needsKey ? Visibility.Visible : Visibility.Collapsed;
-        UnlockButton.IsEnabled = HelloButton.IsEnabled = HardwareButton.IsEnabled = false;
+        SetControlsEnabled(false);
         try
         {
             await unlock(); // On success the window navigates away from this page.
         }
         catch (CoreException ex)
         {
-            Error.Message = Dialogs.Describe(ex);
-            Error.IsOpen = ex.Code != ErrorCode.Cancelled;
-            Secret.Clear();
-            if (ex.Code == ErrorCode.PinDisabled)
+            if (isHello && ex.Code != ErrorCode.Cancelled)
             {
-                await App.Vaults.RefreshAsync();
+                if (vaultId is not null)
+                {
+                    try
+                    {
+                        await App.Vaults.ReloadAsync(vaultId);
+                    }
+                    catch (CoreException)
+                    {
+                        // Keep the last known vault state if reloading fails.
+                    }
+                }
+                if (!IsLoaded || Vault?.Id != vaultId)
+                    return;
+                Secret.Clear();
+                if (ex.Code == ErrorCode.Unsupported)
+                    _helloAvailable = false;
+                SetMode(Vault?.PinEnabled == true ? Mode.Pin : Mode.Password);
+                Error.Message = ex.Code == ErrorCode.AuthenticationFailed
+                    ? !string.IsNullOrWhiteSpace(ex.Message) ? ex.Message : "Windows Hello couldn't unlock this vault. Unlock with your master password instead."
+                    : Dialogs.Describe(ex);
+                Error.IsOpen = true;
+            }
+            else if (ex.Code == ErrorCode.PinDisabled)
+            {
+                if (vaultId is not null)
+                {
+                    try
+                    {
+                        await App.Vaults.ReloadAsync(vaultId);
+                    }
+                    catch (CoreException)
+                    {
+                        // Keep the last known vault state if reloading fails.
+                    }
+                }
+                if (!IsLoaded || Vault?.Id != vaultId)
+                    return;
+                Secret.Clear();
                 SetMode(Mode.Password);
                 Error.Message = Dialogs.Describe(ex);
                 Error.IsOpen = true;
             }
-            Secret.Focus(FocusState.Programmatic);
+            else
+            {
+                if (!IsLoaded || Vault?.Id != vaultId)
+                    return;
+                Secret.Clear();
+                Error.Message = Dialogs.Describe(ex);
+                Error.IsOpen = ex.Code != ErrorCode.Cancelled;
+                if (_mode == Mode.Hello)
+                    HelloPrimaryButton.Focus(FocusState.Programmatic);
+                else if (!AskOnSecureDesktop)
+                    Secret.Focus(FocusState.Programmatic);
+            }
         }
         finally
         {
             _busy = false;
             Busy.Visibility = Visibility.Collapsed;
             TouchHint.Visibility = Visibility.Collapsed;
-            UnlockButton.IsEnabled = HelloButton.IsEnabled = HardwareButton.IsEnabled = true;
+            SetControlsEnabled(true);
         }
     }
 
@@ -201,8 +357,22 @@ public sealed partial class UnlockPage : Page
     private void OnNameTrimmedChanged(TextBlock sender, IsTextTrimmedChangedEventArgs args)
         => ToolTipService.SetToolTip(sender, sender.IsTextTrimmed ? sender.Text : null);
 
-    private async void OnHello(object sender, RoutedEventArgs e)
-        => await UnlockAsync(() => App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockWithHelloAsync(id, App.Window.Hwnd)));
+    private async void OnHello(object sender, RoutedEventArgs e) => await UnlockWithHelloAsync();
+
+    private async Task UnlockWithHelloAsync()
+    {
+        if (s_helloPromptInFlight)
+            return;
+        s_helloPromptInFlight = true;
+        try
+        {
+            await UnlockAsync(() => App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockWithHelloAsync(id, App.Window.Hwnd)), isHello: true);
+        }
+        finally
+        {
+            s_helloPromptInFlight = false;
+        }
+    }
 
     private async void OnBrowseKeyFile(object sender, RoutedEventArgs e)
     {

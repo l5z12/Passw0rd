@@ -111,6 +111,12 @@
                         <Button x:Name="UnlockButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnUnlock">
                             <TextBlock x:Uid="UnlockButton" Text="Unlock" />
                         </Button>
+                        <Button x:Name="HelloPrimaryButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello">
+                            <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                                <FontIcon Glyph="&#xEB68;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                                <TextBlock Text="Unlock with Windows Hello" Style="{StaticResource IconLabelTextStyle}" />
+                            </StackPanel>
+                        </Button>
                         <Button x:Name="HelloButton" Grid.Column="1" Margin="8,0,0,0" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello">
                             <StackPanel Style="{StaticResource IconLabelPanelStyle}">
                                 <FontIcon Glyph="&#xEB68;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
@@ -135,11 +141,11 @@
                     <!-- A closed InfoBar still takes a spacing slot; collapse it with IsOpen. -->
                     <InfoBar x:Name="Error" Severity="Error" IsClosable="False" Visibility="{x:Bind Error.IsOpen, Mode=OneWay}" />
 
-                    <StackPanel x:Name="LinkRow" Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                    <controls:WrapPanel x:Name="LinkRow" HorizontalSpacing="4" VerticalSpacing="2" HorizontalAlignment="Center">
                         <HyperlinkButton x:Name="UsePasswordLink" Content="Use master password" Click="OnUsePassword" Visibility="Collapsed" />
                         <HyperlinkButton x:Name="UsePinLink" Content="Use PIN" Click="OnUsePin" Visibility="Collapsed" />
                         <HyperlinkButton x:Name="UseRecoveryLink" Content="Use recovery key" Click="OnUseRecovery" />
-                    </StackPanel>
+                    </controls:WrapPanel>
                 </StackPanel>
 
                 <!-- Vault switching, apart from the unlock form. -->

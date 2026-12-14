@@ -104,7 +104,7 @@
                 <TextBlock x:Name="Empty" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
 
                 <!-- Locked vaults may hold passkeys, or be where a new one goes. Open when nothing is unlocked. -->
-                <Expander x:Name="UnlockExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
+                <Expander x:Name="UnlockExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Visibility="Collapsed" Expanding="OnUnlockExpanderExpanding">
                     <Expander.Header>
                         <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,12">
                             <FontIcon Glyph="&#xE72E;" FontSize="16" />
@@ -120,11 +120,20 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <Button x:Name="UnlockButton" Content="Unlock" HorizontalAlignment="Stretch" Click="OnUnlock" />
+                            <Button x:Name="HelloPrimaryButton" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello">
+                                <StackPanel Style="{StaticResource IconLabelPanelStyle}">
+                                    <FontIcon Glyph="&#xEB68;" Style="{StaticResource IconLabelGlyphStyle}" FontSize="16" />
+                                    <TextBlock Text="Unlock with Windows Hello" Style="{StaticResource IconLabelTextStyle}" />
+                                </StackPanel>
+                            </Button>
                             <Button x:Name="HelloButton" Grid.Column="1" Margin="8,0,0,0" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello" AutomationProperties.Name="Unlock with Windows Hello">
                                 <FontIcon Glyph="&#xEB68;" FontSize="16" />
                             </Button>
                         </Grid>
-                        <HyperlinkButton x:Name="PinLink" Content="Use PIN" Padding="0" Visibility="Collapsed" Click="OnTogglePin" />
+                        <StackPanel x:Name="UnlockLinks" Orientation="Horizontal" Spacing="12" Visibility="Collapsed">
+                            <HyperlinkButton x:Name="PasswordLink" Content="Use master password" Padding="0" Visibility="Collapsed" Click="OnUsePassword" />
+                            <HyperlinkButton x:Name="PinLink" Content="Use PIN" Padding="0" Visibility="Collapsed" Click="OnUsePin" />
+                        </StackPanel>
                     </StackPanel>
                 </Expander>
 

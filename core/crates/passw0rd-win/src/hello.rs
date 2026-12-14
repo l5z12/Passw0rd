@@ -22,6 +22,8 @@ pub const SIGN_IN_CREDENTIAL_NAME: &str = "Passw0rd sign-in";
 pub enum HelloError {
     #[error("Windows Hello is not set up on this device")]
     NotAvailable,
+    #[error("the Windows Hello key on this device is missing")]
+    KeyMissing,
     #[error("Windows Hello verification was cancelled")]
     Cancelled,
     #[error("Windows Hello failed: {0}")]
@@ -40,13 +42,13 @@ pub fn is_supported() -> Result<bool, HelloError> {
 /// in it), as a dialog over it (Windows 11's `RequestSignForWindowAsync`). Otherwise, or on
 /// Windows versions without that call, it opens on its own.
 pub fn sign(challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, HelloError> {
-    imp::sign(CREDENTIAL_NAME, challenge, 0)
+    imp::sign(CREDENTIAL_NAME, challenge, 0, true)
 }
 
 /// Signs `data` (RSASSA-PKCS1-v1_5, SHA-256) with the Hello key credential `name`, creating it
 /// on first use. Shows the Windows Hello prompt (owned as [`sign`]'s is); call from a worker thread.
 pub fn sign_with(name: &str, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, HelloError> {
-    imp::sign(name, data, 0)
+    imp::sign(name, data, 0, true)
 }
 
 /// [`sign_with`], with the prompt owned by `hwnd`: the window whose button asked for it, which
@@ -57,7 +59,18 @@ pub fn sign_with_window(
     name: &str,
     data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, HelloError> {
-    imp::sign(name, data, hwnd)
+    imp::sign(name, data, hwnd, true)
+}
+
+/// Like [`sign_with_window`], but requires the Hello key credential `name` to already exist
+/// (returns [`HelloError::KeyMissing`] without prompting if it is gone). Used when unlocking a
+/// vault, where a newly created key could never unwrap the existing record.
+pub fn sign_existing_with_window(
+    hwnd: u64,
+    name: &str,
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HelloError> {
+    imp::sign(name, data, hwnd, false)
 }
 
 /// The public key (DER PKCS#1 `RSAPublicKey`) of the Hello key credential `name`, without any
@@ -94,7 +107,12 @@ mod imp {
     pub(super) fn confirm(_: u64, _: &str) -> Result<(), HelloError> {
         Err(HelloError::NotAvailable)
     }
-    pub(super) fn sign(_: &str, _: &[u8], _: u64) -> Result<Zeroizing<Vec<u8>>, HelloError> {
+    pub(super) fn sign(
+        _: &str,
+        _: &[u8],
+        _: u64,
+        _: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, HelloError> {
         Err(HelloError::NotAvailable)
     }
     pub(super) fn public_key(_: &str) -> Result<Option<Vec<u8>>, HelloError> {
@@ -216,13 +234,18 @@ mod imp {
         Ok(Some(array.to_vec()))
     }
 
-    fn credential(name: &str, owner: Option<u64>) -> Result<KeyCredential, HelloError> {
+    fn credential(
+        name: &str,
+        owner: Option<u64>,
+        create_if_missing: bool,
+    ) -> Result<KeyCredential, HelloError> {
         let name = HSTRING::from(name);
         let opened = KeyCredentialManager::OpenAsync(&name)
             .and_then(|op| op.join())
             .map_err(|e| failed(&e))?;
         match opened.Status().map_err(|e| failed(&e))? {
             KeyCredentialStatus::Success => opened.Credential().map_err(|e| failed(&e)),
+            KeyCredentialStatus::NotFound if !create_if_missing => Err(HelloError::KeyMissing),
             KeyCredentialStatus::NotFound => {
                 let created = request_create(&name, owner)
                     .and_then(|op| op.join())
@@ -422,21 +445,30 @@ mod imp {
         name: &str,
         challenge: &[u8],
         hwnd: u64,
+        create_if_missing: bool,
     ) -> Result<Zeroizing<Vec<u8>>, HelloError> {
         init();
         if !is_supported()? {
             return Err(HelloError::NotAvailable);
         }
-        surface_prompt();
         // Chosen once: creating the key shows a prompt of its own, which is in front afterwards.
         let owner = prompt_owner(hwnd);
-        let cred = credential(name, owner)?;
+        let cred = if create_if_missing {
+            surface_prompt();
+            credential(name, owner, true)?
+        } else {
+            // Opening an existing credential shows no UI; avoid surfacing if the key is missing.
+            let c = credential(name, owner, false)?;
+            surface_prompt();
+            c
+        };
         let data = CryptographicBuffer::CreateFromByteArray(challenge).map_err(|e| failed(&e))?;
         let result = request_sign(&cred, &data, owner)
             .and_then(|op| op.join())
             .map_err(|e| failed(&e))?;
         match result.Status().map_err(|e| failed(&e))? {
             KeyCredentialStatus::Success => {}
+            KeyCredentialStatus::NotFound => return Err(HelloError::KeyMissing),
             other => return Err(status_error(other)),
         }
         let sig = result.Result().map_err(|e| failed(&e))?;
@@ -603,6 +635,17 @@ mod tests {
             assert_eq!(
                 super::public_key("Passw0rd test: no such credential"),
                 Ok(None)
+            );
+        }
+    }
+
+    /// Signing with a missing existing credential returns KeyMissing without prompting.
+    #[test]
+    fn missing_existing_credential_returns_key_missing() {
+        if super::is_supported() == Ok(true) {
+            assert_eq!(
+                super::sign_existing_with_window(0, "Passw0rd test: no such credential", b"test"),
+                Err(super::HelloError::KeyMissing)
             );
         }
     }
