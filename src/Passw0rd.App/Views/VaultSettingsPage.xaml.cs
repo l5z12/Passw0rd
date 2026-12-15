@@ -425,28 +425,10 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     private async void OnVerifyPassword(object sender, RoutedEventArgs e)
-    {
-        var vault = Vault;
-        await SecureDialogs.CheckAsync(
-            "Verify master password",
-            "Enter your master password to make sure it matches this vault.",
-            "Master password",
-            "Master password verified.",
-            buffer => App.Core.VerifyPasswordAsync(vault.Id, buffer));
-    }
+        => await SecureDialogs.CheckPasswordAsync(Vault.Id);
 
     private async void OnVerifyRecoveryKey(object sender, RoutedEventArgs e)
-    {
-        var vault = Vault;
-        await SecureDialogs.CheckAsync(
-            "Verify recovery key",
-            "Enter your recovery key to make sure it matches this vault.",
-            "Recovery key",
-            "Recovery key verified.",
-            buffer => App.Core.VerifyRecoveryKeyAsync(vault.Id, buffer),
-            placeholder: "ABCD-EFGH-…",
-            width: SecureDialogs.RecoveryKeyDialogWidth);
-    }
+        => await SecureDialogs.CheckRecoveryKeyAsync(Vault.Id);
 
     private async void OnChangePassword(object sender, RoutedEventArgs e)
     {

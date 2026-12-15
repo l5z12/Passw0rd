@@ -13,10 +13,10 @@ internal static class SecureDialogs
     public const int MasterPasswordMinLength = 12;
 
     /// <summary>
-    /// Content width for dialogs that accept a recovery key: fits all 48 displayed bullets within
-    /// WinUI's default ContentDialog width (548 px outer / 500 px inner) so typing never resizes it.
+    /// Content width for dialogs with <see cref="RecoveryKeyInputBox"/> (5 four-character boxes per
+    /// row plus dashes ≈ 388 px, fitting well inside WinUI's default 548 px ContentDialog width).
     /// </summary>
-    public const double RecoveryKeyDialogWidth = 488;
+    public const double RecoveryKeyDialogWidth = 420;
 
     private const double DefaultDialogWidth = 380;
 
@@ -100,7 +100,7 @@ internal static class SecureDialogs
     {
         var input = new SecureInputBox { Header = label, PlaceholderText = placeholder };
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
-        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
+        var progress = CreateBusyBar();
         var panel = new StackPanel { Spacing = 12, Width = width };
         panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(input);
@@ -113,15 +113,18 @@ internal static class SecureDialogs
             PrimaryButtonText = confirm,
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
         };
         input.Loaded += (_, _) => input.Focus(FocusState.Programmatic);
+        input.LengthChanged += (_, _) => dialog.IsPrimaryButtonEnabled = input.Length > 0;
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var deferral = args.GetDeferral();
             try
             {
                 error.IsOpen = false;
-                progress.Visibility = Visibility.Visible;
+                SetBusy(progress, true);
+                dialog.IsPrimaryButtonEnabled = false;
                 await action(input.Buffer);
             }
             catch (CoreException ex)
@@ -129,11 +132,13 @@ internal static class SecureDialogs
                 error.Message = Dialogs.Describe(ex);
                 error.IsOpen = true;
                 input.Clear();
+                input.Focus(FocusState.Programmatic);
                 args.Cancel = true;
             }
             finally
             {
-                progress.Visibility = Visibility.Collapsed;
+                SetBusy(progress, false);
+                dialog.IsPrimaryButtonEnabled = input.Length > 0;
                 deferral.Complete();
             }
         };
@@ -141,71 +146,159 @@ internal static class SecureDialogs
     }
 
     /// <summary>
-    /// Lets the user check an existing secret (master password or recovery key) against the
-    /// unlocked vault and shows the result inline without changing any state.
+    /// Lets the user check their master password against an unlocked vault without changing state;
+    /// switches to a clean verified confirmation with a single Done button on match.
     /// </summary>
-    public static async Task CheckAsync(
-        string title,
-        string message,
-        string label,
-        string successMessage,
-        Func<SecureInputBuffer, Task> action,
-        string? placeholder = null,
-        double width = DefaultDialogWidth)
+    public static async Task CheckPasswordAsync(string vaultId)
     {
-        var input = new SecureInputBox { Header = label, PlaceholderText = placeholder };
-        var status = new InfoBar { IsClosable = false };
-        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
-        var panel = new StackPanel { Spacing = 12, Width = width };
-        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
-        panel.Children.Add(input);
-        panel.Children.Add(progress);
-        panel.Children.Add(status);
+        var input = new SecureInputBox { PlaceholderText = "Enter master password" };
+        var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
+        var progress = CreateBusyBar();
+        var form = new StackPanel { Spacing = 10 };
+        form.Children.Add(new TextBlock
+        {
+            Text = "Check that you remember the master password for this vault.",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+        });
+        form.Children.Add(input);
+        form.Children.Add(progress);
+        form.Children.Add(error);
+
+        var verified = CreateVerifiedPanel(
+            "Master password verified",
+            "This master password matches this vault.");
+        verified.Visibility = Visibility.Collapsed;
+
+        var root = new StackPanel { Width = DefaultDialogWidth };
+        root.Children.Add(form);
+        root.Children.Add(verified);
+
         var dialog = new ContentDialog
         {
-            Title = title,
-            Content = panel,
+            Title = "Verify master password",
+            Content = root,
             PrimaryButtonText = "Verify",
-            CloseButtonText = "Close",
+            CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
         };
         input.Loaded += (_, _) => input.Focus(FocusState.Programmatic);
-        input.LengthChanged += (_, _) =>
-        {
-            if (input.Length > 0 && status.IsOpen && status.Severity == InfoBarSeverity.Success)
-            {
-                status.IsOpen = false;
-                dialog.DefaultButton = ContentDialogButton.Primary;
-            }
-        };
+        input.LengthChanged += (_, _) => dialog.IsPrimaryButtonEnabled = input.Length > 0;
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             args.Cancel = true;
             var deferral = args.GetDeferral();
+            var matched = false;
             try
             {
-                status.IsOpen = false;
-                progress.Visibility = Visibility.Visible;
+                error.IsOpen = false;
+                SetBusy(progress, true);
                 dialog.IsPrimaryButtonEnabled = false;
-                await action(input.Buffer);
+                await App.Core.VerifyPasswordAsync(vaultId, input.Buffer);
+                matched = true;
                 input.Clear();
-                status.Severity = InfoBarSeverity.Success;
-                status.Message = successMessage;
-                status.IsOpen = true;
+                form.Visibility = Visibility.Collapsed;
+                verified.Visibility = Visibility.Visible;
+                dialog.PrimaryButtonText = "";
+                dialog.CloseButtonText = "Done";
                 dialog.DefaultButton = ContentDialogButton.Close;
             }
             catch (CoreException ex)
             {
-                status.Severity = InfoBarSeverity.Error;
-                status.Message = Dialogs.Describe(ex);
-                status.IsOpen = true;
+                error.Message = Dialogs.Describe(ex);
+                error.IsOpen = true;
                 input.Clear();
                 input.Focus(FocusState.Programmatic);
             }
             finally
             {
-                progress.Visibility = Visibility.Collapsed;
-                dialog.IsPrimaryButtonEnabled = true;
+                SetBusy(progress, false);
+                if (!matched)
+                    dialog.IsPrimaryButtonEnabled = input.Length > 0;
+                deferral.Complete();
+            }
+        };
+        await Dialogs.ShowAsync(dialog);
+    }
+
+    /// <summary>
+    /// Lets the user check their 13-group recovery key against an unlocked vault without changing
+    /// state; switches to a clean verified confirmation with a single Done button on match.
+    /// </summary>
+    public static async Task CheckRecoveryKeyAsync(string vaultId)
+    {
+        var input = new RecoveryKeyInputBox();
+        var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
+        var progress = CreateBusyBar();
+        var form = new StackPanel { Spacing = 10 };
+        form.Children.Add(new TextBlock
+        {
+            Text = "Enter your 13-group recovery key to check your backup.",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+        });
+        form.Children.Add(input);
+        form.Children.Add(progress);
+        form.Children.Add(error);
+
+        var verified = CreateVerifiedPanel(
+            "Recovery key verified",
+            "This recovery key unlocks this vault if you forget your master password.");
+        verified.Visibility = Visibility.Collapsed;
+
+        var root = new StackPanel { Width = RecoveryKeyDialogWidth };
+        root.Children.Add(form);
+        root.Children.Add(verified);
+
+        var dialog = new ContentDialog
+        {
+            Title = "Verify recovery key",
+            Content = root,
+            PrimaryButtonText = "Verify",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
+        };
+        input.Loaded += (_, _) => input.FocusFirst();
+        input.Changed += (_, _) =>
+        {
+            dialog.IsPrimaryButtonEnabled = input.IsComplete;
+            if (error.IsOpen)
+                error.IsOpen = false;
+        };
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            var deferral = args.GetDeferral();
+            var matched = false;
+            try
+            {
+                error.IsOpen = false;
+                SetBusy(progress, true);
+                dialog.IsPrimaryButtonEnabled = false;
+                using var buffer = input.CreateBuffer();
+                await App.Core.VerifyRecoveryKeyAsync(vaultId, buffer);
+                matched = true;
+                input.Clear();
+                form.Visibility = Visibility.Collapsed;
+                verified.Visibility = Visibility.Visible;
+                dialog.PrimaryButtonText = "";
+                dialog.CloseButtonText = "Done";
+                dialog.DefaultButton = ContentDialogButton.Close;
+            }
+            catch (CoreException ex)
+            {
+                error.Message = ex.Code == ErrorCode.AuthenticationFailed
+                    ? "That recovery key didn't match this vault. Check each group and try again."
+                    : Dialogs.Describe(ex);
+                error.IsOpen = true;
+            }
+            finally
+            {
+                SetBusy(progress, false);
+                if (!matched)
+                    dialog.IsPrimaryButtonEnabled = input.IsComplete;
                 deferral.Complete();
             }
         };
@@ -230,43 +323,29 @@ internal static class SecureDialogs
                 "Current master password",
                 buffer => App.Core.VerifyPasswordAsync(vault.Id, buffer));
         if (!canPassword && canRecovery)
-            return await VerifyAsync(
-                title,
-                "First, enter your recovery key.",
-                "Recovery key",
-                buffer => App.Core.VerifyRecoveryKeyAsync(vault.Id, buffer),
-                placeholder: "ABCD-EFGH-…",
-                width: RecoveryKeyDialogWidth);
+            return await VerifyRecoveryKeyAsync(title, "First, enter your recovery key.", vault.Id);
 
         var usingRecovery = false;
-        var input = new SecureInputBox { Header = "Current master password" };
+        var passwordInput = new SecureInputBox { Header = "Current master password" };
+        var recoveryInput = new RecoveryKeyInputBox { Header = "Recovery key", Visibility = Visibility.Collapsed };
         var toggle = new HyperlinkButton
         {
             Content = "Use recovery key instead",
             Padding = new Thickness(0),
         };
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
-        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
-        var panel = new StackPanel { Spacing = 12, Width = RecoveryKeyDialogWidth };
+        var progress = CreateBusyBar();
+        var panel = new StackPanel { Spacing = 10, Width = RecoveryKeyDialogWidth };
         panel.Children.Add(new TextBlock
         {
             Text = "First, enter your current master password or recovery key.",
             TextWrapping = TextWrapping.Wrap,
         });
-        panel.Children.Add(input);
+        panel.Children.Add(passwordInput);
+        panel.Children.Add(recoveryInput);
         panel.Children.Add(toggle);
         panel.Children.Add(progress);
         panel.Children.Add(error);
-        toggle.Click += (_, _) =>
-        {
-            usingRecovery = !usingRecovery;
-            input.Header = usingRecovery ? "Recovery key" : "Current master password";
-            input.PlaceholderText = usingRecovery ? "ABCD-EFGH-…" : null;
-            toggle.Content = usingRecovery ? "Use current master password instead" : "Use recovery key instead";
-            error.IsOpen = false;
-            input.Clear();
-            input.Focus(FocusState.Programmatic);
-        };
         var dialog = new ContentDialog
         {
             Title = title,
@@ -274,36 +353,171 @@ internal static class SecureDialogs
             PrimaryButtonText = "Continue",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
         };
-        input.Loaded += (_, _) => input.Focus(FocusState.Programmatic);
+        void SyncButton() => dialog.IsPrimaryButtonEnabled = usingRecovery ? recoveryInput.IsComplete : passwordInput.Length > 0;
+        passwordInput.LengthChanged += (_, _) => SyncButton();
+        recoveryInput.Changed += (_, _) =>
+        {
+            SyncButton();
+            if (error.IsOpen)
+                error.IsOpen = false;
+        };
+        toggle.Click += (_, _) =>
+        {
+            usingRecovery = !usingRecovery;
+            passwordInput.Visibility = usingRecovery ? Visibility.Collapsed : Visibility.Visible;
+            recoveryInput.Visibility = usingRecovery ? Visibility.Visible : Visibility.Collapsed;
+            toggle.Content = usingRecovery ? "Use current master password instead" : "Use recovery key instead";
+            error.IsOpen = false;
+            passwordInput.Clear();
+            recoveryInput.Clear();
+            SyncButton();
+            if (usingRecovery)
+                recoveryInput.FocusFirst();
+            else
+                passwordInput.Focus(FocusState.Programmatic);
+        };
+        passwordInput.Loaded += (_, _) => passwordInput.Focus(FocusState.Programmatic);
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var deferral = args.GetDeferral();
             try
             {
                 error.IsOpen = false;
-                progress.Visibility = Visibility.Visible;
+                SetBusy(progress, true);
                 dialog.IsPrimaryButtonEnabled = false;
                 if (usingRecovery)
-                    await App.Core.VerifyRecoveryKeyAsync(vault.Id, input.Buffer);
+                {
+                    using var buffer = recoveryInput.CreateBuffer();
+                    await App.Core.VerifyRecoveryKeyAsync(vault.Id, buffer);
+                }
                 else
-                    await App.Core.VerifyPasswordAsync(vault.Id, input.Buffer);
+                {
+                    await App.Core.VerifyPasswordAsync(vault.Id, passwordInput.Buffer);
+                }
             }
             catch (CoreException ex)
             {
-                error.Message = Dialogs.Describe(ex);
+                error.Message = usingRecovery && ex.Code == ErrorCode.AuthenticationFailed
+                    ? "That recovery key didn't match this vault. Check each group and try again."
+                    : Dialogs.Describe(ex);
                 error.IsOpen = true;
-                input.Clear();
+                if (!usingRecovery)
+                {
+                    passwordInput.Clear();
+                    passwordInput.Focus(FocusState.Programmatic);
+                }
                 args.Cancel = true;
             }
             finally
             {
-                progress.Visibility = Visibility.Collapsed;
-                dialog.IsPrimaryButtonEnabled = true;
+                SetBusy(progress, false);
+                SyncButton();
                 deferral.Complete();
             }
         };
         return await Dialogs.ShowAsync(dialog) == ContentDialogResult.Primary;
+    }
+
+    private static async Task<bool> VerifyRecoveryKeyAsync(string title, string message, string vaultId)
+    {
+        var input = new RecoveryKeyInputBox { Header = "Recovery key" };
+        var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
+        var progress = CreateBusyBar();
+        var panel = new StackPanel { Spacing = 10, Width = RecoveryKeyDialogWidth };
+        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(input);
+        panel.Children.Add(progress);
+        panel.Children.Add(error);
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = "Continue",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
+        };
+        input.Loaded += (_, _) => input.FocusFirst();
+        input.Changed += (_, _) =>
+        {
+            dialog.IsPrimaryButtonEnabled = input.IsComplete;
+            if (error.IsOpen)
+                error.IsOpen = false;
+        };
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                error.IsOpen = false;
+                SetBusy(progress, true);
+                dialog.IsPrimaryButtonEnabled = false;
+                using var buffer = input.CreateBuffer();
+                await App.Core.VerifyRecoveryKeyAsync(vaultId, buffer);
+            }
+            catch (CoreException ex)
+            {
+                error.Message = ex.Code == ErrorCode.AuthenticationFailed
+                    ? "That recovery key didn't match this vault. Check each group and try again."
+                    : Dialogs.Describe(ex);
+                error.IsOpen = true;
+                args.Cancel = true;
+            }
+            finally
+            {
+                SetBusy(progress, false);
+                dialog.IsPrimaryButtonEnabled = input.IsComplete;
+                deferral.Complete();
+            }
+        };
+        return await Dialogs.ShowAsync(dialog) == ContentDialogResult.Primary;
+    }
+
+    /// <summary>A fixed-height progress bar toggled via Opacity so checking doesn't bounce the dialog vertically.</summary>
+    private static ProgressBar CreateBusyBar() => new()
+    {
+        IsIndeterminate = false,
+        Opacity = 0,
+        Height = 4,
+    };
+
+    private static void SetBusy(ProgressBar bar, bool busy)
+    {
+        bar.IsIndeterminate = busy;
+        bar.Opacity = busy ? 1 : 0;
+    }
+
+    private static Grid CreateVerifiedPanel(string heading, string detail)
+    {
+        var icon = new FontIcon
+        {
+            Glyph = "\uEC61",
+            FontSize = 28,
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["Passw0rdGoodBrush"],
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var text = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(new TextBlock
+        {
+            Text = heading,
+            Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+        });
+        text.Children.Add(new TextBlock
+        {
+            Text = detail,
+            TextWrapping = TextWrapping.Wrap,
+            Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+        });
+        var row = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(icon);
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
+        return row;
     }
 
     /// <summary>Shows a recovery key once; the user must confirm they saved it.</summary>
