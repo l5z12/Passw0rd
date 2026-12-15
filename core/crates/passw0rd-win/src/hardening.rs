@@ -58,8 +58,10 @@ pub const SIDE_CHANNEL: u32 = 1 << 12;
 /// objects of their own with their own security: without this, any program running as the user
 /// can open every thread of Passw0rd to suspend it and read or set its registers
 /// (`THREAD_GET_CONTEXT` / `THREAD_SET_CONTEXT`), which is enough to run code inside Passw0rd
-/// without ever opening the process. Threads that exist when this applies are changed then; every
-/// later thread changes its own DACL as it starts, before it runs its own code (a TLS callback).
+/// without ever opening the process. Threads that exist when this applies are changed then; normal
+/// threads that start later change their own DACL before running user code (a TLS callback), and
+/// OS parallel-loader worker threads that skip thread-attach callbacks are swept on DLL loads and
+/// short follow-up timers.
 pub const THREAD_DACL: u32 = 1 << 13;
 /// Windows' crash and hang reports for Passw0rd leave out heap memory
 /// (`WER_FAULT_REPORTING_FLAG_NOHEAP`), which holds decrypted items while a vault is unlocked.
@@ -118,13 +120,15 @@ mod imp {
         THREAD_DACL,
     };
     use crate::sys::{
-        SecurityDescriptor, owned_handle, system_directory, wide, wide_to_string, windows_directory,
+        SecurityDescriptor, SystemDll, owned_handle, system_directory, wide, wide_to_string,
+        windows_directory,
     };
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
-    use std::sync::atomic::{AtomicPtr, Ordering};
-    use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+    use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::{Once, OnceLock};
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -142,11 +146,13 @@ mod imp {
         HeapEnableTerminationOnCorruption, HeapSetInformation,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThread,
-        PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy, ProcessDynamicCodePolicy,
-        ProcessExtensionPointDisablePolicy, ProcessFontDisablePolicy, ProcessImageLoadPolicy,
-        ProcessRedirectionTrustPolicy, ProcessSideChannelIsolationPolicy, ProcessSignaturePolicy,
-        ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy,
+        CreateEventW, CreateThreadpoolTimer, CreateThreadpoolWait, GetCurrentProcess,
+        GetCurrentThread, OpenProcessToken, OpenThread, PROCESS_MITIGATION_POLICY,
+        PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, ProcessChildProcessPolicy,
+        ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessFontDisablePolicy,
+        ProcessImageLoadPolicy, ProcessRedirectionTrustPolicy, ProcessSideChannelIsolationPolicy,
+        ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy,
+        SetThreadpoolTimer, SetThreadpoolWait,
     };
 
     // Bit layouts of the single-DWORD PROCESS_MITIGATION_*_POLICY unions (winnt.h).
@@ -177,10 +183,29 @@ mod imp {
     const USER_THREAD_ACCESS: u32 = 0x0000_0800 | 0x0010_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const DLL_THREAD_ATTACH: u32 = 2;
+    const LDR_DLL_NOTIFICATION_REASON_LOADED: u32 = 1;
+    // Follow-up sweep delays (ms) after startup or a DLL load to catch `LdrpThreadPool` worker
+    // threads that the kernel worker factory finishes spawning asynchronously. Once the burst
+    // completes, no timer stays armed while the process is idle.
+    const SWEEP_DELAYS_MS: [i64; 3] = [25, 150, 500];
+
+    type LdrDllNotificationFn =
+        unsafe extern "system" fn(reason: u32, data: *const c_void, context: *mut c_void);
+    type LdrRegisterDllNotificationFn = unsafe extern "system" fn(
+        flags: u32,
+        notification_function: LdrDllNotificationFn,
+        context: *mut c_void,
+        cookie: *mut *mut c_void,
+    ) -> i32;
+    type NtSetEventFn = unsafe extern "system" fn(handle: HANDLE, previous_state: *mut i32) -> i32;
 
     /// The DACL for Passw0rd's threads once [`THREAD_DACL`] applied (null before). Built once and
     /// never freed: every thread that starts later applies it to itself.
     static THREAD_SD: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static THREAD_WATCHER: Once = Once::new();
+    static SWEEP_TIMER: AtomicIsize = AtomicIsize::new(0);
+    static SWEEP_STEP: AtomicUsize = AtomicUsize::new(SWEEP_DELAYS_MS.len());
+    static NT_SET_EVENT: OnceLock<NtSetEventFn> = OnceLock::new();
 
     /// A TLS callback: the loader calls every function in the image's `.CRT$XL*` sections (between
     /// the CRT's `.CRT$XLA` and `.CRT$XLZ` markers) for each thread that starts or ends, on that
@@ -355,33 +380,8 @@ mod imp {
         set_dacl(unsafe { GetCurrentProcess() }, sd.as_ptr())
     }
 
-    /// Gives every thread of the process the protected thread DACL: the threads running now
-    /// here, every later one through [`THREAD_CALLBACK`].
-    fn protect_threads() -> bool {
-        if THREAD_SD.load(Ordering::Acquire).is_null() {
-            let Some(sd) = user_limited_descriptor(USER_THREAD_ACCESS) else {
-                return false;
-            };
-            if THREAD_SD
-                .compare_exchange(
-                    ptr::null_mut(),
-                    sd.as_ptr(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                // Published for the process lifetime; keep it allocated.
-                let _ = sd.into_raw();
-            }
-        }
-        let sd = THREAD_SD.load(Ordering::Acquire);
-        // The linker keeps only what code refers to; an observable volatile load keeps `.CRT$XLP`
-        // from being stripped under MSVC `/OPT:REF` + fat LTO (same pattern as Rust std).
-        // SAFETY: volatile read of an initialized static.
-        let _ = unsafe { ptr::from_ref(&THREAD_CALLBACK).read_volatile() };
-        // Threads that start from now on protect themselves; the snapshot below is taken after
-        // THREAD_SD was set, so it holds every thread that may have started before.
+    /// Applies `sd` to every thread currently in this process that does not yet carry it.
+    fn sweep_threads(sd: PSECURITY_DESCRIPTOR) -> bool {
         // SAFETY: a snapshot of the threads in the system, owned by `OwnedHandle`.
         let Some(snapshot) =
             (unsafe { owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) })
@@ -411,6 +411,159 @@ mod imp {
             more = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &raw mut entry) } != 0;
         }
         all
+    }
+
+    fn arm_sweep_timer(delay_ms: i64) {
+        let timer = SWEEP_TIMER.load(Ordering::Acquire);
+        if timer == 0 {
+            return;
+        }
+        // Relative due time in 100 ns intervals (negative per SetThreadpoolTimer).
+        let due_100ns = (-(delay_ms * 10_000)).cast_unsigned();
+        let due = FILETIME {
+            dwLowDateTime: (due_100ns & 0xffff_ffff) as u32,
+            dwHighDateTime: (due_100ns >> 32) as u32,
+        };
+        // SAFETY: `timer` is a valid process-lifetime PTP_TIMER; `due` is valid for the call.
+        unsafe {
+            SetThreadpoolTimer(timer, &raw const due, 0, 0);
+        }
+    }
+
+    fn schedule_follow_up_sweeps() {
+        SWEEP_STEP.store(1, Ordering::Release);
+        arm_sweep_timer(SWEEP_DELAYS_MS[0]);
+    }
+
+    unsafe extern "system" fn on_dll_load(reason: u32, _data: *const c_void, context: *mut c_void) {
+        if reason != LDR_DLL_NOTIFICATION_REASON_LOADED || context.is_null() {
+            return;
+        }
+        if let Some(&nt_set_event) = NT_SET_EVENT.get() {
+            // SAFETY: runs under the Windows loader lock. `context` is the process-lifetime event
+            // created in `start_thread_watcher`; `NtSetEvent` is a single syscall that acquires no
+            // user-mode locks and preserves the calling thread's last error.
+            unsafe {
+                nt_set_event(context, ptr::null_mut());
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_dll_load_event(
+        _instance: PTP_CALLBACK_INSTANCE,
+        context: *mut c_void,
+        wait: PTP_WAIT,
+        _result: u32,
+    ) {
+        let sd = THREAD_SD.load(Ordering::Acquire);
+        if !sd.is_null() {
+            let _ = sweep_threads(sd);
+            schedule_follow_up_sweeps();
+        }
+        // Re-arm for future DLL loads. Because `context` is an auto-reset event, any signal raised
+        // while `sweep_threads` ran stays pending and triggers one coalesced follow-up immediately.
+        // SAFETY: `wait` and `context` (the auto-reset event) live for the process lifetime.
+        unsafe {
+            SetThreadpoolWait(wait, context, ptr::null());
+        }
+    }
+
+    unsafe extern "system" fn on_sweep_timer(
+        _instance: PTP_CALLBACK_INSTANCE,
+        _context: *mut c_void,
+        _timer: PTP_TIMER,
+    ) {
+        let sd = THREAD_SD.load(Ordering::Acquire);
+        if !sd.is_null() {
+            let _ = sweep_threads(sd);
+        }
+        let next = SWEEP_STEP.fetch_add(1, Ordering::AcqRel);
+        if let Some(&delay_ms) = SWEEP_DELAYS_MS.get(next) {
+            arm_sweep_timer(delay_ms);
+        }
+    }
+
+    /// Watches DLL loads and schedules short follow-up thread sweeps so worker threads created
+    /// with `THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH` (notably Windows' parallel DLL loader pool,
+    /// `LdrpThreadPool`, whose `TppWorkerThread` workers skip `DLL_THREAD_ATTACH` and TLS
+    /// callbacks) also receive the protected DACL.
+    fn start_thread_watcher() {
+        THREAD_WATCHER.call_once(|| {
+            let Some(ntdll) = SystemDll::load("ntdll.dll") else {
+                return;
+            };
+            // SAFETY: signatures match ntdll's `LdrRegisterDllNotification` and `NtSetEvent`.
+            let (Some(register), Some(nt_set_event)) = (unsafe {
+                (
+                    ntdll.symbol::<LdrRegisterDllNotificationFn>(c"LdrRegisterDllNotification"),
+                    ntdll.symbol::<NtSetEventFn>(c"NtSetEvent"),
+                )
+            }) else {
+                return;
+            };
+            let _ = NT_SET_EVENT.set(nt_set_event);
+            // Auto-reset, initially non-signaled event kept for the process lifetime.
+            // SAFETY: plain CreateEventW call with null attributes and name.
+            let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+            if event.is_null() {
+                return;
+            }
+            // SAFETY: plain CreateThreadpoolTimer call; callback lives for the process lifetime.
+            let timer = unsafe {
+                CreateThreadpoolTimer(Some(on_sweep_timer), ptr::null_mut(), ptr::null())
+            };
+            if timer != 0 {
+                SWEEP_TIMER.store(timer, Ordering::Release);
+            }
+            // SAFETY: plain CreateThreadpoolWait call; `event` lives for the process lifetime.
+            let wait = unsafe { CreateThreadpoolWait(Some(on_dll_load_event), event, ptr::null()) };
+            if wait == 0 {
+                return;
+            }
+            // SAFETY: `wait` and `event` are valid process-lifetime handles.
+            unsafe {
+                SetThreadpoolWait(wait, event, ptr::null());
+            }
+            let mut cookie: *mut c_void = ptr::null_mut();
+            // SAFETY: `flags` is 0, `on_dll_load` and `event` live for the process lifetime, and
+            // `cookie` receives the registration token.
+            let _ = unsafe { register(0, on_dll_load, event, &raw mut cookie) };
+        });
+    }
+
+    /// Gives every thread of the process the protected thread DACL: the threads running now here,
+    /// normal later threads through [`THREAD_CALLBACK`], and `SKIP_THREAD_ATTACH` loader workers
+    /// through [`start_thread_watcher`].
+    fn protect_threads() -> bool {
+        if THREAD_SD.load(Ordering::Acquire).is_null() {
+            let Some(sd) = user_limited_descriptor(USER_THREAD_ACCESS) else {
+                return false;
+            };
+            if THREAD_SD
+                .compare_exchange(
+                    ptr::null_mut(),
+                    sd.as_ptr(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                // Published for the process lifetime; keep it allocated.
+                let _ = sd.into_raw();
+            }
+        }
+        let sd = THREAD_SD.load(Ordering::Acquire);
+        // The linker keeps only what code refers to; an observable volatile load keeps `.CRT$XLP`
+        // from being stripped under MSVC `/OPT:REF` + fat LTO (same pattern as Rust std).
+        // SAFETY: volatile read of an initialized static.
+        let _ = unsafe { ptr::from_ref(&THREAD_CALLBACK).read_volatile() };
+        start_thread_watcher();
+        // Threads that start normally protect themselves in `on_thread_event`; the sweep below
+        // covers threads that already existed, and follow-up sweeps catch any parallel-loader
+        // worker threads (`LdrpThreadPool`) still spawning asynchronously from startup.
+        let ok = sweep_threads(sd);
+        schedule_follow_up_sweeps();
+        ok
     }
 
     /// String form (S-1-5-21-...) of the SID the current process token runs as.
@@ -1001,10 +1154,11 @@ mod tests {
                     Err(INVALID_PARAMETER) => continue,
                     Err(e) => opened.push(format!("thread {tid}: query refused ({e})")),
                 }
-                // A thread the OS or graphics driver just spawned (e.g. a threadpool worker) can
-                // appear in the snapshot before Windows schedules it to run LdrInitializeThunk and
-                // our DLL_THREAD_ATTACH TLS callback. Wait briefly for that startup window to
-                // close, except for `later` which already ran user code to report its id.
+                // A thread the OS or graphics driver just spawned can appear in the snapshot
+                // before it runs `LdrInitializeThunk` (normal threads) or before the DLL-load /
+                // follow-up sweep catches a `SKIP_THREAD_ATTACH` parallel-loader worker thread
+                // (`LdrpThreadPool`). Wait briefly for that window to close, except for `later`
+                // which already ran user code to report its id.
                 for (name, access) in [
                     ("suspend", SUSPEND_RESUME),
                     ("get context", GET_CONTEXT),
