@@ -194,4 +194,69 @@ public sealed class VaultUiTests : AppSession
         Assert.False(preferBox.IsEnabled);
         Assert.Equal("Master password", preferBox.SelectedItem?.Name);
     }
+
+    [Fact]
+    public void New_folder_option_in_login_folder_dropdown() => Run(NewFolderInDropdownScenario);
+
+    private void NewFolderInDropdownScenario()
+    {
+        var vaultPath = CreateFixtureVault(Root);
+        var dataDir = Path.Combine(Root, "app-data");
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(dataDir, "settings.json"),
+            $$"""{ "RecentVaults": [ {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}} ], "LastVaultPath": {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}}, "AutoLockMinutes": 0, "ClipboardClearSeconds": 0 }""");
+
+        var window = Launch(dataDir);
+        var cf = Cf;
+
+        var secret = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock box");
+        secret.Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "the vault shell", 30);
+
+        // Open the new login editor.
+        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("NewButton")), "Login").AsMenuItem().Invoke();
+        var nameBox = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("NameBox")), "the name box");
+        var folderBox = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("FolderBox")), "the folder box").AsComboBox();
+        Assert.Equal("No folder", folderBox.SelectedItem?.Name);
+
+        // Pick "New folder…", then cancel: selection reverts to "No folder".
+        SelectNewFolderOption(folderBox);
+        var cancelButton = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("CloseButton")), "the New folder dialog Cancel button");
+        cancelButton.AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("CloseButton")) is null ? "ok" : null, "the New folder dialog to close");
+        Thread.Sleep(300); // ShowAsync finishes after the ContentDialog's close animation.
+        Wait(() => folderBox.SelectedItem?.Name == "No folder" ? "ok" : null, "folder selection to revert to No folder", 5);
+
+        // Pick "New folder…" again and create "Work": it is added and selected automatically.
+        SelectNewFolderOption(folderBox);
+        var folderNameInput = Wait(
+            () => window.FindFirstDescendant(cf.ByName("Name (use / to nest, e.g. Work/Servers)").And(cf.ByControlType(ControlType.Edit))),
+            "the New folder name input");
+        folderNameInput.Patterns.Value.Pattern.SetValue("Work");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("PrimaryButton")), "the New folder dialog Create button").AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("PrimaryButton")) is null ? "ok" : null, "the New folder dialog to close");
+        Wait(() => folderBox.SelectedItem?.Name == "Work" ? "ok" : null, "the newly created folder to be selected", 10);
+
+        // Save the new login and verify it lives in the new folder.
+        nameBox.Patterns.Value.Pattern.SetValue("Work account");
+        window.FindFirstDescendant(cf.ByName("Save").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+        var detailFolder = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("DetailFolder")), "the saved login's folder in the detail view", 10);
+        Assert.Equal("Work", detailFolder.Name);
+
+        // The new folder also appears in the navigation pane under Folders.
+        var foldersNav = Wait(() => window.FindFirstDescendant(cf.ByName("Folders").And(cf.ByControlType(ControlType.ListItem))), "the Folders group");
+        if (foldersNav.Patterns.ExpandCollapse.IsSupported && foldersNav.Patterns.ExpandCollapse.Pattern.ExpandCollapseState.Value == ExpandCollapseState.Collapsed)
+            foldersNav.Patterns.ExpandCollapse.Pattern.Expand();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Work").And(cf.ByControlType(ControlType.ListItem))), "the Work folder in the sidebar", 10);
+    }
+
+    private void SelectNewFolderOption(ComboBox folderBox)
+    {
+        folderBox.Expand();
+        var item = Wait(() => folderBox.Items.FirstOrDefault(i => i.Name == "New folder\u2026"), "the \"New folder…\" dropdown option");
+        item.Patterns.SelectionItem.Pattern.Select();
+        if (folderBox.Patterns.ExpandCollapse.IsSupported && folderBox.ExpandCollapseState == ExpandCollapseState.Expanded)
+            folderBox.Collapse();
+    }
 }

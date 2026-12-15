@@ -94,6 +94,15 @@ public sealed class PasskeyRow : RemovableRow
 /// <summary>Who owns a new item: the user's own vault (empty id) or an organization.</summary>
 public sealed record OwnerChoice(string Id, string Name);
 
+/// <summary>An entry in the editor's folder dropdown: no folder, an existing folder, or the action to create one.</summary>
+public sealed record FolderChoice(string Id, string Name, bool IsNewAction = false)
+{
+    public static readonly FolderChoice None = new("", "No folder");
+    public static readonly FolderChoice NewFolder = new("", "New folder\u2026", IsNewAction: true);
+
+    public override string ToString() => Name;
+}
+
 public sealed partial class CollectionChoice : ObservableObject
 {
     public CollectionChoice(Collection collection, bool selected)
@@ -140,8 +149,8 @@ public sealed partial class ItemEditViewModel : ObservableObject
             : DateTime.Now.AddYears(1);
         _expiryDay = new DateTimeOffset(expiry.Date);
         ExpiryTime = new TimeSpan(expiry.Hour, expiry.Minute, 0);
-        FolderChoices = [new Folder { Id = "", Name = "No folder" }, .. folders];
-        _selectedFolder = FolderChoices.FirstOrDefault(f => f.Id == original.FolderId) ?? FolderChoices[0];
+        FolderChoices = [FolderChoice.None, .. folders.Select(f => new FolderChoice(f.Id, f.Name)), FolderChoice.NewFolder];
+        _selectedFolder = FolderChoices.FirstOrDefault(f => !f.IsNewAction && f.Id == original.FolderId) ?? FolderChoices[0];
         foreach (var spec in ItemFields.For(Type))
             Fields.Add(new EditField(spec, ItemFields.Get(original, spec.Key)));
         if (original.Login is { } login)
@@ -200,7 +209,7 @@ public sealed partial class ItemEditViewModel : ObservableObject
     // another editor opens, a box can drop its selection as its list is swapped, and x:Bind writes
     // that "nothing" into the NEW editor (Save would then put the item in no folder).
     private OwnerChoice _selectedOwner;
-    private Folder _selectedFolder;
+    private FolderChoice _selectedFolder;
 
     public OwnerChoice SelectedOwner
     {
@@ -228,8 +237,8 @@ public sealed partial class ItemEditViewModel : ObservableObject
     public ItemType Type { get; }
     public string Heading => (IsNew ? "New " : "Edit ") + ItemTypes.Name(Type).ToLowerInvariant();
     public bool IsLogin => Type == ItemType.Login;
-    /// <summary>A concrete List: XAML ItemsSource cannot project compiler-synthesized collection types.</summary>
-    public List<Folder> FolderChoices { get; }
+    /// <summary>Folder choices: "No folder", the vault's folders, and "New folder…".</summary>
+    public ObservableCollection<FolderChoice> FolderChoices { get; }
     public ObservableCollection<EditField> Fields { get; } = [];
     public ObservableCollection<UriRow> Uris { get; } = [];
     public ObservableCollection<CustomFieldRow> CustomFields { get; } = [];
@@ -301,14 +310,61 @@ public sealed partial class ItemEditViewModel : ObservableObject
         return stored != 0 && stored / 60_000 == ms / 60_000 ? stored : ms;
     }
 
-    public Folder SelectedFolder
+    /// <summary>Set by the items view model when the user picks "New folder…" in the dropdown.</summary>
+    public Action? CreateFolderHandler { get; set; }
+
+    public FolderChoice SelectedFolder
     {
         get => _selectedFolder;
         set
         {
-            if (value is not null)
-                SetProperty(ref _selectedFolder, value);
+            if (value is null)
+                return;
+            if (value.IsNewAction)
+            {
+                CreateFolderHandler?.Invoke();
+                return;
+            }
+            SetProperty(ref _selectedFolder, value);
         }
+    }
+
+    /// <summary>Re-notifies the ComboBox after rejecting a non-folder choice such as "New folder…".</summary>
+    public void RestoreSelectedFolder() => OnPropertyChanged(nameof(SelectedFolder));
+
+    /// <summary>Adds a newly created folder in the core's alphabetical order and selects it.</summary>
+    public void SelectNewFolder(Folder folder)
+    {
+        ArgumentNullException.ThrowIfNull(folder);
+        var existing = FolderChoices.FirstOrDefault(f => !f.IsNewAction && f.Id == folder.Id);
+        if (existing is not null)
+        {
+            SelectedFolder = existing;
+            return;
+        }
+        var added = new FolderChoice(folder.Id, folder.Name);
+        var key = folder.Name.ToLowerInvariant();
+        // Index 0 is "No folder" and the last entry is "New folder…".
+        var at = 1;
+        while (at < FolderChoices.Count - 1 && string.CompareOrdinal(FolderChoices[at].Name.ToLowerInvariant(), key) <= 0)
+            at++;
+        FolderChoices.Insert(at, added);
+        SelectedFolder = added;
+    }
+
+    /// <summary>Keeps the dropdown in sync if folders change (sync, sidebar) while the editor is open.</summary>
+    public void UpdateFolders(IReadOnlyList<Folder> folders)
+    {
+        ArgumentNullException.ThrowIfNull(folders);
+        List<FolderChoice> desired = [FolderChoice.None, .. folders.Select(f => new FolderChoice(f.Id, f.Name)), FolderChoice.NewFolder];
+        if (FolderChoices.SequenceEqual(desired))
+            return;
+        var keepId = _selectedFolder.Id;
+        FolderChoices.Clear();
+        foreach (var choice in desired)
+            FolderChoices.Add(choice);
+        _selectedFolder = FolderChoices.FirstOrDefault(f => !f.IsNewAction && f.Id == keepId) ?? FolderChoices[0];
+        OnPropertyChanged(nameof(SelectedFolder));
     }
 
     [ObservableProperty]
@@ -355,7 +411,7 @@ public sealed partial class ItemEditViewModel : ObservableObject
         item.Favorite = Favorite;
         item.Reprompt = AskMasterPassword ? Reprompt.Password : Reprompt.None;
         item.ExpiryDate = BuildExpiry();
-        item.FolderId = SelectedFolder?.Id ?? "";
+        item.FolderId = SelectedFolder is { IsNewAction: false } folder ? folder.Id : "";
         foreach (var f in Fields)
             ItemFields.Set(item, f.Spec.Key, f.Value);
         if (item.Login is { } login)

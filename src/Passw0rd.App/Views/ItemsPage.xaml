@@ -5,7 +5,6 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:vm="using:Passw0rd.App.ViewModels"
     xmlns:views="using:Passw0rd.App.Views"
-    xmlns:proto="using:Passw0rd.Core.Protocol"
     xmlns:controls="using:Passw0rd.App.Controls"
     KeyboardAcceleratorPlacementMode="Hidden">
 
@@ -269,10 +268,13 @@
                             </Grid>
                             <StackPanel Grid.Column="1">
                                 <TextBlock Text="{x:Bind ViewModel.Detail.Name, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
-                                <TextBlock Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                                    <Run Text="{x:Bind ViewModel.Detail.TypeName, Mode=OneWay}" />
-                                    <Run Text="{x:Bind views:ItemsPage.FolderSuffix(ViewModel.Detail.FolderName), Mode=OneWay}" />
-                                </TextBlock>
+                                <controls:WrapPanel HorizontalSpacing="10" VerticalSpacing="2">
+                                    <TextBlock Text="{x:Bind ViewModel.Detail.TypeName, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" Spacing="4" Visibility="{x:Bind ViewModel.Detail.HasFolder, Mode=OneWay, FallbackValue=Collapsed}">
+                                        <FontIcon Glyph="&#xE8B7;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="DetailFolder" Text="{x:Bind ViewModel.Detail.FolderName, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </controls:WrapPanel>
                                 <TextBlock Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.Detail.Expired, Mode=OneWay, FallbackValue=Collapsed}" TextWrapping="Wrap">
                                     <Run Text="&#xE787;" FontFamily="{StaticResource SymbolThemeFontFamily}" />
                                     <Run Text="{x:Bind ViewModel.Detail.ExpiryLine, Mode=OneWay}" />
@@ -359,9 +361,19 @@
                                 <Run Text="Owned by" />
                                 <Run Text="{x:Bind ViewModel.Editor.OwnerName, Mode=OneWay}" FontWeight="SemiBold" />
                             </TextBlock>
-                            <ComboBox Header="Folder" ItemsSource="{x:Bind ViewModel.Editor.FolderChoices, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Editor.SelectedFolder, Mode=TwoWay}" HorizontalAlignment="Stretch">
+                            <ComboBox
+                                x:Name="FolderBox"
+                                Header="Folder"
+                                ItemsSource="{x:Bind ViewModel.Editor.FolderChoices, Mode=OneWay}"
+                                SelectedItem="{x:Bind ViewModel.Editor.SelectedFolder, Mode=TwoWay}"
+                                HorizontalAlignment="Stretch">
                                 <ComboBox.ItemTemplate>
-                                    <DataTemplate x:DataType="proto:Folder"><TextBlock Text="{x:Bind Name}" /></DataTemplate>
+                                    <DataTemplate x:DataType="vm:FolderChoice">
+                                        <StackPanel Orientation="Horizontal">
+                                            <FontIcon Glyph="&#xE710;" FontSize="12" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="{x:Bind IsNewAction}" />
+                                            <TextBlock Text="{x:Bind Name}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </DataTemplate>
                                 </ComboBox.ItemTemplate>
                             </ComboBox>
                             <ItemsRepeater ItemsSource="{x:Bind ViewModel.Editor.Fields, Mode=OneWay}" ItemTemplate="{StaticResource EditFieldSelector}">

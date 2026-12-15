@@ -238,8 +238,6 @@ public sealed partial class ItemsPage : Page
 
     public static double SizeFor(bool totp) => totp ? 22 : 14;
 
-    public static string FolderSuffix(string? folder) => string.IsNullOrEmpty(folder) ? "" : "  ·  " + folder;
-
     public static Visibility Not(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
 
     public static Visibility Is(bool value) => value ? Visibility.Visible : Visibility.Collapsed;

@@ -46,6 +46,7 @@ public sealed partial class ItemsViewModel : ObservableObject, IDisposable
     private (string Id, Func<Task> Action)? _whenLoaded;
     private Func<Task>? _undo;
     private int _statusVersion;
+    private bool _creatingFolder;
 
     public ItemsViewModel(ItemsQuery query)
     {
@@ -149,6 +150,7 @@ public sealed partial class ItemsViewModel : ObservableObject, IDisposable
             _ = PointOutExpiredAsync();
         if (Editor is { } editor)
         {
+            editor.UpdateFolders(_context.Folders);
             // A sync or a search while editing: keep the list on the item being edited.
             Selected = Items.FirstOrDefault(i => i.Id == editor.ItemId && editor.ItemId.Length > 0);
             return;
@@ -359,9 +361,43 @@ public sealed partial class ItemsViewModel : ObservableObject, IDisposable
     private ItemEditViewModel MakeEditor(Item item, bool isNew)
     {
         var editor = new ItemEditViewModel(item, _context, isNew);
+        // Let the ComboBox finish closing its dropdown before reverting its selection and opening the dialog.
+        editor.CreateFolderHandler = () => App.Window.DispatcherQueue.TryEnqueue(() => _ = CreateFolderAsync(editor));
         foreach (var f in editor.Fields.Where(f => f.CanGenerate))
             f.GenerateHandler = GeneratePasswordAsync;
         return editor;
+    }
+
+    private async Task CreateFolderAsync(ItemEditViewModel editor)
+    {
+        if (!ReferenceEquals(Editor, editor))
+            return;
+        editor.RestoreSelectedFolder();
+        if (_creatingFolder || Dialogs.IsOpen)
+            return;
+        _creatingFolder = true;
+        try
+        {
+            var name = await Dialogs.PromptAsync("New folder", "Name (use / to nest, e.g. Work/Servers)", "", "Create");
+            if (string.IsNullOrWhiteSpace(name) || !ReferenceEquals(Editor, editor))
+                return;
+            var saved = await App.Core.SaveFolderAsync(VaultId, new Folder { Name = name });
+            if (ReferenceEquals(Editor, editor))
+                editor.SelectNewFolder(saved);
+            App.Vaults.NotifyContentChanged(VaultId);
+        }
+        catch (CoreException ex)
+        {
+            await Dialogs.ErrorAsync("Couldn't create the folder", ex);
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            // Another dialog opened meanwhile (WinUI shows one at a time).
+        }
+        finally
+        {
+            _creatingFolder = false;
+        }
     }
 
     private static async Task GeneratePasswordAsync(EditField field)
