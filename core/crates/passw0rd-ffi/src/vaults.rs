@@ -315,6 +315,8 @@ impl Vaults {
             recycle_bin_disabled: v
                 .doc()
                 .is_ok_and(|d| !passw0rd_kdbx::map::recycle_bin_enabled(d)),
+            has_recovery_key: v.has_recovery_key(),
+            can_verify_password: v.can_verify_password(),
             ..VaultInfo::default()
         })
     }
@@ -432,5 +434,7 @@ pub(crate) fn account_info(a: &Account, pin: bool, hello: bool) -> VaultInfo {
         device_bound: false,
         device_binding_available: false,
         recycle_bin_disabled: false,
+        has_recovery_key: false,
+        can_verify_password: a.is_unlocked() && a.has_master_password(),
     }
 }

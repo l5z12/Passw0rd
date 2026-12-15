@@ -149,7 +149,7 @@ public sealed partial class CoreClient
         => (await Run(new Request { ListHardwareKeys = new() }, Response.ResultOneofCase.HardwareKeyList, ct).ConfigureAwait(false)).HardwareKeyList;
 
     /// <summary>KeePass databases: change the password, key file and/or YubiKey.</summary>
-    public async Task<VaultInfo> ChangeKeePassKeyAsync(string vaultId, SecureInputBuffer? newPassword, string? keyFilePath, bool removeKeyFile, HardwareKeyRef? hardwareKey, bool removeHardwareKey, CancellationToken ct = default)
+    public async Task<VaultInfo> ChangeKeePassKeyAsync(string vaultId, SecureInputBuffer? newPassword, string? keyFilePath, bool removeKeyFile, HardwareKeyRef? hardwareKey, bool removeHardwareKey, nint hwnd = 0, CancellationToken ct = default)
     {
         var change = new ChangeVaultPasswordRequest
         {
@@ -158,6 +158,7 @@ public sealed partial class CoreClient
             KeyFilePath = keyFilePath ?? "",
             RemoveKeyFile = removeKeyFile,
             RemoveHardwareKey = removeHardwareKey,
+            Hwnd = (ulong)hwnd,
         };
         if (newPassword is not null)
             change.NewPassword = newPassword.Ref;
@@ -205,8 +206,8 @@ public sealed partial class CoreClient
     /// <summary>Changes a local vault's master password. A .pw0vault file also gets a new vault key: the answer
     /// carries its new recovery key (empty if it had none), and PIN, Windows Hello and hardware-key unlock
     /// are off on this device.</summary>
-    public Task<PasswordChanged> ChangePasswordAsync(string vaultId, SecureInputBuffer newPassword, CancellationToken ct = default)
-        => PasswordChanged(new Request { ChangeVaultPassword = new() { VaultId = vaultId, NewPassword = newPassword.Ref } }, ct);
+    public Task<PasswordChanged> ChangePasswordAsync(string vaultId, SecureInputBuffer newPassword, nint hwnd = 0, CancellationToken ct = default)
+        => PasswordChanged(new Request { ChangeVaultPassword = new() { VaultId = vaultId, NewPassword = newPassword.Ref, Hwnd = (ulong)hwnd } }, ct);
 
     private async Task<PasswordChanged> PasswordChanged(Request request, CancellationToken ct)
         => (await Run(request, Response.ResultOneofCase.PasswordChanged, ct).ConfigureAwait(false)).PasswordChanged;
@@ -214,8 +215,11 @@ public sealed partial class CoreClient
     public Task VerifyPasswordAsync(string vaultId, SecureInputBuffer password, CancellationToken ct = default)
         => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, Password = password.Ref } }, ct);
 
-    public async Task<string> RegenerateRecoveryKeyAsync(string vaultId, CancellationToken ct = default)
-        => (await Run(new Request { RegenerateRecoveryKey = new() { VaultId = vaultId } }, Response.ResultOneofCase.RecoveryKey, ct).ConfigureAwait(false)).RecoveryKey.RecoveryKey_;
+    public Task VerifyRecoveryKeyAsync(string vaultId, SecureInputBuffer recoveryKey, CancellationToken ct = default)
+        => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, RecoveryKey = recoveryKey.Ref } }, ct);
+
+    public async Task<string> RegenerateRecoveryKeyAsync(string vaultId, nint hwnd = 0, CancellationToken ct = default)
+        => (await Run(new Request { RegenerateRecoveryKey = new() { VaultId = vaultId, Hwnd = (ulong)hwnd } }, Response.ResultOneofCase.RecoveryKey, ct).ConfigureAwait(false)).RecoveryKey.RecoveryKey_;
 
     public Task<VaultInfo> SetPinAsync(string vaultId, SecureInputBuffer pin, bool persist, CancellationToken ct = default)
         => Vault(new Request { SetPin = new() { VaultId = vaultId, Pin = pin.Ref, Persist = persist } }, ct);

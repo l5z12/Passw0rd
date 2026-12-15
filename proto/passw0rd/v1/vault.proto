@@ -65,6 +65,10 @@ message VaultInfo {
   string offline_error = 28;
   // KeePass databases whose recycle bin is turned off: deleting an item deletes it for good.
   bool recycle_bin_disabled = 29;
+  // .pw0vault files: whether the file has a recovery key slot.
+  bool has_recovery_key = 30;
+  // Whether VerifyPasswordRequest with a master password can check this unlocked session.
+  bool can_verify_password = 31;
 }
 
 // Ties a .pw0vault file to this PC (bound) or undoes it, after checking the master password.
@@ -226,6 +230,8 @@ message ChangeVaultPasswordRequest {
   // remove_hardware_key).
   HardwareKeyRef hardware_key = 6;
   bool remove_hardware_key = 7;
+  // Owner window for Windows Hello confirmation and hardware-key prompts.
+  uint64 hwnd = 8;
 }
 
 // Writes a new random KeePass key file (XML v2.0). Fails if the file exists.
@@ -271,12 +277,15 @@ message HelloStatusRequest {}
 message HelloStatus {
   bool available = 1;
   string detail = 2;
-  // Approvals (SSH, login requests, export, transfer, passkeys) ask Windows Hello to confirm.
+  // Approvals (SSH, login requests, export, transfer, conversion, passkeys, and local vault
+  // credential changes) ask Windows Hello to confirm.
   bool confirms_approvals = 3;
 }
 
 message RegenerateRecoveryKeyRequest {
   string vault_id = 1;
+  // Owner window for Windows Hello confirmation.
+  uint64 hwnd = 2;
 }
 
 // SECRET-BEARING.
@@ -308,10 +317,13 @@ message VaultChangedEvent {
   bool merged_external_changes = 2;
 }
 
-// Re-prompt for items marked "ask for master password": checks the password without changing state.
+// Checks the master password (or .pw0vault recovery key) of an unlocked vault without changing
+// state.
 message VerifyPasswordRequest {
   string vault_id = 1;
   SecureInputRef password = 2;
+  // .pw0vault files: verify the recovery key instead of the master password.
+  SecureInputRef recovery_key = 3;
 }
 
 // A vault's status changed without a request from the shell (background sync finished or failed,

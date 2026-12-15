@@ -12,9 +12,9 @@ use passw0rd_proto::v1::{
     ChangeVaultPasswordRequest, CloseVaultRequest, CreateLocalVaultRequest, DeleteItemRequest,
     ErrorCode, FieldKind, FieldRef, GenerateRequest, GeneratorHistoryRequest, GetItemRequest,
     GetTotpRequest, Item, ItemFilter, ListItemsRequest, ListVaultsRequest, LockVaultRequest, Login,
-    OpenLocalVaultRequest, PassphraseOptions, PasswordOptions, RevealFieldRequest, SaveItemRequest,
-    SecureInputRef, SetPinRequest, UnlockVaultRequest, generate_request, item_filter,
-    unlock_vault_request,
+    OpenLocalVaultRequest, PassphraseOptions, PasswordOptions, RegenerateRecoveryKeyRequest,
+    RevealFieldRequest, SaveItemRequest, SecureInputRef, SetPinRequest, UnlockVaultRequest,
+    VerifyPasswordRequest, generate_request, item_filter, unlock_vault_request,
 };
 
 fn input(id: u64) -> Option<SecureInputRef> {
@@ -244,6 +244,83 @@ fn vault_lifecycle_over_the_abi() {
     };
     assert_eq!(trash.items.len(), 1);
 
+    // Verify the recovery key without changing state (used when Hello isn't set up, or after
+    // recovering a forgotten master password).
+    let rk_in = typed(&created.recovery_key);
+    call(Op::VerifyPassword(VerifyPasswordRequest {
+        vault_id: vid.clone(),
+        recovery_key: input(rk_in),
+        ..Default::default()
+    }));
+    let bad_rk = typed("not-a-valid-recovery-key");
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            recovery_key: input(bad_rk),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    free_input(bad_rk);
+    // Passing both password and recovery key is rejected.
+    let pw_both = typed("a long enough master password");
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            password: input(pw_both),
+            recovery_key: input(rk_in),
+        })),
+        ErrorCode::InvalidArgument
+    );
+    free_input(pw_both);
+    free_input(rk_in);
+
+    // Regenerating the recovery key invalidates the previous one.
+    let R::RecoveryKey(regen) = call(Op::RegenerateRecoveryKey(RegenerateRecoveryKeyRequest {
+        vault_id: vid.clone(),
+        hwnd: 0,
+    })) else {
+        panic!()
+    };
+    assert_eq!(regen.recovery_key.len(), 64);
+    assert_ne!(regen.recovery_key, created.recovery_key);
+    let old_rk = typed(&created.recovery_key);
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            recovery_key: input(old_rk),
+            ..Default::default()
+        })),
+        ErrorCode::AuthenticationFailed
+    );
+    free_input(old_rk);
+
+    // Unlock with the recovery key, verify it, and change the master password (the forgotten-
+    // password recovery flow).
+    call(Op::LockVault(LockVaultRequest {
+        vault_id: vid.clone(),
+    }));
+    let current_rk = typed(&regen.recovery_key);
+    let R::Vault(recovered) = call(Op::UnlockVault(UnlockVaultRequest {
+        vault_id: vid.clone(),
+        method: Some(unlock_vault_request::Method::RecoveryKey(SecureInputRef {
+            id: current_rk,
+        })),
+        hwnd: 0,
+        ..Default::default()
+    })) else {
+        panic!()
+    };
+    assert!(recovered.unlocked);
+    assert!(recovered.has_recovery_key);
+    assert!(recovered.can_verify_password);
+    call(Op::VerifyPassword(VerifyPasswordRequest {
+        vault_id: vid.clone(),
+        recovery_key: input(current_rk),
+        ..Default::default()
+    }));
+    free_input(current_rk);
+
     // A new master password replaces the vault key: a new recovery key, and the PIN (which held
     // the old key) is off.
     let new_pw = typed("an entirely new password");
@@ -255,7 +332,7 @@ fn vault_lifecycle_over_the_abi() {
         panic!()
     };
     assert_eq!(changed.recovery_key.len(), 64);
-    assert_ne!(changed.recovery_key, created.recovery_key);
+    assert_ne!(changed.recovery_key, regen.recovery_key);
     assert!(!changed.vault.unwrap().pin_enabled);
     call(Op::LockVault(LockVaultRequest {
         vault_id: vid.clone(),

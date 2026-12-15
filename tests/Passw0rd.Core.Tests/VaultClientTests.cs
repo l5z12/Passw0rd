@@ -67,8 +67,22 @@ public sealed class VaultClientTests(CoreFixture fixture) : IDisposable
 
         var unlocked = await _core.UnlockWithPasswordAsync(id, password, 0, ct);
         Assert.True(unlocked.Unlocked);
+        Assert.True(unlocked.HasRecoveryKey);
+        Assert.True(unlocked.CanVerifyPassword);
         Assert.Equal(1u, unlocked.ItemCount);
         await _core.VerifyPasswordAsync(id, password, ct);
+        using var rk = Typed(created.RecoveryKey);
+        await _core.VerifyRecoveryKeyAsync(id, rk, ct);
+        var rotatedRk = await _core.RegenerateRecoveryKeyAsync(id, 0, ct);
+        Assert.NotEqual(created.RecoveryKey, rotatedRk);
+        using var newRk = Typed(rotatedRk);
+        await _core.VerifyRecoveryKeyAsync(id, newRk, ct);
+        ex = await Assert.ThrowsAsync<CoreException>(() => _core.VerifyRecoveryKeyAsync(id, rk, ct));
+        Assert.Equal(ErrorCode.AuthenticationFailed, ex.Code);
+        using var nextPassword = Typed("a fresh master password!");
+        var changed = await _core.ChangePasswordAsync(id, nextPassword, 0, ct);
+        Assert.NotEqual(rotatedRk, changed.RecoveryKey);
+        await _core.VerifyPasswordAsync(id, nextPassword, ct);
 
         var generated = await _core.GenerateAsync(new GenerateRequest
         {

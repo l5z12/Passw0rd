@@ -23,14 +23,23 @@
                 x:Name="Placeholder"
                 Margin="11,5,8,6"
                 VerticalAlignment="Center"
+                TextTrimming="CharacterEllipsis"
                 Foreground="{ThemeResource TextControlPlaceholderForeground}" />
-            <TextBlock
-                x:Name="Bullets"
+            <ScrollViewer
+                x:Name="BulletsScroll"
                 Margin="11,5,8,6"
                 VerticalAlignment="Center"
-                CharacterSpacing="80"
-                TextTrimming="None"
-                TextWrapping="NoWrap" />
+                HorizontalScrollBarVisibility="Hidden"
+                HorizontalScrollMode="Disabled"
+                VerticalScrollBarVisibility="Disabled"
+                VerticalScrollMode="Disabled"
+                IsTabStop="False">
+                <TextBlock
+                    x:Name="Bullets"
+                    CharacterSpacing="80"
+                    TextTrimming="None"
+                    TextWrapping="NoWrap" />
+            </ScrollViewer>
             <FontIcon
                 x:Name="CapsLockIcon"
                 Grid.Column="1"

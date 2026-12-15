@@ -51,7 +51,10 @@
                 <StackPanel x:Name="AccountSecurityPanel" Spacing="6">
                     <toolkit:SettingsCard Header="Master password" Description="Changing it logs out every session of the account.">
                         <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
-                        <Button Content="Change…" Click="OnChangeAccountPassword" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="VerifyAccountPasswordButton" Content="Verify…" Click="OnVerifyPassword" />
+                            <Button Content="Change…" Click="OnChangeAccountPassword" />
+                        </StackPanel>
                     </toolkit:SettingsCard>
                     <toolkit:SettingsCard Header="Encryption key settings">
                         <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE713;" /></toolkit:SettingsCard.HeaderIcon>
@@ -114,7 +117,10 @@
             </toolkit:SettingsExpander>
             <toolkit:SettingsCard x:Name="PasswordRow" Header="Master password" Description="Protects the vault file everywhere it is copied.">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
-                <Button Content="Change…" Click="OnChangePassword" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="VerifyPasswordButton" Content="Verify…" Click="OnVerifyPassword" />
+                    <Button Content="Change…" Click="OnChangePassword" />
+                </StackPanel>
             </toolkit:SettingsCard>
             <toolkit:SettingsCard x:Name="KeePassKeyRow" Header="Key file and YubiKey" Visibility="Collapsed">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8E5;" /></toolkit:SettingsCard.HeaderIcon>
@@ -149,7 +155,10 @@
             </toolkit:SettingsCard>
             <toolkit:SettingsCard x:Name="RecoveryRow" Header="Recovery key" Description="Creating a new one makes the old key stop working.">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE777;" /></toolkit:SettingsCard.HeaderIcon>
-                <Button Content="Create new…" Click="OnNewRecoveryKey" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="VerifyRecoveryKeyButton" Content="Verify…" Click="OnVerifyRecoveryKey" />
+                    <Button Content="Create new…" Click="OnNewRecoveryKey" />
+                </StackPanel>
             </toolkit:SettingsCard>
 
             <TextBlock Text="Unlock on this device" Style="{StaticResource SectionHeaderStyle}" />

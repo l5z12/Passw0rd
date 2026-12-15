@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Passw0rd.App.Controls;
 using Passw0rd.Core;
+using Passw0rd.Core.Protocol;
 
 namespace Passw0rd.App.Services;
 
@@ -11,6 +12,14 @@ internal static class SecureDialogs
     /// <summary>Minimum master-password length for new vaults (Bitwarden's current minimum).</summary>
     public const int MasterPasswordMinLength = 12;
 
+    /// <summary>
+    /// Content width for dialogs that accept a recovery key: fits all 48 displayed bullets within
+    /// WinUI's default ContentDialog width (548 px outer / 500 px inner) so typing never resizes it.
+    /// </summary>
+    public const double RecoveryKeyDialogWidth = 488;
+
+    private const double DefaultDialogWidth = 380;
+
     public sealed record NewSecretOptions(
         string Title,
         string Label,
@@ -19,7 +28,8 @@ internal static class SecureDialogs
         string Confirm = "Save",
         string? CheckBoxText = null,
         bool CheckBoxDefault = false,
-        UIElement? Extra = null);
+        UIElement? Extra = null,
+        UIElement? Footer = null);
 
     /// <summary>
     /// Asks for a new secret twice. <paramref name="action"/> runs while the dialog is still open
@@ -40,6 +50,8 @@ internal static class SecureDialogs
         panel.Children.Add(second);
         if (check is not null)
             panel.Children.Add(check);
+        if (o.Footer is not null)
+            panel.Children.Add(o.Footer);
         panel.Children.Add(progress);
         panel.Children.Add(error);
 
@@ -84,12 +96,12 @@ internal static class SecureDialogs
     }
 
     /// <summary>Asks for an existing secret and runs <paramref name="action"/> with it.</summary>
-    public static async Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, Task> action, string confirm = "Continue")
+    public static async Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, Task> action, string confirm = "Continue", string? placeholder = null, double width = DefaultDialogWidth)
     {
-        var input = new SecureInputBox { Header = label };
+        var input = new SecureInputBox { Header = label, PlaceholderText = placeholder };
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
         var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
-        var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
+        var panel = new StackPanel { Spacing = 12, Width = width };
         panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(input);
         panel.Children.Add(progress);
@@ -122,6 +134,172 @@ internal static class SecureDialogs
             finally
             {
                 progress.Visibility = Visibility.Collapsed;
+                deferral.Complete();
+            }
+        };
+        return await Dialogs.ShowAsync(dialog) == ContentDialogResult.Primary;
+    }
+
+    /// <summary>
+    /// Lets the user check an existing secret (master password or recovery key) against the
+    /// unlocked vault and shows the result inline without changing any state.
+    /// </summary>
+    public static async Task CheckAsync(
+        string title,
+        string message,
+        string label,
+        string successMessage,
+        Func<SecureInputBuffer, Task> action,
+        string? placeholder = null,
+        double width = DefaultDialogWidth)
+    {
+        var input = new SecureInputBox { Header = label, PlaceholderText = placeholder };
+        var status = new InfoBar { IsClosable = false };
+        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
+        var panel = new StackPanel { Spacing = 12, Width = width };
+        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(input);
+        panel.Children.Add(progress);
+        panel.Children.Add(status);
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = "Verify",
+            CloseButtonText = "Close",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        input.Loaded += (_, _) => input.Focus(FocusState.Programmatic);
+        input.LengthChanged += (_, _) =>
+        {
+            if (input.Length > 0 && status.IsOpen && status.Severity == InfoBarSeverity.Success)
+            {
+                status.IsOpen = false;
+                dialog.DefaultButton = ContentDialogButton.Primary;
+            }
+        };
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            var deferral = args.GetDeferral();
+            try
+            {
+                status.IsOpen = false;
+                progress.Visibility = Visibility.Visible;
+                dialog.IsPrimaryButtonEnabled = false;
+                await action(input.Buffer);
+                input.Clear();
+                status.Severity = InfoBarSeverity.Success;
+                status.Message = successMessage;
+                status.IsOpen = true;
+                dialog.DefaultButton = ContentDialogButton.Close;
+            }
+            catch (CoreException ex)
+            {
+                status.Severity = InfoBarSeverity.Error;
+                status.Message = Dialogs.Describe(ex);
+                status.IsOpen = true;
+                input.Clear();
+                input.Focus(FocusState.Programmatic);
+            }
+            finally
+            {
+                progress.Visibility = Visibility.Collapsed;
+                dialog.IsPrimaryButtonEnabled = true;
+                deferral.Complete();
+            }
+        };
+        await Dialogs.ShowAsync(dialog);
+    }
+
+    /// <summary>
+    /// Fallback verification for local vault credential changes when Windows Hello isn't set up:
+    /// accepts the current master password and/or the recovery key (whichever the vault supports),
+    /// and skips prompting when the database has neither (e.g. a key-file-only KeePass database).
+    /// </summary>
+    public static async Task<bool> VerifyLocalCredentialAsync(string title, VaultInfo vault)
+    {
+        var canPassword = vault.CanVerifyPassword;
+        var canRecovery = vault.HasRecoveryKey;
+        if (!canPassword && !canRecovery)
+            return true;
+        if (canPassword && !canRecovery)
+            return await VerifyAsync(
+                title,
+                "First, enter your current master password.",
+                "Current master password",
+                buffer => App.Core.VerifyPasswordAsync(vault.Id, buffer));
+        if (!canPassword && canRecovery)
+            return await VerifyAsync(
+                title,
+                "First, enter your recovery key.",
+                "Recovery key",
+                buffer => App.Core.VerifyRecoveryKeyAsync(vault.Id, buffer),
+                placeholder: "ABCD-EFGH-…",
+                width: RecoveryKeyDialogWidth);
+
+        var usingRecovery = false;
+        var input = new SecureInputBox { Header = "Current master password" };
+        var toggle = new HyperlinkButton
+        {
+            Content = "Use recovery key instead",
+            Padding = new Thickness(0),
+        };
+        var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
+        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
+        var panel = new StackPanel { Spacing = 12, Width = RecoveryKeyDialogWidth };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "First, enter your current master password or recovery key.",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(input);
+        panel.Children.Add(toggle);
+        panel.Children.Add(progress);
+        panel.Children.Add(error);
+        toggle.Click += (_, _) =>
+        {
+            usingRecovery = !usingRecovery;
+            input.Header = usingRecovery ? "Recovery key" : "Current master password";
+            input.PlaceholderText = usingRecovery ? "ABCD-EFGH-…" : null;
+            toggle.Content = usingRecovery ? "Use current master password instead" : "Use recovery key instead";
+            error.IsOpen = false;
+            input.Clear();
+            input.Focus(FocusState.Programmatic);
+        };
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = "Continue",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        input.Loaded += (_, _) => input.Focus(FocusState.Programmatic);
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                error.IsOpen = false;
+                progress.Visibility = Visibility.Visible;
+                dialog.IsPrimaryButtonEnabled = false;
+                if (usingRecovery)
+                    await App.Core.VerifyRecoveryKeyAsync(vault.Id, input.Buffer);
+                else
+                    await App.Core.VerifyPasswordAsync(vault.Id, input.Buffer);
+            }
+            catch (CoreException ex)
+            {
+                error.Message = Dialogs.Describe(ex);
+                error.IsOpen = true;
+                input.Clear();
+                args.Cancel = true;
+            }
+            finally
+            {
+                progress.Visibility = Visibility.Collapsed;
+                dialog.IsPrimaryButtonEnabled = true;
                 deferral.Complete();
             }
         };

@@ -481,6 +481,52 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
                 .transpose()
                 .map_err(VaultError::from)?
                 .map(passw0rd_crypto::Zeroizing::new);
+            let prompt = {
+                let v = state.vaults();
+                let vault = v.get(&r.vault_id)?;
+                let _ = vault.doc()?;
+                let prompt_name = crate::convert::sanitize_prompt_text(&vault.name(), "this vault");
+                match vault {
+                    LocalFile::Kdbx(k) => {
+                        use passw0rd_kdbx::key::KeyFileChange;
+                        let kf = match (&key_file, r.remove_key_file) {
+                            (Some(data), _) => KeyFileChange::Set(data),
+                            (None, true) => KeyFileChange::Remove,
+                            (None, false) => KeyFileChange::Keep,
+                        };
+                        let hw_after = match (&r.hardware_key, r.remove_hardware_key) {
+                            (Some(_), _) => Some(true),
+                            (None, true) => Some(false),
+                            (None, false) => None,
+                        };
+                        k.check_credential_change(
+                            password.as_ref().map(|p| p.as_bytes()),
+                            kf,
+                            hw_after,
+                        )?;
+                        if r.keep_password {
+                            format!("Change the key file or security key for {prompt_name}?")
+                        } else {
+                            format!("Change the master password for {prompt_name}?")
+                        }
+                    }
+                    LocalFile::Pw0(_) => {
+                        if key_file.is_some() || r.hardware_key.is_some() || r.keep_password {
+                            return Err(invalid(
+                                "key files and YubiKeys are for KeePass databases",
+                            ));
+                        }
+                        if password.as_ref().is_none_or(|p| p.is_empty()) {
+                            return Err(invalid("enter a master password"));
+                        }
+                        format!("Change the master password for {prompt_name}?")
+                    }
+                }
+            };
+            // Changing a vault's password or key file locks out old keys (or rekeys the vault):
+            // like export and conversion, require Windows Hello when Hello is set up.
+            state.confirm_with_hello(r.hwnd, &prompt)?;
+
             let mut v = state.vaults();
             let mut recovery_key = None;
             match v.get_mut(&r.vault_id)? {
@@ -498,16 +544,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
                         (None, false) => HardwareChange::Keep,
                     };
                     k.change_credentials(password.as_ref().map(|p| p.as_bytes()), kf, hw)?;
+                    // The composite key changed: PIN, Windows Hello and hardware-key unlock held
+                    // the old one.
+                    let _ = v.unlock.forget(&r.vault_id);
                 }
                 other => {
-                    if key_file.is_some() || r.hardware_key.is_some() || r.keep_password {
-                        return Err(invalid("key files and YubiKeys are for KeePass databases"));
-                    }
                     let password = password.unwrap_or_default();
-                    if password.is_empty() {
-                        return Err(invalid("enter a master password"));
-                    }
-                    recovery_key = other.change_password(password.as_bytes(), 0)?;
+                    recovery_key = other.change_password(password.as_bytes(), r.hwnd)?;
                     // The vault key changed: PIN, Windows Hello and hardware-key unlock on this
                     // device held the old one.
                     let _ = v.unlock.forget(&r.vault_id);
@@ -522,6 +565,22 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             if account(state, &r.vault_id).is_some() {
                 return Err(unsupported_for_accounts("a recovery key"));
             }
+            let prompt_name = {
+                let v = state.vaults();
+                let vault = v.get(&r.vault_id)?;
+                if matches!(vault, LocalFile::Kdbx(_)) {
+                    return Err(VaultError::Unsupported(
+                        "recovery keys (KeePass databases have none)",
+                    )
+                    .into());
+                }
+                let _ = vault.doc()?;
+                crate::convert::sanitize_prompt_text(&vault.name(), "this vault")
+            };
+            state.confirm_with_hello(
+                r.hwnd,
+                &format!("Create a new recovery key for {prompt_name}?"),
+            )?;
             let key = state
                 .vaults()
                 .get_mut(&r.vault_id)?
@@ -578,6 +637,20 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::VerifyPassword(r) => {
+            if r.recovery_key.is_some() {
+                if r.password.is_some() {
+                    return Err(invalid("provide either a password or a recovery key"));
+                }
+                if account(state, &r.vault_id).is_some() {
+                    return Err(unsupported_for_accounts("a recovery key"));
+                }
+                let recovery_key = secure_text(r.recovery_key.as_ref())?;
+                state
+                    .vaults()
+                    .get(&r.vault_id)?
+                    .verify_recovery_key(&recovery_key)?;
+                return Ok(ok());
+            }
             let password = secure_text(r.password.as_ref())?;
             if let Some(a) = account(state, &r.vault_id) {
                 bw::verify_password(&a, password.as_bytes())?;

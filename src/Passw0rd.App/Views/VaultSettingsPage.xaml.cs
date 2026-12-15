@@ -77,7 +77,10 @@ public sealed partial class VaultSettingsPage : Page
         if (!account)
             ShowLockedName();
         var keePass = Vault.Kind == VaultKind.Kdbx;
+        VerifyAccountPasswordButton.Visibility = account && Vault.CanVerifyPassword ? Visibility.Visible : Visibility.Collapsed;
+        VerifyPasswordButton.Visibility = !account && Vault.CanVerifyPassword ? Visibility.Visible : Visibility.Collapsed;
         RecoveryRow.Visibility = account || keePass ? Visibility.Collapsed : Visibility.Visible;
+        VerifyRecoveryKeyButton.Visibility = !account && !keePass && Vault.HasRecoveryKey ? Visibility.Visible : Visibility.Collapsed;
         KeePassKeyRow.Visibility = KeePassEncryptionRow.Visibility = keePass ? Visibility.Visible : Visibility.Collapsed;
         if (keePass)
         {
@@ -421,22 +424,52 @@ public sealed partial class VaultSettingsPage : Page
         ShowVault();
     }
 
+    private async void OnVerifyPassword(object sender, RoutedEventArgs e)
+    {
+        var vault = Vault;
+        await SecureDialogs.CheckAsync(
+            "Verify master password",
+            "Enter your master password to make sure it matches this vault.",
+            "Master password",
+            "Master password verified.",
+            buffer => App.Core.VerifyPasswordAsync(vault.Id, buffer));
+    }
+
+    private async void OnVerifyRecoveryKey(object sender, RoutedEventArgs e)
+    {
+        var vault = Vault;
+        await SecureDialogs.CheckAsync(
+            "Verify recovery key",
+            "Enter your recovery key to make sure it matches this vault.",
+            "Recovery key",
+            "Recovery key verified.",
+            buffer => App.Core.VerifyRecoveryKeyAsync(vault.Id, buffer),
+            placeholder: "ABCD-EFGH-…",
+            width: SecureDialogs.RecoveryKeyDialogWidth);
+    }
+
     private async void OnChangePassword(object sender, RoutedEventArgs e)
     {
-        PasswordChanged? changed = null;
-        if (!await SecureDialogs.VerifyAsync("Change master password", "First, enter your current master password.", "Current master password",
-                buffer => App.Core.VerifyPasswordAsync(Vault.Id, buffer)))
+        var vault = Vault;
+        var confirmsWithHello = await HelloConfirmsApprovalsAsync();
+        if (!confirmsWithHello
+            && !await SecureDialogs.VerifyLocalCredentialAsync("Change master password", vault))
             return;
+        var explanation = vault.Kind == VaultKind.Kdbx
+            ? "Windows Hello, PIN and hardware-key unlock turn off on this PC. Any key file or YubiKey set for this database stays in place."
+            : "The vault also gets a new key, so older copies and backups that the old password opens show nothing saved from now on. "
+                + "Windows Hello, PIN and hardware-key unlock turn off on this PC, and you get a new recovery key. "
+                + "Other devices need the new password, and must open the vault again.";
+        PasswordChanged? changed = null;
         await SecureDialogs.NewSecretAsync(
             new SecureDialogs.NewSecretOptions(
                 "Change master password",
                 "New master password",
                 SecureDialogs.MasterPasswordMinLength,
-                "The vault also gets a new key, so older copies and backups that the old password opens show nothing saved from now on. "
-                    + "Windows Hello, PIN and hardware-key unlock turn off on this PC, and you get a new recovery key. "
-                    + "Other devices need the new password, and must open the vault again.",
-                Confirm: "Change"),
-            async (buffer, _) => changed = await App.Core.ChangePasswordAsync(Vault.Id, buffer));
+                explanation,
+                Confirm: "Change",
+                Footer: await Dialogs.HelloNoteAsync("Change")),
+            async (buffer, _) => changed = await App.Core.ChangePasswordAsync(vault.Id, buffer, App.Window.Hwnd));
         if (changed is null)
             return;
         Publish(changed.Vault);
@@ -477,15 +510,51 @@ public sealed partial class VaultSettingsPage : Page
 
     private async void OnNewRecoveryKey(object sender, RoutedEventArgs e)
     {
-        if (!await Dialogs.ConfirmAsync("Create a new recovery key?", "Your current recovery key will stop working.", "Create"))
+        var vault = Vault;
+        var confirmsWithHello = await HelloConfirmsApprovalsAsync();
+        if (!confirmsWithHello
+            && !await SecureDialogs.VerifyLocalCredentialAsync("Create a new recovery key", vault))
+            return;
+        var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Your current recovery key will stop working.",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(await Dialogs.HelloNoteAsync("Create"));
+        var dialog = new ContentDialog
+        {
+            Title = "Create a new recovery key?",
+            Content = panel,
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        if (await Dialogs.ShowAsync(dialog) != ContentDialogResult.Primary)
             return;
         try
         {
-            await SecureDialogs.ShowRecoveryKeyAsync(await App.Core.RegenerateRecoveryKeyAsync(Vault.Id));
+            await SecureDialogs.ShowRecoveryKeyAsync(await App.Core.RegenerateRecoveryKeyAsync(vault.Id, App.Window.Hwnd));
+        }
+        catch (CoreException ex) when (ex.Code == ErrorCode.Cancelled)
+        {
+            // User dismissed Windows Hello.
         }
         catch (CoreException ex)
         {
             await Dialogs.ErrorAsync("Couldn't create a recovery key", ex);
+        }
+    }
+
+    private static async Task<bool> HelloConfirmsApprovalsAsync()
+    {
+        try
+        {
+            return (await App.Core.GetHelloStatusAsync()).ConfirmsApprovals;
+        }
+        catch (CoreException)
+        {
+            return false;
         }
     }
 

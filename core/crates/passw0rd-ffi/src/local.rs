@@ -103,6 +103,17 @@ impl LocalFile {
         matches!(self, Self::Pw0(v) if v.is_device_bound())
     }
 
+    pub(crate) fn has_recovery_key(&self) -> bool {
+        matches!(self, Self::Pw0(v) if v.has_recovery_key())
+    }
+
+    pub(crate) fn can_verify_password(&self) -> bool {
+        match self {
+            Self::Pw0(v) => v.can_verify_password(),
+            Self::Kdbx(v) => v.can_verify_password(),
+        }
+    }
+
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::Pw0(v) => v.id(),
@@ -212,6 +223,15 @@ impl LocalFile {
         match self {
             Self::Pw0(v) => v.verify_password(password),
             Self::Kdbx(v) => v.verify_password(password),
+        }
+    }
+
+    pub(crate) fn verify_recovery_key(&self, recovery_key: &str) -> Result<()> {
+        match self {
+            Self::Pw0(v) => v.verify_recovery_key(recovery_key),
+            Self::Kdbx(_) => Err(VaultError::Unsupported(
+                "recovery keys (KeePass databases have none)",
+            )),
         }
     }
 

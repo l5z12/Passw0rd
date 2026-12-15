@@ -251,6 +251,22 @@ impl LocalVault {
         !self.header.has_slot(SlotKind::Password) && !self.hardware_slots().is_empty()
     }
 
+    /// Whether the file has a recovery key slot.
+    #[must_use]
+    pub fn has_recovery_key(&self) -> bool {
+        self.header.has_slot(SlotKind::Recovery)
+    }
+
+    /// Whether [`Self::verify_password`] can check the master password in this session.
+    #[must_use]
+    pub fn can_verify_password(&self) -> bool {
+        self.unlocked.as_ref().is_some_and(|u| {
+            u.password_check.is_some()
+                || self.header.has_slot(SlotKind::Password)
+                || self.is_device_bound()
+        })
+    }
+
     /// Checks the master password of an unlocked vault (item re-prompt) without changing state.
     pub fn verify_password(&self, password: &[u8]) -> Result<()> {
         let u = self.unlocked()?;
@@ -275,6 +291,20 @@ impl LocalVault {
                 "unlock with the master password and security key first".into(),
             ));
         };
+        let same = vk.expose(|a| u.vault_key.expose(|b| passw0rd_crypto::ct_eq(a, b)));
+        if same {
+            Ok(())
+        } else {
+            Err(VaultError::Authentication)
+        }
+    }
+
+    /// Checks the recovery key of an unlocked vault without changing state.
+    pub fn verify_recovery_key(&self, recovery_key: &str) -> Result<()> {
+        let u = self.unlocked()?;
+        let rk = recovery::decode(recovery_key)?;
+        let kek = format::recovery_kek(&self.header, &rk)?;
+        let vk = format::unwrap_slots(&self.header, &kek, SlotKind::Recovery)?;
         let same = vk.expose(|a| u.vault_key.expose(|b| passw0rd_crypto::ct_eq(a, b)));
         if same {
             Ok(())

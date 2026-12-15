@@ -55,7 +55,7 @@ fn is_prompt_unsafe(c: char) -> bool {
 
 /// Keeps untrusted vault and file names single-line and free of control or bidi-override
 /// characters before interpolating them into the Windows Hello confirmation message.
-fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if is_prompt_unsafe(c) { ' ' } else { c })

@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Passw0rd.Core;
+using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
 
@@ -148,6 +149,21 @@ public sealed partial class SecureInputBox : UserControl
         Bullets.Text = new string('●', Math.Min(length, 48));
         Placeholder.Text = PlaceholderText ?? "";
         Placeholder.Visibility = length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (length > 0)
+            DispatcherQueue?.TryEnqueue(() => BulletsScroll.ChangeView(BulletsScroll.ScrollableWidth, null, null, disableAnimation: true));
+    }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        var desired = base.MeasureOverride(availableSize);
+        // Never widen a dialog or parent layout as bullets are typed (like PasswordBox):
+        // width comes from the parent container or explicit Width/MinWidth.
+        var headerWidth = HeaderText.Visibility == Visibility.Visible ? HeaderText.DesiredSize.Width : 0;
+        var stableWidth = Math.Max(MinWidth, Math.Max(64, headerWidth));
+        var width = double.IsNaN(Width)
+            ? Math.Min(availableSize.Width, stableWidth)
+            : Math.Min(availableSize.Width, Width);
+        return new Size(width, desired.Height);
     }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new SecureInputAutomationPeer(this);
