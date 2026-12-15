@@ -26,7 +26,7 @@
             The title bar, laid out here rather than with WinUI's TitleBar control: that control keeps
             a 48 px drag strip before the caption buttons, sizes the caption gap from physical pixels
             (too wide above 100 % scaling) and centres its content between its sides, not on the
-            window. Left: menu button, icon, title. Centre (on the window): search. Right, against
+            window. Left: back and menu buttons, icon, title. Centre (on the window): search. Right, against
             the caption buttons: the vault menu and Lock. Interactive parts are passthrough regions
             (set in code); the rest drags the window.
         -->
@@ -38,6 +38,30 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel x:Name="TitleLeft" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Left" Margin="2,0,0,0" SizeChanged="OnTitleBarSizeChanged">
+                <Button
+                    x:Name="BackButton"
+                    Style="{ThemeResource TitleBarBackButtonStyle}"
+                    IsEnabled="False"
+                    Click="OnBackRequested"
+                    ToolTipService.ToolTip="Back (Alt+Left)"
+                    AutomationProperties.Name="Back">
+                    <Button.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.ThemeDictionaries>
+                                <!-- WinUI's TitleBarBackButtonStyle sets Disabled background to ControlFillColorDisabledBrush (a gray box). -->
+                                <ResourceDictionary x:Key="Default">
+                                    <SolidColorBrush x:Key="TitleBarBackButtonBackgroundDisabled" Color="Transparent" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Light">
+                                    <SolidColorBrush x:Key="TitleBarBackButtonBackgroundDisabled" Color="Transparent" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="HighContrast">
+                                    <SolidColorBrush x:Key="TitleBarBackButtonBackgroundDisabled" Color="{ThemeResource SystemColorButtonFaceColor}" />
+                                </ResourceDictionary>
+                            </ResourceDictionary.ThemeDictionaries>
+                        </ResourceDictionary>
+                    </Button.Resources>
+                </Button>
                 <Button
                     x:Name="PaneButton"
                     Style="{ThemeResource TitleBarPaneToggleButtonStyle}"

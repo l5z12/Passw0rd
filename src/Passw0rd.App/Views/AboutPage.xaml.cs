@@ -1,6 +1,5 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 using Passw0rd.App.Services;
 using Passw0rd.App.ViewModels;
@@ -15,8 +14,6 @@ public sealed partial class AboutPage : Page
     public AboutPage()
     {
         InitializeComponent();
-        // The back stack is read once loaded: the shell clears it after a menu navigation.
-        Loaded += (_, _) => BackButton.Visibility = Frame?.CanGoBack == true ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public AboutViewModel ViewModel { get; } = new();
@@ -25,12 +22,6 @@ public sealed partial class AboutPage : Page
     {
         base.OnNavigatedTo(e);
         ViewModel.RefreshCommand.Execute(null);
-    }
-
-    private void OnBack(object sender, RoutedEventArgs e)
-    {
-        if (Frame.CanGoBack)
-            Frame.GoBack(new SuppressNavigationTransitionInfo());
     }
 
     private async void OnOpenLicense(object sender, RoutedEventArgs e) =>

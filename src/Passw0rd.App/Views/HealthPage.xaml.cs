@@ -505,7 +505,7 @@ public sealed partial class HealthPage : Page
 
     private void OnRowClick(object sender, ItemClickEventArgs e)
     {
-        // Back (the button above the item list, Alt+Left, or Health in the menu) returns here.
+        // Back (the title bar button, Alt+Left, or Health in the menu) returns here.
         if (e.ClickedItem is HealthRow row)
             Frame.Navigate(typeof(ItemsPage), new ItemsQuery("All items", new ItemFilter(), row.Id), new SuppressNavigationTransitionInfo());
     }

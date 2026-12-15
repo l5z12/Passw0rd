@@ -1,9 +1,7 @@
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 using Passw0rd.App.Models;
 using Passw0rd.App.ViewModels;
@@ -27,7 +25,6 @@ public sealed partial class ItemsPage : Page
         ListSplitter.Attach("items", defaultLength: 332, minimum: 240,
             () => Panes.ActualWidth > 0 ? Panes.ActualWidth - 32 - MinDetailWidth : double.MaxValue,
             Panes, width => ListColumn.Width = new GridLength(width));
-        Loaded += (_, _) => UpdateBackButton();
     }
 
     public ItemsViewModel ViewModel { get; private set; } = null!;
@@ -57,23 +54,6 @@ public sealed partial class ItemsPage : Page
     {
         base.OnNavigatedFrom(e);
         ViewModel.Dispose();
-    }
-
-    // ---- back (opened from another page, e.g. a Health result) ----
-
-    private void UpdateBackButton()
-    {
-        var previous = Frame?.BackStack.LastOrDefault();
-        BackButton.Visibility = previous is null ? Visibility.Collapsed : Visibility.Visible;
-        var label = previous?.SourcePageType == typeof(HealthPage) ? "Back to Health" : "Back";
-        ToolTipService.SetToolTip(BackButton, label + " (Alt+Left)");
-        AutomationProperties.SetName(BackButton, label);
-    }
-
-    private async void OnBack(object sender, RoutedEventArgs e)
-    {
-        if (Frame.CanGoBack && await ViewModel.ConfirmDiscardAsync() && Frame.CanGoBack)
-            Frame.GoBack(new SuppressNavigationTransitionInfo());
     }
 
     private async void OnInsertReference(object sender, RoutedEventArgs e)
