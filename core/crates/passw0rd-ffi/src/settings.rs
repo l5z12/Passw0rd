@@ -10,10 +10,41 @@ use passw0rd_proto::v1::{
 };
 use passw0rd_win::hello;
 
-use crate::core::State;
+use crate::core::{SecureDesktopPolicy, State};
 use crate::dispatch::{Failure, fail};
 
 const PREFIX: &[u8] = b"passw0rd-settings-v1\0";
+
+/// Extracts the secure-desktop policy from the canonical `ProtectedText` bytes signed/verified
+/// by Windows Hello. Defaults match `AppSettings` (`SecureDesktopPassword=False`,
+/// `SecureDesktopUnlock=True`, `SecureDesktopVerify=True`, `SecureDesktopRecoveryKey=False`).
+pub(crate) fn parse_secure_desktop_policy(data: &[u8]) -> SecureDesktopPolicy {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return SecureDesktopPolicy::default();
+    };
+    let mut master = false;
+    let mut unlock = true;
+    let mut verify = true;
+    let mut recovery = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let on = v.eq_ignore_ascii_case("true");
+        match k {
+            "SecureDesktopPassword" => master = on,
+            "SecureDesktopUnlock" => unlock = on,
+            "SecureDesktopVerify" => verify = on,
+            "SecureDesktopRecoveryKey" => recovery = on,
+            _ => {}
+        }
+    }
+    SecureDesktopPolicy {
+        unlock: master && unlock,
+        verify: master && verify,
+        recovery_key: master && recovery,
+    }
+}
 
 /// What the Hello key signs: a fixed prefix, so a settings signature is never valid for anything
 /// else signed with Hello keys (and the other way round).
@@ -55,6 +86,7 @@ pub(crate) fn sign(state: &State, r: &SignSettingsRequest) -> Result<R, Failure>
             "Windows Hello's signature didn't verify",
         ));
     }
+    state.set_secure_desktop_policy(parse_secure_desktop_policy(&r.data));
     Ok(R::SettingsSignature(SettingsSignature {
         signature: signature.to_vec(),
     }))
@@ -78,6 +110,9 @@ pub(crate) fn verify(state: &State, r: &VerifySettingsRequest) -> R {
             _ => SettingsTrust::Invalid,
         },
     };
+    if matches!(trust, SettingsTrust::Signed | SettingsTrust::NoHello) {
+        state.set_secure_desktop_policy(parse_secure_desktop_policy(&r.data));
+    }
     R::SettingsCheck(SettingsCheck {
         trust: trust as i32,
     })
@@ -117,5 +152,31 @@ mod tests {
     #[test]
     fn signed_text_is_prefixed() {
         assert_eq!(message(b"a=1\n"), b"passw0rd-settings-v1\0a=1\n");
+    }
+
+    #[test]
+    fn parses_secure_desktop_sub_settings() {
+        assert_eq!(
+            parse_secure_desktop_policy(b"SecureDesktopPassword=False\n"),
+            SecureDesktopPolicy::default()
+        );
+        assert_eq!(
+            parse_secure_desktop_policy(b"SecureDesktopPassword=True\n"),
+            SecureDesktopPolicy {
+                unlock: true,
+                verify: true,
+                recovery_key: false,
+            }
+        );
+        assert_eq!(
+            parse_secure_desktop_policy(
+                b"SecureDesktopPassword=True\nSecureDesktopUnlock=False\nSecureDesktopRecoveryKey=True\n"
+            ),
+            SecureDesktopPolicy {
+                unlock: false,
+                verify: true,
+                recovery_key: true,
+            }
+        );
     }
 }

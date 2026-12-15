@@ -263,7 +263,7 @@ impl LocalVault {
         self.unlocked.as_ref().is_some_and(|u| {
             u.password_check.is_some()
                 || self.header.has_slot(SlotKind::Password)
-                || self.is_device_bound()
+                || (self.is_device_bound() && self.device_guard.is_some())
         })
     }
 

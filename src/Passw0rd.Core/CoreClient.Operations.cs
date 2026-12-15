@@ -40,9 +40,19 @@ public sealed partial class CoreClient
     /// typed stays in the core. Dispose the buffer after use. Throws <see cref="ErrorCode.Cancelled"/>
     /// when the user cancels.
     /// </summary>
-    public async Task<SecureInputBuffer> PromptSecureDesktopAsync(string caption, string message, bool dark, CancellationToken ct = default)
+    public async Task<SecureInputBuffer> PromptSecureDesktopAsync(string caption, string message, bool dark, bool recoveryKey = false, string confirmLabel = "", CancellationToken ct = default)
     {
-        var r = await Run(new Request { PromptSecureDesktop = new() { Caption = caption, Message = message, Dark = dark } }, Response.ResultOneofCase.SecureDesktopInput, ct).ConfigureAwait(false);
+        var r = await Run(new Request
+        {
+            PromptSecureDesktop = new()
+            {
+                Caption = caption,
+                Message = message,
+                Dark = dark,
+                RecoveryKey = recoveryKey,
+                ConfirmLabel = confirmLabel,
+            },
+        }, Response.ResultOneofCase.SecureDesktopInput, ct).ConfigureAwait(false);
         return new SecureInputBuffer(r.SecureDesktopInput.Input.Id);
     }
 
@@ -102,8 +112,8 @@ public sealed partial class CoreClient
         => Vault(new Request { OpenLocalVault = new() { Path = path } }, ct);
 
     /// <summary>The master password; a vault with hardware key slots also asks its key (owned by <paramref name="hwnd"/>).</summary>
-    public Task<VaultInfo> UnlockWithPasswordAsync(string vaultId, SecureInputBuffer password, nint hwnd = 0, CancellationToken ct = default)
-        => Vault(new Request { UnlockVault = new() { VaultId = vaultId, Password = password.Ref, Hwnd = (ulong)hwnd } }, ct);
+    public Task<VaultInfo> UnlockWithPasswordAsync(string vaultId, SecureInputBuffer password, nint hwnd = 0, bool requireSecureDesktop = false, CancellationToken ct = default)
+        => Vault(new Request { UnlockVault = new() { VaultId = vaultId, Password = password.Ref, Hwnd = (ulong)hwnd, RequireSecureDesktop = requireSecureDesktop } }, ct);
 
     /// <summary>The device-local hardware key (set up with <see cref="SetHardwareUnlockAsync"/>).</summary>
     public Task<VaultInfo> UnlockWithHardwareKeyAsync(string vaultId, nint hwnd, CancellationToken ct = default)
@@ -133,9 +143,9 @@ public sealed partial class CoreClient
         => Vault(new Request { RemoveVaultHardwareKey = new() { VaultId = vaultId, Password = password.Ref, Index = index } }, ct);
 
     /// <summary>KeePass databases: the password with a key file and/or a YubiKey.</summary>
-    public Task<VaultInfo> UnlockKeePassAsync(string vaultId, SecureInputBuffer password, string? keyFilePath, HardwareKeyRef? hardwareKey, CancellationToken ct = default)
+    public Task<VaultInfo> UnlockKeePassAsync(string vaultId, SecureInputBuffer password, string? keyFilePath, HardwareKeyRef? hardwareKey, bool requireSecureDesktop = false, CancellationToken ct = default)
     {
-        var unlock = new UnlockVaultRequest { VaultId = vaultId, Password = password.Ref, KeyFilePath = keyFilePath ?? "" };
+        var unlock = new UnlockVaultRequest { VaultId = vaultId, Password = password.Ref, KeyFilePath = keyFilePath ?? "", RequireSecureDesktop = requireSecureDesktop };
         if (hardwareKey is not null)
             unlock.HardwareKey = hardwareKey;
         return Vault(new Request { UnlockVault = unlock }, ct);
@@ -187,8 +197,8 @@ public sealed partial class CoreClient
     public Task<VaultInfo> UnlockWithPinAsync(string vaultId, SecureInputBuffer pin, CancellationToken ct = default)
         => Vault(new Request { UnlockVault = new() { VaultId = vaultId, Pin = pin.Ref } }, ct);
 
-    public Task<VaultInfo> UnlockWithRecoveryKeyAsync(string vaultId, SecureInputBuffer key, CancellationToken ct = default)
-        => Vault(new Request { UnlockVault = new() { VaultId = vaultId, RecoveryKey = key.Ref } }, ct);
+    public Task<VaultInfo> UnlockWithRecoveryKeyAsync(string vaultId, SecureInputBuffer key, bool requireSecureDesktop = false, CancellationToken ct = default)
+        => Vault(new Request { UnlockVault = new() { VaultId = vaultId, RecoveryKey = key.Ref, RequireSecureDesktop = requireSecureDesktop } }, ct);
 
     public Task<VaultInfo> UnlockWithHelloAsync(string vaultId, nint hwnd, CancellationToken ct = default)
         => Vault(new Request { UnlockVault = new() { VaultId = vaultId, WindowsHello = true, Hwnd = (ulong)hwnd } }, ct);
@@ -212,11 +222,11 @@ public sealed partial class CoreClient
     private async Task<PasswordChanged> PasswordChanged(Request request, CancellationToken ct)
         => (await Run(request, Response.ResultOneofCase.PasswordChanged, ct).ConfigureAwait(false)).PasswordChanged;
 
-    public Task VerifyPasswordAsync(string vaultId, SecureInputBuffer password, CancellationToken ct = default)
-        => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, Password = password.Ref } }, ct);
+    public Task VerifyPasswordAsync(string vaultId, SecureInputBuffer password, bool requireSecureDesktop = false, CancellationToken ct = default)
+        => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, Password = password.Ref, RequireSecureDesktop = requireSecureDesktop } }, ct);
 
-    public Task VerifyRecoveryKeyAsync(string vaultId, SecureInputBuffer recoveryKey, CancellationToken ct = default)
-        => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, RecoveryKey = recoveryKey.Ref } }, ct);
+    public Task VerifyRecoveryKeyAsync(string vaultId, SecureInputBuffer recoveryKey, bool requireSecureDesktop = false, CancellationToken ct = default)
+        => Ok(new Request { VerifyPassword = new() { VaultId = vaultId, RecoveryKey = recoveryKey.Ref, RequireSecureDesktop = requireSecureDesktop } }, ct);
 
     public async Task<string> RegenerateRecoveryKeyAsync(string vaultId, nint hwnd = 0, CancellationToken ct = default)
         => (await Run(new Request { RegenerateRecoveryKey = new() { VaultId = vaultId, Hwnd = (ulong)hwnd } }, Response.ResultOneofCase.RecoveryKey, ct).ConfigureAwait(false)).RecoveryKey.RecoveryKey_;

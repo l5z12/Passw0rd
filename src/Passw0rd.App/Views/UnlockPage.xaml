@@ -26,7 +26,7 @@
         <Grid Margin="32,48" VerticalAlignment="Center">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="1000*" MaxWidth="400" />
+                <ColumnDefinition x:Name="ContentColumn" Width="1000*" MaxWidth="400" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -73,6 +73,43 @@
                             <FontIcon Glyph="&#xE765;" FontSize="16" />
                         </Button>
                     </Grid>
+                    <!-- BitLocker-style 13×4 recovery key input (shown in Recovery mode when secure desktop isn't enforced). -->
+                    <StackPanel x:Name="RecoveryRow" Spacing="8" Visibility="Collapsed">
+                        <controls:RecoveryKeyInputBox x:Name="RecoverySecret" Submitted="OnSubmitted" />
+                        <HyperlinkButton
+                            x:Name="RecoverySecureDesktopLink"
+                            Padding="0"
+                            Click="OnSecureDesktop"
+                            ToolTipService.ToolTip="Type it on the secure desktop, where keyloggers on your desktop can't see what you type">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE765;" FontSize="14" VerticalAlignment="Center" />
+                                <TextBlock Text="Type on secure desktop" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </HyperlinkButton>
+                    </StackPanel>
+
+                    <!-- Shown when input is restricted to Windows' isolated secure desktop. -->
+                    <Border
+                        x:Name="SecureDesktopCard"
+                        Style="{StaticResource CardBorderStyle}"
+                        Padding="12,10"
+                        Visibility="Collapsed">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE765;" FontSize="18" Foreground="{ThemeResource Passw0rdBrandBrush}" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2">
+                                <TextBlock Text="Secure desktop input" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                <TextBlock
+                                    x:Name="SecureDesktopDetail"
+                                    TextWrapping="Wrap"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
 
                     <!-- KeePass databases: what else the key needs. -->
                     <StackPanel x:Name="KeePassOptions" Spacing="8" Visibility="Collapsed">
@@ -109,7 +146,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <Button x:Name="UnlockButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnUnlock">
-                            <TextBlock x:Uid="UnlockButton" Text="Unlock" />
+                            <TextBlock x:Name="UnlockButtonText" x:Uid="UnlockButton" Text="Unlock" />
                         </Button>
                         <Button x:Name="HelloPrimaryButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnHello" ToolTipService.ToolTip="Unlock with Windows Hello">
                             <StackPanel Style="{StaticResource IconLabelPanelStyle}">

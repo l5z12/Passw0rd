@@ -62,27 +62,50 @@ public sealed class VaultClientTests(CoreFixture fixture) : IDisposable
 
         await _core.LockAsync(id, ct);
         using var wrong = Typed("nope");
-        var ex = await Assert.ThrowsAsync<CoreException>(() => _core.UnlockWithPasswordAsync(id, wrong, 0, ct));
+        var ex = await Assert.ThrowsAsync<CoreException>(() => _core.UnlockWithPasswordAsync(id, wrong, 0, ct: ct));
         Assert.Equal(ErrorCode.AuthenticationFailed, ex.Code);
+        ex = await Assert.ThrowsAsync<CoreException>(() => _core.UnlockWithPasswordAsync(id, password, 0, requireSecureDesktop: true, ct: ct));
+        Assert.Equal(ErrorCode.InvalidArgument, ex.Code);
 
-        var unlocked = await _core.UnlockWithPasswordAsync(id, password, 0, ct);
+        var unlocked = await _core.UnlockWithPasswordAsync(id, password, 0, ct: ct);
         Assert.True(unlocked.Unlocked);
         Assert.True(unlocked.HasRecoveryKey);
         Assert.True(unlocked.CanVerifyPassword);
         Assert.Equal(1u, unlocked.ItemCount);
-        await _core.VerifyPasswordAsync(id, password, ct);
+        await _core.VerifyPasswordAsync(id, password, ct: ct);
+        ex = await Assert.ThrowsAsync<CoreException>(() => _core.VerifyPasswordAsync(id, password, requireSecureDesktop: true, ct: ct));
+        Assert.Equal(ErrorCode.InvalidArgument, ex.Code);
         using var rk = Typed(created.RecoveryKey);
-        await _core.VerifyRecoveryKeyAsync(id, rk, ct);
+        await _core.VerifyRecoveryKeyAsync(id, rk, ct: ct);
+        using (var groupedRk = SecureInputBuffer.CreateRecovery())
+        {
+            var g = 0;
+            var p = 0;
+            foreach (var c in created.RecoveryKey)
+            {
+                if (c == '-')
+                    continue;
+                var next = groupedRk.RecoveryInsert(g, p, char.ToLowerInvariant(c));
+                Assert.True(next >= 0);
+                g = next >> 8;
+                p = next & 0xFF;
+            }
+            Assert.Equal(52, groupedRk.Length);
+            Assert.Equal(4, groupedRk.RecoveryGroup(0));
+            await _core.VerifyRecoveryKeyAsync(id, groupedRk, ct: ct);
+        }
+        ex = await Assert.ThrowsAsync<CoreException>(() => _core.VerifyRecoveryKeyAsync(id, rk, requireSecureDesktop: true, ct: ct));
+        Assert.Equal(ErrorCode.InvalidArgument, ex.Code);
         var rotatedRk = await _core.RegenerateRecoveryKeyAsync(id, 0, ct);
         Assert.NotEqual(created.RecoveryKey, rotatedRk);
         using var newRk = Typed(rotatedRk);
-        await _core.VerifyRecoveryKeyAsync(id, newRk, ct);
-        ex = await Assert.ThrowsAsync<CoreException>(() => _core.VerifyRecoveryKeyAsync(id, rk, ct));
+        await _core.VerifyRecoveryKeyAsync(id, newRk, ct: ct);
+        ex = await Assert.ThrowsAsync<CoreException>(() => _core.VerifyRecoveryKeyAsync(id, rk, ct: ct));
         Assert.Equal(ErrorCode.AuthenticationFailed, ex.Code);
         using var nextPassword = Typed("a fresh master password!");
         var changed = await _core.ChangePasswordAsync(id, nextPassword, 0, ct);
         Assert.NotEqual(rotatedRk, changed.RecoveryKey);
-        await _core.VerifyPasswordAsync(id, nextPassword, ct);
+        await _core.VerifyPasswordAsync(id, nextPassword, ct: ct);
 
         var generated = await _core.GenerateAsync(new GenerateRequest
         {

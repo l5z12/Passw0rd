@@ -31,6 +31,10 @@ use zeroize::Zeroizing;
 
 /// Upper bound on the password (UTF-16 units), as for typed input in the core.
 pub const MAX_UNITS: usize = 4096;
+/// Passw0rd recovery keys are 13 groups of 4 Crockford base32 characters (52 characters total).
+pub(crate) const RECOVERY_GROUPS: usize = 13;
+pub(crate) const RECOVERY_GROUP_LEN: usize = 4;
+pub(crate) const RECOVERY_LEN: usize = RECOVERY_GROUPS * RECOVERY_GROUP_LEN;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PromptError {
@@ -46,6 +50,10 @@ pub struct PromptText {
     pub title: String,
     pub message: String,
     pub dark: bool,
+    /// BitLocker-style 13×4 Crockford base32 recovery-key input instead of a password field.
+    pub recovery_key: bool,
+    /// Primary button label (empty = "Unlock").
+    pub confirm_label: String,
 }
 
 /// Switches to Passw0rd's own desktop, asks for the password and switches back. Returns what was
@@ -68,44 +76,370 @@ pub(crate) enum Outcome {
 }
 
 /// The text typed so far, kept only in zeroized memory.
-#[derive(Default)]
 pub(crate) struct Entry {
+    /// Password mode: UTF-16 code units + cursor index (at code-point boundaries).
     text: Zeroizing<Vec<u16>>,
+    cursor: usize,
+    /// Recovery-key mode: 13 four-character Crockford base32 groups + active group & caret index.
+    recovery_key: bool,
+    groups: [Zeroizing<Vec<u16>>; RECOVERY_GROUPS],
+    active_group: usize,
+    group_cursor: usize,
+    invalid_hint: bool,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+/// Crockford base32 character normalization matching `passw0rd-vault::recovery` (O→0, I/L→1, U rejected).
+fn normalize_recovery_char(unit: u16) -> Option<u16> {
+    let b = u8::try_from(unit).ok()?;
+    let upper = b.to_ascii_uppercase();
+    match upper {
+        b'0'..=b'9' => Some(u16::from(upper)),
+        b'O' => Some(u16::from(b'0')),
+        b'I' | b'L' => Some(u16::from(b'1')),
+        b'A'..=b'Z' if upper != b'U' => Some(u16::from(upper)),
+        _ => None,
+    }
+}
+
+fn is_high_surrogate(u: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&u)
+}
+
+fn is_low_surrogate(u: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&u)
 }
 
 impl Entry {
-    /// One `WM_CHAR` unit: printable ones are added; Backspace removes the last character (both
-    /// halves of a surrogate pair), Ctrl+Backspace clears; Enter submits, Escape cancels. Other
-    /// control characters (Ctrl+V among them: no paste) are ignored.
+    pub(crate) fn new(recovery_key: bool) -> Self {
+        Self {
+            text: Zeroizing::new(Vec::new()),
+            cursor: 0,
+            recovery_key,
+            groups: std::array::from_fn(|_| Zeroizing::new(Vec::new())),
+            active_group: 0,
+            group_cursor: 0,
+            invalid_hint: false,
+        }
+    }
+
+    fn prev_unit_index(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let mut i = pos - 1;
+        if i > 0 && is_low_surrogate(self.text[i]) && is_high_surrogate(self.text[i - 1]) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_unit_index(&self, pos: usize) -> usize {
+        if pos >= self.text.len() {
+            return self.text.len();
+        }
+        let mut i = pos + 1;
+        if i < self.text.len()
+            && is_high_surrogate(self.text[pos])
+            && is_low_surrogate(self.text[i])
+        {
+            i += 1;
+        }
+        i
+    }
+
+    fn wipe_vec(v: &mut Zeroizing<Vec<u16>>) {
+        zeroize::Zeroize::zeroize(v.as_mut_slice());
+        v.clear();
+    }
+
+    fn drain_zeroized(v: &mut Zeroizing<Vec<u16>>, start: usize, end: usize) {
+        if start >= end || end > v.len() {
+            return;
+        }
+        let old_len = v.len();
+        v.drain(start..end);
+        let new_len = v.len();
+        let tail = old_len - new_len;
+        for slot in v.spare_capacity_mut().iter_mut().take(tail) {
+            slot.write(0);
+        }
+    }
+
+    fn remove_zeroized(v: &mut Zeroizing<Vec<u16>>, index: usize) {
+        if index < v.len() {
+            v.remove(index);
+            if let Some(slot) = v.spare_capacity_mut().first_mut() {
+                slot.write(0);
+            }
+        }
+    }
+
+    fn pop_zeroized(v: &mut Zeroizing<Vec<u16>>) {
+        if v.pop().is_some()
+            && let Some(slot) = v.spare_capacity_mut().first_mut()
+        {
+            slot.write(0);
+        }
+    }
+
+    /// One `WM_CHAR` unit: printable ones are inserted at the cursor; Backspace removes before
+    /// the cursor (both halves of a surrogate pair), Ctrl+Backspace clears; Enter submits, Escape
+    /// cancels. Other control characters (Ctrl+V among them: no paste) are ignored.
     pub(crate) fn char(&mut self, unit: u16) -> Outcome {
+        if self.recovery_key {
+            return self.recovery_char(unit);
+        }
         match unit {
             0x0D => return Outcome::Submit,
             0x1B => return Outcome::Cancel,
             0x08 => {
-                if let Some(last) = self.text.pop()
-                    && (0xDC00..=0xDFFF).contains(&last)
-                    && self
-                        .text
-                        .last()
-                        .is_some_and(|u| (0xD800..=0xDBFF).contains(u))
-                {
-                    self.text.pop();
+                if self.cursor > 0 {
+                    let prev = self.prev_unit_index(self.cursor);
+                    Self::drain_zeroized(&mut self.text, prev, self.cursor);
+                    self.cursor = prev;
                 }
             }
-            0x7F => self.text.clear(),
-            u if u >= 0x20 && self.text.len() < MAX_UNITS => self.text.push(u),
+            0x7F => {
+                Self::wipe_vec(&mut self.text);
+                self.cursor = 0;
+            }
+            u if u >= 0x20 => {
+                let needed = if (0xD800..=0xDBFF).contains(&u) { 2 } else { 1 };
+                if self.text.len() + needed <= MAX_UNITS {
+                    self.text.insert(self.cursor, u);
+                    self.cursor += 1;
+                }
+            }
             _ => {}
         }
         Outcome::Continue
     }
 
-    /// Characters (code points), for the bullets.
+    fn recovery_char(&mut self, unit: u16) -> Outcome {
+        match unit {
+            0x0D => {
+                if self.count() == RECOVERY_LEN {
+                    return Outcome::Submit;
+                }
+            }
+            0x1B => return Outcome::Cancel,
+            0x08 => {
+                self.invalid_hint = false;
+                if self.group_cursor > 0 {
+                    self.group_cursor -= 1;
+                    Self::remove_zeroized(&mut self.groups[self.active_group], self.group_cursor);
+                } else if self.active_group > 0 {
+                    self.active_group -= 1;
+                    let g = &mut self.groups[self.active_group];
+                    Self::pop_zeroized(g);
+                    self.group_cursor = g.len();
+                }
+            }
+            0x7F => {
+                for g in &mut self.groups {
+                    Self::wipe_vec(g);
+                }
+                self.active_group = 0;
+                self.group_cursor = 0;
+                self.invalid_hint = false;
+            }
+            u if u == u16::from(b'-') || u == u16::from(b' ') => {
+                self.invalid_hint = false;
+                if self.groups[self.active_group].len() == RECOVERY_GROUP_LEN
+                    && self.active_group + 1 < RECOVERY_GROUPS
+                {
+                    self.active_group += 1;
+                    self.group_cursor = self.groups[self.active_group].len();
+                }
+            }
+            u if u >= 0x20 => {
+                if let Some(norm) = normalize_recovery_char(u) {
+                    self.invalid_hint = false;
+                    if self.groups[self.active_group].len() < RECOVERY_GROUP_LEN {
+                        self.groups[self.active_group].insert(self.group_cursor, norm);
+                        self.group_cursor += 1;
+                        if self.groups[self.active_group].len() == RECOVERY_GROUP_LEN
+                            && self.group_cursor == RECOVERY_GROUP_LEN
+                            && self.active_group + 1 < RECOVERY_GROUPS
+                        {
+                            self.active_group += 1;
+                            self.group_cursor = self.groups[self.active_group].len();
+                        }
+                    } else if self.group_cursor == RECOVERY_GROUP_LEN
+                        && self.active_group + 1 < RECOVERY_GROUPS
+                    {
+                        self.active_group += 1;
+                        if self.groups[self.active_group].len() < RECOVERY_GROUP_LEN {
+                            self.groups[self.active_group].insert(0, norm);
+                            self.group_cursor = 1;
+                        } else {
+                            self.group_cursor = 0;
+                        }
+                    }
+                } else {
+                    self.invalid_hint = true;
+                }
+            }
+            _ => {}
+        }
+        Outcome::Continue
+    }
+
+    pub(crate) fn delete(&mut self) -> bool {
+        if self.recovery_key {
+            self.invalid_hint = false;
+            let g = &mut self.groups[self.active_group];
+            if self.group_cursor < g.len() {
+                Self::remove_zeroized(g, self.group_cursor);
+                return true;
+            }
+            return false;
+        }
+        if self.cursor < self.text.len() {
+            let next = self.next_unit_index(self.cursor);
+            Self::drain_zeroized(&mut self.text, self.cursor, next);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn move_left(&mut self) -> bool {
+        if self.recovery_key {
+            if self.group_cursor > 0 {
+                self.group_cursor -= 1;
+                return true;
+            }
+            if self.active_group > 0 {
+                self.active_group -= 1;
+                self.group_cursor = self.groups[self.active_group].len();
+                return true;
+            }
+            return false;
+        }
+        let prev = self.prev_unit_index(self.cursor);
+        if prev != self.cursor {
+            self.cursor = prev;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn move_right(&mut self) -> bool {
+        if self.recovery_key {
+            let len = self.groups[self.active_group].len();
+            if self.group_cursor < len {
+                self.group_cursor += 1;
+                return true;
+            }
+            if self.active_group + 1 < RECOVERY_GROUPS {
+                self.active_group += 1;
+                self.group_cursor = 0;
+                return true;
+            }
+            return false;
+        }
+        let next = self.next_unit_index(self.cursor);
+        if next != self.cursor {
+            self.cursor = next;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn move_home(&mut self) -> bool {
+        if self.recovery_key {
+            let changed = self.active_group != 0 || self.group_cursor != 0;
+            self.active_group = 0;
+            self.group_cursor = 0;
+            return changed;
+        }
+        let changed = self.cursor != 0;
+        self.cursor = 0;
+        changed
+    }
+
+    pub(crate) fn move_end(&mut self) -> bool {
+        if self.recovery_key {
+            let target_group = self.groups.iter().rposition(|g| !g.is_empty()).unwrap_or(0);
+            let target_cursor = self.groups[target_group].len();
+            let changed = self.active_group != target_group || self.group_cursor != target_cursor;
+            self.active_group = target_group;
+            self.group_cursor = target_cursor;
+            return changed;
+        }
+        let end = self.text.len();
+        let changed = self.cursor != end;
+        self.cursor = end;
+        changed
+    }
+
+    pub(crate) fn select_recovery_group(&mut self, group: usize, at_end: bool) {
+        if self.recovery_key && group < RECOVERY_GROUPS {
+            self.active_group = group;
+            self.group_cursor = if at_end { self.groups[group].len() } else { 0 };
+        }
+    }
+
+    pub(crate) fn active_recovery_group(&self) -> (usize, usize) {
+        (self.active_group, self.group_cursor)
+    }
+
+    pub(crate) fn is_submittable(&self) -> bool {
+        !self.recovery_key || self.count() == RECOVERY_LEN
+    }
+
+    pub(crate) fn invalid_hint(&self) -> bool {
+        self.invalid_hint
+    }
+
+    /// The 0–4 normalized uppercase ASCII characters in recovery-key group `group` (`0..13`).
+    pub(crate) fn recovery_group(&self, group: usize) -> Zeroizing<String> {
+        Zeroizing::new(String::from_utf16_lossy(&self.groups[group]))
+    }
+
+    /// Password mode: current plain text and cursor position in code points.
+    pub(crate) fn password_snapshot(&self) -> (Zeroizing<String>, usize) {
+        let prefix_chars = self.password_cursor_chars();
+        (
+            Zeroizing::new(String::from_utf16_lossy(&self.text)),
+            prefix_chars,
+        )
+    }
+
+    /// Cursor position in characters (code points) without copying the password text.
+    pub(crate) fn password_cursor_chars(&self) -> usize {
+        char::decode_utf16(self.text[..self.cursor].iter().copied()).count()
+    }
+
+    /// Characters (code points), for the bullets or recovery-key counter.
     pub(crate) fn count(&self) -> usize {
-        char::decode_utf16(self.text.iter().copied()).count()
+        if self.recovery_key {
+            self.groups.iter().map(|g| g.len()).sum()
+        } else {
+            char::decode_utf16(self.text.iter().copied()).count()
+        }
     }
 
     pub(crate) fn take(&mut self) -> Zeroizing<Vec<u16>> {
-        std::mem::take(&mut self.text)
+        if self.recovery_key {
+            let mut out = Zeroizing::new(Vec::with_capacity(RECOVERY_LEN));
+            for g in &mut self.groups {
+                out.extend_from_slice(g);
+                Self::wipe_vec(g);
+            }
+            self.active_group = 0;
+            self.group_cursor = 0;
+            out
+        } else {
+            self.cursor = 0;
+            std::mem::take(&mut self.text)
+        }
     }
 }
 
@@ -123,17 +457,22 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Entry, Outcome, PromptError, PromptText};
+    use super::{Entry, Outcome, PromptError, PromptText, RECOVERY_GROUPS, RECOVERY_LEN};
     use crate::sys::{SecurityDescriptor, last_error, wide};
     use std::cell::RefCell;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
         CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetTextExtentPoint32W, HDC, HFONT,
-        HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
-        SetBkMode, SetTextColor, TRANSPARENT,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetTextExtentPoint32W,
+        HDC, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -147,14 +486,18 @@ mod imp {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::Input::Ime::ImmDisableIME;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, SetFocus, VK_DELETE, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
+        VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetSystemMetrics, IDC_ARROW, KillTimer, LoadCursorW, MSG,
-        PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE,
+        GetClientRect, GetMessageW, GetSystemMetrics, IDC_ARROW, IsWindow, KillTimer, LoadCursorW,
+        MSG, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE,
         SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
         ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
         WS_EX_TOPMOST, WS_POPUP,
     };
     use zeroize::Zeroizing;
@@ -199,35 +542,68 @@ mod imp {
         }
     }
 
-    /// Creates the prompt's desktop (not shown yet) under a fresh name.
+    /// Creates the prompt's desktop (not shown yet) under an unpredictable 128-bit random name,
+    /// refusing pre-existing desktops (`ERROR_ALREADY_EXISTS`) so an attacker cannot pre-create
+    /// the desktop with a weaker DACL.
     pub(crate) fn create_desktop() -> Result<(Desktop, String), PromptError> {
         let descriptor = desktop_descriptor()?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let name = format!("Passw0rd-{}-{stamp:x}", std::process::id());
         let attributes = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: descriptor.as_ptr(),
             bInheritHandle: 0,
         };
-        let wide_name = wide(&name);
-        // SAFETY: the name, descriptor and attributes outlive the call.
-        let desktop = unsafe {
-            CreateDesktopW(
-                wide_name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                OWN_ACCESS | TEST_ACCESS,
-                &raw const attributes,
-            )
-        };
-        if desktop.is_null() {
-            return Err(failed("creating the desktop"));
+        for _ in 0..4 {
+            let mut rnd = [0u8; 16];
+            // SAFETY: valid 16-byte buffer and system-preferred RNG flag.
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    rnd.as_mut_ptr(),
+                    u32::try_from(rnd.len()).unwrap_or(16),
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != 0 {
+                return Err(PromptError::Failed(format!(
+                    "generating desktop name failed (0x{status:08x})"
+                )));
+            }
+            let suffix = u128::from_le_bytes(rnd);
+            let name = format!("Passw0rd-{}-{suffix:032x}", std::process::id());
+            let wide_name = wide(&name);
+            // SAFETY: the name, descriptor and attributes outlive the call.
+            let desktop = unsafe {
+                CreateDesktopW(
+                    wide_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    OWN_ACCESS | TEST_ACCESS,
+                    &raw const attributes,
+                )
+            };
+            if desktop.is_null() {
+                return Err(failed("creating the desktop"));
+            }
+            let desktop = Desktop(desktop);
+            // SAFETY: immediately reads last error set by CreateDesktopW.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                drop(desktop);
+                continue;
+            }
+            return Ok((desktop, name));
         }
-        Ok((Desktop(desktop), name))
+        Err(PromptError::Failed(
+            "a desktop with the generated name already existed".into(),
+        ))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    enum Focus {
+        #[default]
+        Field,
+        Cancel,
+        Confirm,
     }
 
     #[derive(Default)]
@@ -238,8 +614,62 @@ mod imp {
         desktop: String,
         outcome: Option<Outcome>,
         hover: Option<Button>,
+        focus: Focus,
         caret: bool,
         dpi: u32,
+        /// Normally hidden (bullets); Insert / Alt+S / Alt+H toggles showing the typed text.
+        revealed: bool,
+        /// Alt is currently held: show `(C)` / `(U)` / `(V)` shortcut hints on buttons.
+        alt_held: bool,
+        /// Set when a button consumed Space/Enter in WM_KEYDOWN so the paired WM_CHAR is ignored.
+        suppress_next_char: bool,
+    }
+
+    /// Picks a single-letter shortcut for the primary button that never collides with Cancel
+    /// (`C`) or Show/Hide (`S`/`H`).
+    pub(crate) fn confirm_mnemonic(label: &str) -> char {
+        label
+            .chars()
+            .filter_map(|c| {
+                let u = c.to_ascii_uppercase();
+                (u.is_ascii_alphabetic() && !matches!(u, 'C' | 'S' | 'H')).then_some(u)
+            })
+            .next()
+            .unwrap_or('U')
+    }
+
+    /// Decodes a `WM_SYSKEYDOWN` letter shortcut strictly from Win32 `A`–`Z` virtual-key codes
+    /// (`0x41..=0x5A`) when the Alt context bit (bit 29 of `lparam`) is set — never aliasing
+    /// Numpad (`0x61..=0x69`) or Function (`0x70..=0x7A`) keys onto letters.
+    pub(crate) fn decode_alt_shortcut(wparam: WPARAM, lparam: LPARAM) -> Option<char> {
+        const ALT_CONTEXT_BIT: LPARAM = 1 << 29;
+        if (lparam & ALT_CONTEXT_BIT) == 0 {
+            return None;
+        }
+        if (0x41..=0x5A).contains(&wparam) {
+            u8::try_from(wparam).ok().map(char::from)
+        } else {
+            None
+        }
+    }
+
+    /// Unconditionally switches back to the user's desktop and returns this thread to its home
+    /// desktop on drop, even if `show_window` unwinds via a panic.
+    struct SwitchBackGuard<'a> {
+        original: &'a Desktop,
+        home: HDESK,
+    }
+
+    impl Drop for SwitchBackGuard<'_> {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            test_hooks::switched(false);
+            // SAFETY: back to the user's desktop first, then the thread leaves ours so it can close.
+            unsafe {
+                SwitchDesktop(self.original.0);
+                SetThreadDesktop(self.home);
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,15 +723,14 @@ mod imp {
         }
         #[cfg(test)]
         test_hooks::switched(true);
+        // Guard drops before `desktop` (reverse declaration order), ensuring SwitchDesktop and
+        // SetThreadDesktop run even on unwind.
+        let _switch_back = SwitchBackGuard {
+            original: &original,
+            home,
+        };
         let result = show_window(text, name);
-        // From here a key still held (Enter, as the prompt closes) shows on the normal desktop.
-        #[cfg(test)]
-        test_hooks::switched(false);
-        // SAFETY: back to the user's desktop first, then the thread leaves ours so it can close.
-        unsafe {
-            SwitchDesktop(original.0);
-            SetThreadDesktop(home);
-        }
+        drop(_switch_back);
         drop(desktop);
         result
     }
@@ -334,9 +763,11 @@ mod imp {
 
     fn show_window(text: PromptText, desktop: String) -> Result<Zeroizing<Vec<u16>>, PromptError> {
         let class = wide("Passw0rdDesktopPrompt");
+        let recovery_key = text.recovery_key;
         WINDOW.with(|w| {
             *w.borrow_mut() = Window {
                 text: Some(text),
+                entry: Entry::new(recovery_key),
                 desktop,
                 caret: true,
                 dpi: 96,
@@ -392,6 +823,10 @@ mod imp {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
+            // If GetMessageW returned -1 (error), destroy our window so SetThreadDesktop can succeed.
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
+            }
         }
         WINDOW.with(|w| {
             let mut w = w.borrow_mut();
@@ -418,6 +853,11 @@ mod imp {
         title: RECT,
         message: RECT,
         field: RECT,
+        recovery_boxes: [RECT; RECOVERY_GROUPS],
+        recovery_dashes: [RECT; RECOVERY_GROUPS - 1],
+        recovery_dash_count: usize,
+        recovery_hint: RECT,
+        recovery_counter: RECT,
         unlock: RECT,
         cancel: RECT,
         note: RECT,
@@ -432,29 +872,116 @@ mod imp {
         }
     }
 
-    fn layout(client: &RECT, dpi: u32) -> Layout {
+    fn layout(client: &RECT, dpi: u32, recovery_key: bool) -> Layout {
         let s = |v: i32| v * i32::try_from(dpi).unwrap_or(96) / 96;
-        let (width, height) = (s(480), s(330));
+        let pad = s(32);
+        let button = (s(120), s(36));
+
+        let mut recovery_boxes = [RECT::default(); RECOVERY_GROUPS];
+        let mut recovery_dashes = [RECT::default(); RECOVERY_GROUPS - 1];
+        let mut recovery_dash_count = 0usize;
+
+        if !recovery_key {
+            let (width, height) = (s(480), s(350));
+            let left = (client.right - width) / 2;
+            let top = (client.bottom - height) / 2;
+            let inner = width - 2 * pad;
+            return Layout {
+                card: rect(left, top, width, height),
+                icon: rect(left + pad, top + pad, s(32), s(32)),
+                title: rect(left + pad + s(44), top + pad, inner - s(44), s(32)),
+                message: rect(left + pad, top + pad + s(48), inner, s(48)),
+                field: rect(left + pad, top + pad + s(108), inner, s(40)),
+                recovery_boxes,
+                recovery_dashes,
+                recovery_dash_count,
+                recovery_hint: rect(left + pad, top + pad + s(156), inner, s(20)),
+                recovery_counter: RECT::default(),
+                unlock: rect(
+                    left + width - pad - button.0,
+                    top + pad + s(192),
+                    button.0,
+                    button.1,
+                ),
+                cancel: rect(
+                    left + width - pad - 2 * button.0 - s(8),
+                    top + pad + s(192),
+                    button.0,
+                    button.1,
+                ),
+                note: rect(left + pad, top + height - pad - s(18), inner, s(20)),
+            };
+        }
+
+        // Auto-size to a single row of all 13 boxes when the screen has room (860 DIPs wide);
+        // wrap to balanced 7+6 or 5+5+3 rows only on narrow screens.
+        let (box_w, box_h, dash_w, row_step) = (s(52), s(34), s(10), s(44));
+        let row_w = |n: usize| {
+            i32::try_from(n).unwrap_or(1) * box_w
+                + i32::try_from(n.saturating_sub(1)).unwrap_or(0) * dash_w
+        };
+        let max_inner = (client.right - 2 * s(32) - 2 * pad).max(row_w(5));
+        let rows: &[usize] = if row_w(RECOVERY_GROUPS) <= max_inner {
+            &[RECOVERY_GROUPS]
+        } else if row_w(7) <= max_inner {
+            &[7, 6]
+        } else {
+            &[5, 5, 3]
+        };
+
+        let inner = row_w(rows[0]).max(s(416));
+        let width = inner + 2 * pad;
+        let num_rows = i32::try_from(rows.len()).unwrap_or(1);
+        let grid_h = (num_rows - 1) * row_step + box_h;
+        let msg_h = if rows.len() == 1 { s(28) } else { s(44) };
+        let grid_offset = s(48) + msg_h + s(16);
+        let hint_offset = grid_offset + grid_h + s(10);
+        let button_offset = hint_offset + s(36);
+        let height = pad + button_offset + button.1 + s(34) + s(18) + pad;
+
         let left = (client.right - width) / 2;
         let top = (client.bottom - height) / 2;
-        let pad = s(32);
-        let inner = width - 2 * pad;
-        let button = (s(120), s(36));
+        let grid_top = top + pad + grid_offset;
+
+        let mut g = 0usize;
+        for (row_idx, &count) in rows.iter().enumerate() {
+            let y = grid_top + i32::try_from(row_idx).unwrap_or(0) * row_step;
+            for col in 0..count {
+                let x = left + pad + i32::try_from(col).unwrap_or(0) * (box_w + dash_w);
+                if col > 0 && recovery_dash_count < recovery_dashes.len() {
+                    recovery_dashes[recovery_dash_count] = rect(x - dash_w, y, dash_w, box_h);
+                    recovery_dash_count += 1;
+                }
+                if g < recovery_boxes.len() {
+                    recovery_boxes[g] = rect(x, y, box_w, box_h);
+                    g += 1;
+                }
+            }
+        }
+
+        let hint_top = top + pad + hint_offset;
+        let button_top = top + pad + button_offset;
+        let counter_w = s(64);
         Layout {
             card: rect(left, top, width, height),
             icon: rect(left + pad, top + pad, s(32), s(32)),
             title: rect(left + pad + s(44), top + pad, inner - s(44), s(32)),
-            message: rect(left + pad, top + pad + s(48), inner, s(48)),
-            field: rect(left + pad, top + pad + s(108), inner, s(40)),
+            message: rect(left + pad, top + pad + s(48), inner, msg_h),
+            field: RECT::default(),
+            recovery_boxes,
+            recovery_dashes,
+            recovery_dash_count,
+            recovery_hint: rect(left + pad, hint_top, inner - counter_w - s(8), s(20)),
+            recovery_counter: rect(left + pad + inner - counter_w, hint_top, counter_w, s(20)),
             unlock: rect(
                 left + width - pad - button.0,
-                top + pad + s(172),
+                button_top,
                 button.0,
                 button.1,
             ),
             cancel: rect(
                 left + width - pad - 2 * button.0 - s(8),
-                top + pad + s(172),
+                button_top,
                 button.0,
                 button.1,
             ),
@@ -466,20 +993,47 @@ mod imp {
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
 
-    fn hit(hwnd: HWND, lparam: LPARAM) -> Option<Button> {
+    enum HitTarget {
+        Button(Button),
+        Field,
+        RecoveryGroup(usize),
+    }
+
+    fn hit_target(hwnd: HWND, lparam: LPARAM) -> Option<HitTarget> {
         let x = i32::from(lparam as u16 as i16);
         let y = i32::from((lparam >> 16) as u16 as i16);
         let mut client = RECT::default();
         // SAFETY: our window.
         unsafe { GetClientRect(hwnd, &raw mut client) };
-        let dpi = WINDOW.with(|w| w.borrow().dpi);
-        let l = layout(&client, dpi);
-        if inside(&l.unlock, x, y) {
-            Some(Button::Unlock)
+        let (dpi, recovery_key, submittable) = WINDOW.with(|w| {
+            let w = w.borrow();
+            (
+                w.dpi,
+                w.text.as_ref().is_some_and(|t| t.recovery_key),
+                w.entry.is_submittable(),
+            )
+        });
+        let l = layout(&client, dpi, recovery_key);
+        if inside(&l.unlock, x, y) && submittable {
+            Some(HitTarget::Button(Button::Unlock))
         } else if inside(&l.cancel, x, y) {
-            Some(Button::Cancel)
+            Some(HitTarget::Button(Button::Cancel))
+        } else if recovery_key {
+            l.recovery_boxes
+                .iter()
+                .position(|r| inside(r, x, y))
+                .map(HitTarget::RecoveryGroup)
+        } else if inside(&l.field, x, y) {
+            Some(HitTarget::Field)
         } else {
             None
+        }
+    }
+
+    fn hit(hwnd: HWND, lparam: LPARAM) -> Option<Button> {
+        match hit_target(hwnd, lparam) {
+            Some(HitTarget::Button(b)) => Some(b),
+            _ => None,
         }
     }
 
@@ -500,6 +1054,8 @@ mod imp {
         on_accent: u32,
         neutral: u32,
         neutral_hover: u32,
+        good: u32,
+        caution: u32,
     }
 
     fn palette(dark: bool) -> Palette {
@@ -517,6 +1073,8 @@ mod imp {
                 on_accent: rgb(0, 0, 0),
                 neutral: rgb(58, 58, 62),
                 neutral_hover: rgb(70, 70, 75),
+                good: rgb(108, 203, 95),
+                caution: rgb(252, 225, 0),
             }
         } else {
             Palette {
@@ -532,6 +1090,8 @@ mod imp {
                 on_accent: rgb(255, 255, 255),
                 neutral: rgb(236, 236, 239),
                 neutral_hover: rgb(226, 226, 230),
+                good: rgb(15, 123, 15),
+                caution: rgb(157, 93, 0),
             }
         }
     }
@@ -639,6 +1199,26 @@ mod imp {
             }
             size.cx
         }
+
+        fn text_width(&self, s: &str, font: &Font) -> i32 {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            if w.is_empty() {
+                return 0;
+            }
+            let mut size = SIZE::default();
+            // SAFETY: `self.0` is a valid DC; the font is restored before returning.
+            unsafe {
+                let old = SelectObject(self.0, font.0 as HGDIOBJ);
+                GetTextExtentPoint32W(
+                    self.0,
+                    w.as_ptr(),
+                    i32::try_from(w.len()).unwrap_or(0),
+                    &raw mut size,
+                );
+                SelectObject(self.0, old);
+            }
+            size.cx
+        }
     }
 
     fn paint(hwnd: HWND) {
@@ -649,44 +1229,85 @@ mod imp {
             let screen = BeginPaint(hwnd, &raw mut ps);
             let mut client = RECT::default();
             GetClientRect(hwnd, &raw mut client);
-            let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
-            let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
-            let canvas = Canvas::new(dc);
-            draw(&canvas, &client);
-            BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
-            SelectObject(dc, old_bitmap);
-            DeleteObject(bitmap as HGDIOBJ);
-            DeleteDC(dc);
+            if !screen.is_null() && client.right > 0 && client.bottom > 0 {
+                let dc = CreateCompatibleDC(screen);
+                if !dc.is_null() {
+                    let bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+                    if !bitmap.is_null() {
+                        let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
+                        let canvas = Canvas::new(dc);
+                        draw(&canvas, &client);
+                        BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+                        SelectObject(dc, old_bitmap);
+                        DeleteObject(bitmap as HGDIOBJ);
+                    }
+                    DeleteDC(dc);
+                }
+            }
             EndPaint(hwnd, &raw const ps);
         }
     }
 
     /// Draws the prompt as this thread's [`WINDOW`] state says, filling `client`.
     fn draw(canvas: &Canvas, client: &RECT) {
-        let (title, message, dark, count, hover, caret, dpi) = WINDOW.with(|w| {
+        let (
+            t,
+            count,
+            submittable,
+            invalid_hint,
+            groups,
+            (active_group, group_cursor),
+            (pw_plain, pw_cursor),
+            hover,
+            focus,
+            caret,
+            dpi,
+            revealed,
+            alt_held,
+        ) = WINDOW.with(|w| {
             let w = w.borrow();
             let t = w.text.clone().unwrap_or(PromptText {
                 title: String::new(),
                 message: String::new(),
                 dark: true,
+                recovery_key: false,
+                confirm_label: String::new(),
             });
+            let groups: [zeroize::Zeroizing<String>; RECOVERY_GROUPS] = if t.recovery_key {
+                std::array::from_fn(|i| w.entry.recovery_group(i))
+            } else {
+                std::array::from_fn(|_| zeroize::Zeroizing::new(String::new()))
+            };
+            let pw = if !t.recovery_key && w.revealed {
+                w.entry.password_snapshot()
+            } else {
+                (
+                    zeroize::Zeroizing::new(String::new()),
+                    w.entry.password_cursor_chars(),
+                )
+            };
             (
-                t.title,
-                t.message,
-                t.dark,
+                t,
                 w.entry.count(),
+                w.entry.is_submittable(),
+                w.entry.invalid_hint(),
+                groups,
+                w.entry.active_recovery_group(),
+                pw,
                 w.hover,
+                w.focus,
                 w.caret,
                 w.dpi,
+                w.revealed,
+                w.alt_held,
             )
         });
-        let p = palette(dark);
+        let p = palette(t.dark);
         let s = |v: i32| v * i32::try_from(dpi).unwrap_or(96) / 96;
         canvas.transparent_bg();
         canvas.fill_rect(client, p.backdrop);
 
-        let l = layout(client, dpi);
+        let l = layout(client, dpi, t.recovery_key);
         canvas.rounded(&l.card, s(16), p.card, p.border);
 
         let icon_font = Font::new(s(28), FW_NORMAL, "Segoe Fluent Icons");
@@ -694,64 +1315,267 @@ mod imp {
         let body_font = Font::new(s(14), FW_NORMAL, "Segoe UI Variable Text");
         let small_font = Font::new(s(12), FW_NORMAL, "Segoe UI Variable Text");
         let bullet_font = Font::new(s(16), FW_NORMAL, "Segoe UI");
+        let mono_font = Font::new(s(14), FW_NORMAL, "Consolas");
 
-        // U+E72E: the lock glyph the app's unlock page shows.
+        // U+E72E lock for passwords; U+E777 key for recovery keys.
         canvas.text_in(
-            "\u{E72E}",
+            if t.recovery_key {
+                "\u{E777}"
+            } else {
+                "\u{E72E}"
+            },
             &l.icon,
             &icon_font,
             p.accent,
             DT_SINGLELINE | DT_VCENTER,
         );
         canvas.text_in(
-            &title,
+            &t.title,
             &l.title,
             &title_font,
             p.text,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
-        canvas.text_in(&message, &l.message, &body_font, p.secondary, DT_WORDBREAK);
+        canvas.text_in(
+            &t.message,
+            &l.message,
+            &body_font,
+            p.secondary,
+            DT_WORDBREAK,
+        );
 
-        canvas.rounded(&l.field, s(8), p.field, p.accent);
-        let mut inner = l.field;
-        inner.left += s(14);
-        inner.right -= s(14);
-        // Long passwords: the bullets that fit, the newest at the end; the caret after them.
-        let bullet_width = canvas.char_width(0x25CF, &bullet_font);
-        let fit = if bullet_width > 0 {
-            usize::try_from((inner.right - inner.left - s(4)) / bullet_width).unwrap_or(0)
-        } else {
-            0
-        };
-        let visible = count.min(fit);
-        if count == 0 {
+        if t.recovery_key {
+            for dash in &l.recovery_dashes[..l.recovery_dash_count] {
+                canvas.text_in(
+                    "-",
+                    dash,
+                    &body_font,
+                    p.secondary,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
+            for (i, box_rect) in l.recovery_boxes.iter().enumerate() {
+                let is_active = focus == Focus::Field && i == active_group;
+                let outline = if is_active { p.accent } else { p.border };
+                canvas.rounded(box_rect, s(6), p.field, outline);
+                let raw = &groups[i];
+                let masked: String = if !revealed {
+                    "\u{25CF}".repeat(raw.len())
+                } else {
+                    String::new()
+                };
+                let shown: &str = if revealed { raw.as_str() } else { &masked };
+                let shown_font = if revealed { &mono_font } else { &bullet_font };
+                if !shown.is_empty() {
+                    canvas.text_in(
+                        shown,
+                        box_rect,
+                        shown_font,
+                        p.text,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    );
+                }
+                if caret && is_active {
+                    let center = (box_rect.left + box_rect.right) / 2;
+                    let total_w = canvas.text_width(shown, shown_font);
+                    let prefix =
+                        Zeroizing::new(shown.chars().take(group_cursor).collect::<String>());
+                    let prefix_w = canvas.text_width(&prefix, shown_font);
+                    let x = if total_w == 0 {
+                        center
+                    } else {
+                        (center - total_w / 2 + prefix_w)
+                            .clamp(box_rect.left + s(4), box_rect.right - s(4))
+                    };
+                    let bar = rect(
+                        x,
+                        box_rect.top + s(8),
+                        s(1).max(1),
+                        box_rect.bottom - box_rect.top - s(16),
+                    );
+                    canvas.fill_rect(&bar, p.text);
+                }
+            }
+            let (hint_text, hint_color) = if invalid_hint {
+                (
+                    "Only 0\u{2013}9 and A\u{2013}Z (except U) are used in recovery keys.",
+                    p.caution,
+                )
+            } else if revealed {
+                (
+                    if alt_held {
+                        "Press Insert or Alt+H to hide recovery key. Dashes and case don't matter."
+                    } else {
+                        "Press Insert to hide recovery key. Dashes and case don't matter."
+                    },
+                    p.tertiary,
+                )
+            } else {
+                (
+                    if alt_held {
+                        "Press Insert or Alt+S to show recovery key. Dashes and case don't matter."
+                    } else {
+                        "Press Insert to show recovery key. Dashes and case don't matter."
+                    },
+                    p.tertiary,
+                )
+            };
             canvas.text_in(
-                "Master password",
-                &inner,
-                &body_font,
+                hint_text,
+                &l.recovery_hint,
+                &small_font,
+                hint_color,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            let counter = format!("{count} / {RECOVERY_LEN}");
+            let counter_color = if count == RECOVERY_LEN {
+                p.good
+            } else {
+                p.secondary
+            };
+            canvas.text_in(
+                &counter,
+                &l.recovery_counter,
+                &small_font,
+                counter_color,
+                DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+            );
+        } else {
+            let field_outline = if focus == Focus::Field {
+                p.accent
+            } else {
+                p.border
+            };
+            canvas.rounded(&l.field, s(8), p.field, field_outline);
+            let mut inner = l.field;
+            inner.left += s(14);
+            inner.right -= s(14);
+            let inner_w = (inner.right - inner.left - s(4)).max(0);
+            if count == 0 {
+                canvas.text_in(
+                    "Master password",
+                    &inner,
+                    &body_font,
+                    p.tertiary,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                );
+                if caret && focus == Focus::Field {
+                    let bar = rect(
+                        inner.left + s(1),
+                        l.field.top + s(10),
+                        s(1).max(1),
+                        l.field.bottom - l.field.top - s(20),
+                    );
+                    canvas.fill_rect(&bar, p.text);
+                }
+            } else if revealed {
+                // Keep the cursor visible inside the field when scrolling long revealed passwords
+                // (O(log N) binary searches instead of O(N²) linear measurement per blink).
+                let offsets: Vec<usize> = pw_plain
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(pw_plain.len()))
+                    .collect();
+                let char_len = offsets.len() - 1;
+                let cur = pw_cursor.min(char_len);
+                let cur_byte = offsets[cur];
+
+                // Smallest `start <= cur` whose slice `pw_plain[start..cur]` fits in `inner_w`.
+                let mut lo = 0usize;
+                let mut hi = cur;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if canvas.text_width(&pw_plain[offsets[mid]..cur_byte], &body_font) <= inner_w {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                let start = lo;
+                let start_byte = offsets[start];
+
+                // Largest `end >= cur` whose slice `pw_plain[start..end]` fits in `inner_w`.
+                let mut lo = cur;
+                let mut hi = char_len;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if canvas.text_width(&pw_plain[start_byte..offsets[mid]], &body_font) <= inner_w
+                    {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let end = lo;
+
+                canvas.text_in(
+                    &pw_plain[start_byte..offsets[end]],
+                    &inner,
+                    &body_font,
+                    p.text,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                );
+                if caret && focus == Focus::Field {
+                    let advance = canvas.text_width(&pw_plain[start_byte..cur_byte], &body_font);
+                    let x = (inner.left + advance + s(1)).min(inner.right);
+                    let bar = rect(
+                        x,
+                        l.field.top + s(10),
+                        s(1).max(1),
+                        l.field.bottom - l.field.top - s(20),
+                    );
+                    canvas.fill_rect(&bar, p.text);
+                }
+            } else {
+                // Long passwords: keep the cursor visible inside the fitted window of bullets.
+                let bullet_width = canvas.char_width(0x25CF, &bullet_font);
+                let fit = if bullet_width > 0 {
+                    usize::try_from(inner_w / bullet_width).unwrap_or(0)
+                } else {
+                    0
+                };
+                let cur = pw_cursor.min(count);
+                let start = cur.saturating_sub(fit);
+                let visible = (count - start).min(fit);
+                let bullets: String = "\u{25CF}".repeat(visible);
+                canvas.text_in(
+                    &bullets,
+                    &inner,
+                    &bullet_font,
+                    p.text,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                );
+                if caret && focus == Focus::Field {
+                    let cur_in_view = (cur - start).min(visible);
+                    let advance = bullet_width * i32::try_from(cur_in_view).unwrap_or(0);
+                    let x = (inner.left + advance + s(1)).min(inner.right);
+                    let bar = rect(
+                        x,
+                        l.field.top + s(10),
+                        s(1).max(1),
+                        l.field.bottom - l.field.top - s(20),
+                    );
+                    canvas.fill_rect(&bar, p.text);
+                }
+            }
+            let pw_hint = if revealed {
+                if alt_held {
+                    "Press Insert or Alt+H to hide password."
+                } else {
+                    "Press Insert to hide password."
+                }
+            } else if alt_held {
+                "Press Insert or Alt+S to show password."
+            } else {
+                "Press Insert to show password."
+            };
+            canvas.text_in(
+                pw_hint,
+                &l.recovery_hint,
+                &small_font,
                 p.tertiary,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
-        } else {
-            let bullets: String = "\u{25CF}".repeat(visible);
-            canvas.text_in(
-                &bullets,
-                &inner,
-                &bullet_font,
-                p.text,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-            );
-        }
-        if caret {
-            let advance = bullet_width * i32::try_from(visible).unwrap_or(0);
-            let x = (inner.left + advance + s(1)).min(inner.right);
-            let bar = rect(
-                x,
-                l.field.top + s(10),
-                s(1).max(1),
-                l.field.bottom - l.field.top - s(20),
-            );
-            canvas.fill_rect(&bar, p.text);
         }
 
         let cancel_fill = if hover == Some(Button::Cancel) {
@@ -759,25 +1583,53 @@ mod imp {
         } else {
             p.neutral
         };
-        canvas.rounded(&l.cancel, s(8), cancel_fill, p.border);
+        let cancel_outline = if focus == Focus::Cancel {
+            p.accent
+        } else {
+            p.border
+        };
+        let cancel_label = if alt_held { "Cancel (C)" } else { "Cancel" };
+        canvas.rounded(&l.cancel, s(8), cancel_fill, cancel_outline);
         canvas.text_in(
-            "Cancel",
+            cancel_label,
             &l.cancel,
             &body_font,
             p.text,
             DT_SINGLELINE | DT_VCENTER | DT_CENTER,
         );
-        let unlock_fill = if hover == Some(Button::Unlock) {
-            p.accent_hover
+        let (unlock_fill, unlock_outline, unlock_text) = if !submittable {
+            (p.neutral, p.border, p.tertiary)
+        } else if hover == Some(Button::Unlock) {
+            (p.accent_hover, p.accent_hover, p.on_accent)
         } else {
-            p.accent
+            (p.accent, p.accent, p.on_accent)
         };
-        canvas.rounded(&l.unlock, s(8), unlock_fill, unlock_fill);
+        let confirm_base = if t.confirm_label.is_empty() {
+            "Unlock"
+        } else {
+            &t.confirm_label
+        };
+        let confirm_alt = format!("{confirm_base} ({})", confirm_mnemonic(confirm_base));
+        let confirm = if alt_held {
+            confirm_alt.as_str()
+        } else {
+            confirm_base
+        };
+        if focus == Focus::Confirm && submittable {
+            let ring = rect(
+                l.unlock.left - s(2),
+                l.unlock.top - s(2),
+                l.unlock.right - l.unlock.left + s(4),
+                l.unlock.bottom - l.unlock.top + s(4),
+            );
+            canvas.rounded(&ring, s(10), p.card, p.text);
+        }
+        canvas.rounded(&l.unlock, s(8), unlock_fill, unlock_outline);
         canvas.text_in(
-            "Unlock",
+            confirm,
             &l.unlock,
             &body_font,
-            p.on_accent,
+            unlock_text,
             DT_SINGLELINE | DT_VCENTER | DT_CENTER,
         );
         canvas.text_in(
@@ -806,18 +1658,330 @@ mod imp {
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_KEYDOWN => {
+                // SAFETY: plain key-state query & timer reset for our window.
+                let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) < 0 };
+                let reset_idle = || {
+                    // SAFETY: our window and timer.
+                    unsafe { SetTimer(hwnd, TIMER_IDLE, IDLE_TIMEOUT_MS, None) };
+                };
+                match wparam {
+                    k if k == usize::from(VK_INSERT) => {
+                        WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.revealed = !w.revealed;
+                            w.caret = true;
+                        });
+                        reset_idle();
+                        redraw(hwnd);
+                        return 0;
+                    }
+                    k if k == usize::from(VK_TAB) => {
+                        WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            let recovery = w.text.as_ref().is_some_and(|t| t.recovery_key);
+                            let submittable = w.entry.is_submittable();
+                            w.caret = true;
+                            if recovery {
+                                let (g, _) = w.entry.active_recovery_group();
+                                if !shift {
+                                    match w.focus {
+                                        Focus::Field if g + 1 < RECOVERY_GROUPS => {
+                                            w.entry.select_recovery_group(g + 1, true);
+                                        }
+                                        Focus::Field => w.focus = Focus::Cancel,
+                                        Focus::Cancel => {
+                                            if submittable {
+                                                w.focus = Focus::Confirm;
+                                            } else {
+                                                w.focus = Focus::Field;
+                                                w.entry.select_recovery_group(0, true);
+                                            }
+                                        }
+                                        Focus::Confirm => {
+                                            w.focus = Focus::Field;
+                                            w.entry.select_recovery_group(0, true);
+                                        }
+                                    }
+                                } else {
+                                    match w.focus {
+                                        Focus::Field if g > 0 => {
+                                            w.entry.select_recovery_group(g - 1, true);
+                                        }
+                                        Focus::Field => {
+                                            w.focus = if submittable {
+                                                Focus::Confirm
+                                            } else {
+                                                Focus::Cancel
+                                            };
+                                        }
+                                        Focus::Cancel => {
+                                            w.focus = Focus::Field;
+                                            w.entry
+                                                .select_recovery_group(RECOVERY_GROUPS - 1, true);
+                                        }
+                                        Focus::Confirm => w.focus = Focus::Cancel,
+                                    }
+                                }
+                            } else if !shift {
+                                w.focus = match w.focus {
+                                    Focus::Field => Focus::Cancel,
+                                    Focus::Cancel => {
+                                        if submittable {
+                                            Focus::Confirm
+                                        } else {
+                                            Focus::Field
+                                        }
+                                    }
+                                    Focus::Confirm => Focus::Field,
+                                };
+                            } else {
+                                w.focus = match w.focus {
+                                    Focus::Field => {
+                                        if submittable {
+                                            Focus::Confirm
+                                        } else {
+                                            Focus::Cancel
+                                        }
+                                    }
+                                    Focus::Cancel => Focus::Field,
+                                    Focus::Confirm => Focus::Cancel,
+                                };
+                            }
+                        });
+                        reset_idle();
+                        redraw(hwnd);
+                        return 0;
+                    }
+                    k if k == usize::from(VK_LEFT) => {
+                        let changed = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.caret = true;
+                            match w.focus {
+                                Focus::Field => w.entry.move_left(),
+                                Focus::Confirm => {
+                                    w.focus = Focus::Cancel;
+                                    true
+                                }
+                                Focus::Cancel => false,
+                            }
+                        });
+                        reset_idle();
+                        if changed {
+                            redraw(hwnd);
+                        }
+                        return 0;
+                    }
+                    k if k == usize::from(VK_RIGHT) => {
+                        let changed = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.caret = true;
+                            match w.focus {
+                                Focus::Field => w.entry.move_right(),
+                                Focus::Cancel if w.entry.is_submittable() => {
+                                    w.focus = Focus::Confirm;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        });
+                        reset_idle();
+                        if changed {
+                            redraw(hwnd);
+                        }
+                        return 0;
+                    }
+                    k if k == usize::from(VK_HOME) => {
+                        let changed = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.caret = true;
+                            let focus_changed = w.focus != Focus::Field;
+                            w.focus = Focus::Field;
+                            focus_changed | w.entry.move_home()
+                        });
+                        reset_idle();
+                        if changed {
+                            redraw(hwnd);
+                        }
+                        return 0;
+                    }
+                    k if k == usize::from(VK_END) => {
+                        let changed = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.caret = true;
+                            let focus_changed = w.focus != Focus::Field;
+                            w.focus = Focus::Field;
+                            focus_changed | w.entry.move_end()
+                        });
+                        reset_idle();
+                        if changed {
+                            redraw(hwnd);
+                        }
+                        return 0;
+                    }
+                    k if k == usize::from(VK_DELETE) => {
+                        let changed = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.caret = true;
+                            if w.focus == Focus::Field {
+                                w.entry.delete()
+                            } else {
+                                false
+                            }
+                        });
+                        reset_idle();
+                        if changed {
+                            redraw(hwnd);
+                        }
+                        return 0;
+                    }
+                    k if k == usize::from(VK_SPACE) || k == usize::from(VK_RETURN) => {
+                        let button_action = WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            match w.focus {
+                                Focus::Cancel => {
+                                    w.suppress_next_char = true;
+                                    Some(Outcome::Cancel)
+                                }
+                                Focus::Confirm if w.entry.is_submittable() => {
+                                    w.suppress_next_char = true;
+                                    Some(Outcome::Submit)
+                                }
+                                Focus::Confirm => {
+                                    w.suppress_next_char = true;
+                                    Some(Outcome::Continue)
+                                }
+                                Focus::Field => None,
+                            }
+                        });
+                        if let Some(outcome) = button_action {
+                            match outcome {
+                                Outcome::Continue => {}
+                                done => finish(hwnd, done),
+                            }
+                            return 0;
+                        }
+                    }
+                    _ => {}
+                }
+                // SAFETY: default handling so TranslateMessage still emits WM_CHAR.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_SYSKEYDOWN => {
+                // SAFETY: our window and timer.
+                unsafe { SetTimer(hwnd, TIMER_IDLE, IDLE_TIMEOUT_MS, None) };
+                if wparam == usize::from(VK_F4) {
+                    finish(hwnd, Outcome::Cancel);
+                    return 0;
+                }
+                if wparam == usize::from(VK_MENU) {
+                    let changed = WINDOW.with(|w| {
+                        let mut w = w.borrow_mut();
+                        let prev = w.alt_held;
+                        w.alt_held = true;
+                        !prev
+                    });
+                    if changed {
+                        redraw(hwnd);
+                    }
+                    return 0;
+                }
+                let Some(key) = decode_alt_shortcut(wparam, lparam) else {
+                    return 0;
+                };
+                if key == 'C' {
+                    finish(hwnd, Outcome::Cancel);
+                    return 0;
+                }
+                let action = WINDOW.with(|w| {
+                    let mut w = w.borrow_mut();
+                    let label = w
+                        .text
+                        .as_ref()
+                        .map(|t| t.confirm_label.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Unlock");
+                    if key == confirm_mnemonic(label) {
+                        return if w.entry.is_submittable() { 1 } else { 0 };
+                    }
+                    if (key == 'S' && !w.revealed) || (key == 'H' && w.revealed) {
+                        w.revealed = !w.revealed;
+                        return 2;
+                    }
+                    0
+                });
+                match action {
+                    1 => finish(hwnd, Outcome::Submit),
+                    2 => redraw(hwnd),
+                    _ => {}
+                }
+                0
+            }
+            WM_SYSCHAR => 0,
+            WM_KEYUP | WM_SYSKEYUP => {
+                if wparam == usize::from(VK_MENU) {
+                    let changed = WINDOW.with(|w| {
+                        let mut w = w.borrow_mut();
+                        let prev = w.alt_held;
+                        w.alt_held = false;
+                        prev
+                    });
+                    if changed {
+                        redraw(hwnd);
+                    }
+                    return 0;
+                }
+                // SAFETY: default window procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_KILLFOCUS => {
+                let changed = WINDOW.with(|w| {
+                    let mut w = w.borrow_mut();
+                    let prev = w.alt_held;
+                    w.alt_held = false;
+                    prev
+                });
+                if changed {
+                    redraw(hwnd);
+                }
+                0
+            }
             WM_CHAR => {
+                let unit = wparam as u16;
+                // Ignore Tab here (already handled in WM_KEYDOWN).
+                if unit == 0x09 {
+                    return 0;
+                }
                 let outcome = WINDOW.with(|w| {
                     let mut w = w.borrow_mut();
+                    if w.suppress_next_char {
+                        w.suppress_next_char = false;
+                        return None;
+                    }
+                    // Escape always cancels regardless of which control is focused.
+                    if unit == 0x1B {
+                        return Some(Outcome::Cancel);
+                    }
+                    // Backspace / Ctrl+Backspace should not silently mutate the field while a
+                    // button has focus.
+                    if w.focus != Focus::Field && (unit == 0x08 || unit == 0x7F) {
+                        return None;
+                    }
+                    // Typing a printable character while a button has focus returns focus to the field.
+                    if w.focus != Focus::Field && unit >= 0x20 {
+                        w.focus = Focus::Field;
+                    }
                     w.caret = true;
-                    w.entry.char(wparam as u16)
+                    Some(w.entry.char(unit))
                 });
                 // Typing keeps the prompt open.
                 // SAFETY: our window and timer.
                 unsafe { SetTimer(hwnd, TIMER_IDLE, IDLE_TIMEOUT_MS, None) };
-                match outcome {
-                    Outcome::Continue => redraw(hwnd),
-                    done => finish(hwnd, done),
+                if let Some(outcome) = outcome {
+                    match outcome {
+                        Outcome::Continue => redraw(hwnd),
+                        done => finish(hwnd, done),
+                    }
                 }
                 0
             }
@@ -835,9 +1999,29 @@ mod imp {
                 0
             }
             WM_LBUTTONUP => {
-                match hit(hwnd, lparam) {
-                    Some(Button::Unlock) => finish(hwnd, Outcome::Submit),
-                    Some(Button::Cancel) => finish(hwnd, Outcome::Cancel),
+                // Mouse activity keeps the prompt open.
+                // SAFETY: our window and timer.
+                unsafe { SetTimer(hwnd, TIMER_IDLE, IDLE_TIMEOUT_MS, None) };
+                match hit_target(hwnd, lparam) {
+                    Some(HitTarget::Button(Button::Unlock)) => finish(hwnd, Outcome::Submit),
+                    Some(HitTarget::Button(Button::Cancel)) => finish(hwnd, Outcome::Cancel),
+                    Some(HitTarget::Field) => {
+                        WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.focus = Focus::Field;
+                            w.caret = true;
+                        });
+                        redraw(hwnd);
+                    }
+                    Some(HitTarget::RecoveryGroup(g)) => {
+                        WINDOW.with(|w| {
+                            let mut w = w.borrow_mut();
+                            w.focus = Focus::Field;
+                            w.caret = true;
+                            w.entry.select_recovery_group(g, true);
+                        });
+                        redraw(hwnd);
+                    }
                     None => {}
                 }
                 0
@@ -868,6 +2052,7 @@ mod imp {
             WM_DPICHANGED => {
                 // The display's scale changed: still the whole screen, laid out for the new DPI.
                 let dpi = u32::try_from(wparam & 0xFFFF).unwrap_or(96);
+                let dpi = if dpi == 0 { 96 } else { dpi };
                 WINDOW.with(|w| w.borrow_mut().dpi = dpi);
                 // SAFETY: our window.
                 unsafe {
@@ -952,6 +2137,8 @@ mod imp {
                                   D:\\Vaults\\Personal.pw0vault"
                             .into(),
                         dark,
+                        recovery_key: false,
+                        confirm_label: String::new(),
                     }),
                     caret: true,
                     hover: Some(Button::Unlock),
@@ -1136,6 +2323,74 @@ mod tests {
         assert_eq!(e.count(), super::MAX_UNITS);
     }
 
+    #[test]
+    fn recovery_key_entry_normalizes_and_requires_52_chars() {
+        let mut e = Entry::new(true);
+        // Rejects U and symbols with invalid_hint, ignores dashes/spaces, normalizes O/I/L/case.
+        assert_eq!(e.char(u16::from(b'u')), Outcome::Continue);
+        assert!(e.invalid_hint());
+        assert_eq!(e.count(), 0);
+        for b in b"ab-ol i" {
+            assert_eq!(e.char(u16::from(*b)), Outcome::Continue);
+        }
+        assert!(!e.invalid_hint());
+        assert_eq!(e.count(), 5);
+        assert_eq!(&*e.recovery_group(0), "AB01");
+        assert_eq!(&*e.recovery_group(1), "1");
+        // Enter before 52 chars does not submit.
+        assert!(!e.is_submittable());
+        assert_eq!(e.char(0x0D), Outcome::Continue);
+        for _ in 5..super::RECOVERY_LEN {
+            assert_eq!(e.char(u16::from(b'9')), Outcome::Continue);
+        }
+        assert_eq!(e.count(), super::RECOVERY_LEN);
+        assert!(e.is_submittable());
+        // Extra characters beyond 52 are ignored.
+        assert_eq!(e.char(u16::from(b'a')), Outcome::Continue);
+        assert_eq!(e.count(), super::RECOVERY_LEN);
+        assert_eq!(e.char(0x0D), Outcome::Submit);
+        let out = String::from_utf16_lossy(&e.take());
+        assert_eq!(out.len(), super::RECOVERY_LEN);
+        assert!(out.starts_with("AB011999"));
+    }
+
+    #[test]
+    fn password_and_recovery_cursor_editing() {
+        let mut pw = Entry::new(false);
+        for u in "ac".encode_utf16() {
+            pw.char(u);
+        }
+        assert!(pw.move_left());
+        pw.char(u16::from(b'b'));
+        assert!(pw.move_home());
+        assert!(pw.delete());
+        assert!(pw.move_end());
+        pw.char(u16::from(b'!'));
+        assert_eq!(String::from_utf16_lossy(&pw.take()), "bc!");
+
+        let mut rk = Entry::new(true);
+        for b in b"ABCD12" {
+            rk.char(u16::from(*b));
+        }
+        assert_eq!(rk.active_recovery_group(), (1, 2));
+        // Left across group boundary back into group 0.
+        assert!(rk.move_left());
+        assert!(rk.move_left());
+        assert_eq!(rk.active_recovery_group(), (1, 0));
+        assert!(rk.move_left());
+        assert_eq!(rk.active_recovery_group(), (0, 4));
+        // Backspace in group 0 removes 'D', then insert 'Z'.
+        rk.char(0x08);
+        rk.char(u16::from(b'z'));
+        assert_eq!(&*rk.recovery_group(0), "ABCZ");
+        // Auto-advanced back to group 1; delete at start of group 1 removes '1'.
+        rk.select_recovery_group(1, false);
+        assert!(rk.delete());
+        assert_eq!(&*rk.recovery_group(1), "2");
+        assert!(rk.move_right());
+        assert_eq!(rk.active_recovery_group(), (1, 1));
+    }
+
     /// Switches to the prompt's desktop for real (opt-in: `PASSW0RD_DESKTOP_PROMPT_LIVE=1`; dark
     /// unless `PASSW0RD_DESKTOP_PROMPT_LIGHT=1`) while a test keylogger ([`probe`]) runs in another
     /// process, and checks that the keylogger saw none of what was typed. Type `Passw0rd test` and
@@ -1201,6 +2456,8 @@ mod tests {
             title: "Unlock Passw0rd test".into(),
             message: "Type \u{201c}Passw0rd test\u{201d} and press Enter to pass this test.".into(),
             dark: std::env::var_os("PASSW0RD_DESKTOP_PROMPT_LIGHT").is_none(),
+            recovery_key: false,
+            confirm_label: String::new(),
         };
         let typed = super::prompt(&text).map(|p| String::from_utf16_lossy(&p));
         std::fs::write(&stop, b"").unwrap_or_else(|e| panic!("{e}"));
@@ -1683,5 +2940,38 @@ mod tests {
         .join();
         assert!(matches!(made_window, Ok(true)), "our own handle works");
         drop(desktop);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alt_shortcuts_ignore_numpad_and_function_keys_and_avoid_show_hide_collisions() {
+        let alt_bit = 1isize << 29;
+        // Valid Alt+A..Z.
+        assert_eq!(super::imp::decode_alt_shortcut(0x43, alt_bit), Some('C'));
+        assert_eq!(super::imp::decode_alt_shortcut(0x56, alt_bit), Some('V'));
+        // Missing Alt context bit (e.g., bare F10).
+        assert_eq!(super::imp::decode_alt_shortcut(0x43, 0), None);
+        // Numpad3 (0x63 == 'c'), Numpad8 (0x68 == 'h'), F6 (0x75 == 'u'), F7 (0x76 == 'v').
+        assert_eq!(super::imp::decode_alt_shortcut(0x63, alt_bit), None);
+        assert_eq!(super::imp::decode_alt_shortcut(0x68, alt_bit), None);
+        assert_eq!(super::imp::decode_alt_shortcut(0x75, alt_bit), None);
+        assert_eq!(super::imp::decode_alt_shortcut(0x76, alt_bit), None);
+        // confirm_mnemonic never collides with C (Cancel), S (Show), or H (Hide).
+        assert_eq!(super::imp::confirm_mnemonic("Save"), 'A');
+        assert_eq!(super::imp::confirm_mnemonic("Hide"), 'I');
+        assert_eq!(super::imp::confirm_mnemonic("Continue"), 'O');
+        assert_eq!(super::imp::confirm_mnemonic("Verify"), 'V');
+    }
+
+    #[test]
+    fn entry_refuses_lone_high_surrogate_at_max_units() {
+        let mut e = Entry::new(false);
+        for _ in 0..(super::MAX_UNITS - 1) {
+            assert_eq!(e.char(u16::from(b'a')), Outcome::Continue);
+        }
+        assert_eq!(e.char(0xD83D), Outcome::Continue);
+        assert_eq!(e.count(), super::MAX_UNITS - 1);
+        let units = e.take();
+        assert!(String::from_utf16(&units).is_ok());
     }
 }

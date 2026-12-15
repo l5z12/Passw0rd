@@ -14,7 +14,8 @@ use passw0rd_proto::v1::{
     GetTotpRequest, Item, ItemFilter, ListItemsRequest, ListVaultsRequest, LockVaultRequest, Login,
     OpenLocalVaultRequest, PassphraseOptions, PasswordOptions, RegenerateRecoveryKeyRequest,
     RevealFieldRequest, SaveItemRequest, SecureInputRef, SetPinRequest, UnlockVaultRequest,
-    VerifyPasswordRequest, generate_request, item_filter, unlock_vault_request,
+    VerifyPasswordRequest, VerifySettingsRequest, generate_request, item_filter,
+    unlock_vault_request,
 };
 
 fn input(id: u64) -> Option<SecureInputRef> {
@@ -263,15 +264,110 @@ fn vault_lifecycle_over_the_abi() {
     );
     free_input(bad_rk);
     // Passing both password and recovery key is rejected.
-    let pw_both = typed("a long enough master password");
+    let pw_both = typed("correct horse battery staple");
     assert_eq!(
         expect_error(Op::VerifyPassword(VerifyPasswordRequest {
             vault_id: vid.clone(),
             password: input(pw_both),
             recovery_key: input(rk_in),
+            ..Default::default()
         })),
         ErrorCode::InvalidArgument
     );
+    // Requiring secure desktop rejects normal-desktop SecureInput buffers.
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            password: input(pw_both),
+            require_secure_desktop: true,
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            recovery_key: input(rk_in),
+            require_secure_desktop: true,
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    // Verified settings policy enforces secure desktop in core even without request flag.
+    let R::SettingsCheck(_) = call(Op::VerifySettings(VerifySettingsRequest {
+        data: b"SecureDesktopPassword=True\nSecureDesktopUnlock=True\nSecureDesktopVerify=True\nSecureDesktopRecoveryKey=True\n".to_vec(),
+        signature: Vec::new(),
+    })) else {
+        panic!()
+    };
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            password: input(pw_both),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            recovery_key: input(rk_in),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    // Lock and verify UnlockVault enforces both policy and explicit require_secure_desktop.
+    call(Op::LockVault(LockVaultRequest {
+        vault_id: vid.clone(),
+    }));
+    assert_eq!(
+        expect_error(Op::UnlockVault(UnlockVaultRequest {
+            vault_id: vid.clone(),
+            method: Some(unlock_vault_request::Method::Password(SecureInputRef {
+                id: pw_both
+            })),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        expect_error(Op::UnlockVault(UnlockVaultRequest {
+            vault_id: vid.clone(),
+            method: Some(unlock_vault_request::Method::RecoveryKey(SecureInputRef {
+                id: rk_in
+            })),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    // Disable policy and confirm explicit require_secure_desktop still rejects, while normal succeeds.
+    let R::SettingsCheck(_) = call(Op::VerifySettings(VerifySettingsRequest {
+        data: b"SecureDesktopPassword=False\n".to_vec(),
+        signature: Vec::new(),
+    })) else {
+        panic!()
+    };
+    assert_eq!(
+        expect_error(Op::UnlockVault(UnlockVaultRequest {
+            vault_id: vid.clone(),
+            method: Some(unlock_vault_request::Method::Password(SecureInputRef {
+                id: pw_both
+            })),
+            require_secure_desktop: true,
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
+    let R::Vault(reunlocked) = call(Op::UnlockVault(UnlockVaultRequest {
+        vault_id: vid.clone(),
+        method: Some(unlock_vault_request::Method::Password(SecureInputRef {
+            id: pw_both,
+        })),
+        ..Default::default()
+    })) else {
+        panic!()
+    };
+    assert!(reunlocked.unlocked);
     free_input(pw_both);
     free_input(rk_in);
 

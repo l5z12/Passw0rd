@@ -202,6 +202,8 @@ message UnlockVaultRequest {
   string key_file_path = 7;
   // KeePass databases: the YubiKey to challenge.
   HardwareKeyRef hardware_key = 8;
+  // Refuse any SecureInput buffer that did not come from Passw0rd's secure desktop prompt.
+  bool require_secure_desktop = 10;
 }
 
 // Empty vault_id locks every vault.
@@ -324,6 +326,8 @@ message VerifyPasswordRequest {
   SecureInputRef password = 2;
   // .pw0vault files: verify the recovery key instead of the master password.
   SecureInputRef recovery_key = 3;
+  // Refuse any SecureInput buffer that did not come from Passw0rd's secure desktop prompt.
+  bool require_secure_desktop = 4;
 }
 
 // A vault's status changed without a request from the shell (background sync finished or failed,
@@ -348,6 +352,10 @@ message PromptSecureDesktopRequest {
   string message = 3;
   // Dark colors (the app's current theme).
   bool dark = 4;
+  // BitLocker-style 13×4 Crockford base32 recovery-key input instead of a password field.
+  bool recovery_key = 5;
+  // Primary button label (empty = "Unlock").
+  string confirm_label = 6;
 }
 
 message SecureDesktopInput {

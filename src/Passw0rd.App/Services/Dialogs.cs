@@ -84,16 +84,18 @@ internal static class Dialogs
         {
             // Unknown: say nothing reassuring.
         }
-        return new TextBlock
-        {
-            Text = confirms
-                ? $"After you choose {button}, Windows Hello asks you to confirm."
-                : $"Windows Hello isn't set up on this PC, so another program running as you could press {button}.",
-            TextWrapping = TextWrapping.Wrap,
-            Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
-            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources[confirms ? "TextFillColorSecondaryBrush" : "SystemFillColorCautionBrush"],
-        };
+        return HelloNote(button, confirms);
     }
+
+    public static TextBlock HelloNote(string button, bool confirms) => new()
+    {
+        Text = confirms
+            ? $"After you choose {button}, Windows Hello asks you to confirm."
+            : $"Windows Hello isn't set up on this PC, so another program running as you could press {button}.",
+        TextWrapping = TextWrapping.Wrap,
+        Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+        Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources[confirms ? "TextFillColorSecondaryBrush" : "SystemFillColorCautionBrush"],
+    };
 
     public static async Task<bool> ConfirmAsync(string title, string message, string confirm, bool destructive = false)
     {

@@ -15,6 +15,14 @@ use crate::{
 };
 use passw0rd_proto::v1::ErrorCode;
 
+/// Secure-desktop requirements parsed from verified/signed security settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SecureDesktopPolicy {
+    pub unlock: bool,
+    pub verify: bool,
+    pub recovery_key: bool,
+}
+
 /// State shared with request handlers.
 pub(crate) struct State {
     events: RwLock<Option<Callback>>,
@@ -23,6 +31,8 @@ pub(crate) struct State {
     use_hello: bool,
     /// The copy and reveal limit.
     secret_limit: SecretLimit,
+    /// Enforced in the core from the verified/signed security settings.
+    secure_desktop: Mutex<SecureDesktopPolicy>,
 }
 
 impl State {
@@ -34,7 +44,22 @@ impl State {
             vaults: Mutex::new(Vaults::new(data_dir, false, false)),
             use_hello: false,
             secret_limit: SecretLimit::default(),
+            secure_desktop: Mutex::new(SecureDesktopPolicy::default()),
         }
+    }
+
+    pub(crate) fn secure_desktop_policy(&self) -> SecureDesktopPolicy {
+        *self
+            .secure_desktop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_secure_desktop_policy(&self, policy: SecureDesktopPolicy) {
+        *self
+            .secure_desktop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
     /// Delivers an event to the shell, if it registered a sink and has not shut down.
@@ -185,6 +210,7 @@ pub(crate) fn init(cfg: &[u8], events: Option<Callback>) -> P0Status {
             )),
             use_hello: !config.test_without_windows_hello,
             secret_limit: SecretLimit::default(),
+            secure_desktop: Mutex::new(SecureDesktopPolicy::default()),
         }),
     });
     P0_OK

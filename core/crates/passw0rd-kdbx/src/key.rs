@@ -134,9 +134,6 @@ impl CompositeKey {
             Base::Parts {
                 password: Some(h), ..
             } => Some(ct_eq(&h[..], &sha256_parts(&[password]))),
-            Base::Parts {
-                retry_empty: true, ..
-            } => Some(password.is_empty()),
             _ => None,
         }
     }

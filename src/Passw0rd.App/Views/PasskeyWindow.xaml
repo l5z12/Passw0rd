@@ -121,7 +121,45 @@
                     </Expander.Header>
                     <StackPanel Spacing="10">
                         <ComboBox x:Name="LockedVaultBox" Header="Vault" HorizontalAlignment="Stretch" ItemTemplate="{StaticResource VaultNameTemplate}" SelectionChanged="OnLockedVaultChanged" />
-                        <controls:SecureInputBox x:Name="Secret" Header="Master password" Submitted="OnSecretSubmitted" />
+                        <Grid x:Name="SecretRow">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <controls:SecureInputBox x:Name="Secret" Header="Master password" Submitted="OnSecretSubmitted" />
+                            <Button
+                                x:Name="SecureDesktopButton"
+                                Grid.Column="1"
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Bottom"
+                                Style="{StaticResource FieldIconButtonStyle}"
+                                Click="OnSecureDesktop"
+                                ToolTipService.ToolTip="Type it on the secure desktop, where keyloggers on your desktop can't see what you type"
+                                AutomationProperties.Name="Type it on the secure desktop">
+                                <FontIcon Glyph="&#xE765;" FontSize="16" />
+                            </Button>
+                        </Grid>
+                        <Border
+                            x:Name="SecureDesktopCard"
+                            Style="{StaticResource CardBorderStyle}"
+                            Padding="12,10"
+                            Visibility="Collapsed">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="&#xE765;" FontSize="18" Foreground="{ThemeResource Passw0rdBrandBrush}" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <TextBlock Text="Secure desktop input" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                    <TextBlock
+                                        x:Name="SecureDesktopDetail"
+                                        TextWrapping="Wrap"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />

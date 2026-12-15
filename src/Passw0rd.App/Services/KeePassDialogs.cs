@@ -438,7 +438,7 @@ internal static class KeePassDialogs
         });
         panel.Children.Add(keyFile.Panel);
         panel.Children.Add(yubikey);
-        panel.Children.Add(await Dialogs.HelloNoteAsync("Save"));
+        panel.Children.Add(Dialogs.HelloNote("Save", confirmsWithHello));
         panel.Children.Add(progress);
         panel.Children.Add(error);
         var dialog = new ContentDialog

@@ -17,8 +17,14 @@ public sealed class AppSettings
     public bool CaptureProtection { get; set; } = true;
     /// <summary>Simulated input (SendInput: on-screen keyboards, voice control, remote control, or another program) keeps the vaults unlocked too.</summary>
     public bool IdleCountsSimulatedInput { get; set; }
-    /// <summary>Master passwords are typed in Windows' prompt on the secure desktop, where other programs can't read keystrokes.</summary>
+    /// <summary>Master switch: type secrets on Passw0rd's isolated secure desktop (sub-settings choose which prompts).</summary>
     public bool SecureDesktopPassword { get; set; }
+    /// <summary>Use the secure desktop when unlocking a vault with its master password (when <see cref="SecureDesktopPassword"/> is on).</summary>
+    public bool SecureDesktopUnlock { get; set; } = true;
+    /// <summary>Use the secure desktop when verifying passwords, re-prompting, or confirming credential changes (when <see cref="SecureDesktopPassword"/> is on).</summary>
+    public bool SecureDesktopVerify { get; set; } = true;
+    /// <summary>Use the secure desktop when unlocking or verifying with a recovery key (when <see cref="SecureDesktopPassword"/> is on; paste doesn't work there).</summary>
+    public bool SecureDesktopRecoveryKey { get; set; }
     /// <summary>When Windows Hello unlock is turned on for a vault, offer Windows Hello first and prompt automatically (the default for vaults without their own setting).</summary>
     public bool PreferWindowsHello { get; set; } = true;
     /// <summary>Per-vault override of <see cref="PreferWindowsHello"/>, by upper-cased <c>VaultInfo.Path</c> (a file path, or <c>"bitwarden:"</c> and the user id). Missing: follow the global default.</summary>
@@ -176,11 +182,25 @@ public sealed class SettingsService
     public static string ProtectedText(AppSettings s)
     {
         ArgumentNullException.ThrowIfNull(s);
-        return string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        var text = string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"AutoLockMinutes={s.AutoLockMinutes}\nLockOnSystemLock={s.LockOnSystemLock}\nLockOnSleep={s.LockOnSleep}\nLockOnMinimize={s.LockOnMinimize}\nClipboardClearSeconds={s.ClipboardClearSeconds}\nCaptureProtection={s.CaptureProtection}\nIdleCountsSimulatedInput={s.IdleCountsSimulatedInput}\nSecureDesktopPassword={s.SecureDesktopPassword}\n");
+        // Only append secure-desktop sub-settings when they differ from defaults so existing
+        // signed configs remain valid on upgrade while any tamper still invalidates the signature.
+        if (!s.SecureDesktopUnlock)
+            text += "SecureDesktopUnlock=False\n";
+        if (!s.SecureDesktopVerify)
+            text += "SecureDesktopVerify=False\n";
+        if (s.SecureDesktopRecoveryKey)
+            text += "SecureDesktopRecoveryKey=True\n";
+        return text;
     }
 
+    public bool UseSecureDesktopForUnlock => Current.SecureDesktopPassword && Current.SecureDesktopUnlock;
+    public bool UseSecureDesktopForVerify => Current.SecureDesktopPassword && Current.SecureDesktopVerify;
+    public bool UseSecureDesktopForRecoveryKey => Current.SecureDesktopPassword && Current.SecureDesktopRecoveryKey;
+
     private static readonly string s_defaultText = ProtectedText(new AppSettings());
+    private readonly SemaphoreSlim _protectedGate = new(1, 1);
 
     /// <summary>Set at start when the security settings were reset (changed outside Passw0rd).</summary>
     public bool ProtectedSettingsReset { get; private set; }
@@ -199,6 +219,9 @@ public sealed class SettingsService
         s.CaptureProtection = d.CaptureProtection;
         s.IdleCountsSimulatedInput = d.IdleCountsSimulatedInput;
         s.SecureDesktopPassword = d.SecureDesktopPassword;
+        s.SecureDesktopUnlock = d.SecureDesktopUnlock;
+        s.SecureDesktopVerify = d.SecureDesktopVerify;
+        s.SecureDesktopRecoveryKey = d.SecureDesktopRecoveryKey;
         s.SecuritySignature = null;
     }
 
@@ -236,31 +259,56 @@ public sealed class SettingsService
     public async Task<(bool Saved, string? Error)> UpdateProtectedAsync(Action<AppSettings> change)
     {
         ArgumentNullException.ThrowIfNull(change);
-        var next = JsonSerializer.Deserialize(JsonSerializer.Serialize(Current, SettingsJsonContext.Default.AppSettings), SettingsJsonContext.Default.AppSettings)!;
-        change(next);
-        var text = ProtectedText(next);
-        string? signature = null;
-        if (text != s_defaultText)
+        await _protectedGate.WaitAsync();
+        try
         {
-            try
+            var next = JsonSerializer.Deserialize(JsonSerializer.Serialize(Current, SettingsJsonContext.Default.AppSettings), SettingsJsonContext.Default.AppSettings)!;
+            change(next);
+            var text = ProtectedText(next);
+            string? signature = null;
+            // Also sign when turning off SecureDesktopPassword so the Rust core updates its
+            // enforced SecureDesktopPolicy (with Windows Hello confirmation when set up).
+            var mustSyncCore = text != s_defaultText || Current.SecureDesktopPassword != next.SecureDesktopPassword;
+            if (mustSyncCore)
             {
-                signature = Convert.ToBase64String(await App.Core.SignSettingsAsync(System.Text.Encoding.UTF8.GetBytes(text)));
+                var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+                try
+                {
+                    var sig = Convert.ToBase64String(await App.Core.SignSettingsAsync(bytes));
+                    signature = text == s_defaultText ? null : sig;
+                }
+                catch (Passw0rd.Core.CoreException ex) when (ex.Code == ErrorCode.Unsupported)
+                {
+                    // No Windows Hello: verify updates the core's SecureDesktopPolicy without a signature.
+                    // Reject if Hello check failed transiently (SettingsTrust.Invalid) or IPC errored
+                    // so C# settings never diverge from the core's enforced policy.
+                    try
+                    {
+                        var trust = await App.Core.VerifySettingsAsync(bytes, []);
+                        if (trust == SettingsTrust.Invalid)
+                            return (false, "Could not verify security settings with Windows Hello.");
+                    }
+                    catch (Passw0rd.Core.CoreException verifyEx)
+                    {
+                        return (false, verifyEx.Message);
+                    }
+                }
+                catch (Passw0rd.Core.CoreException ex)
+                {
+                    return (false, ex.Code == ErrorCode.Cancelled ? null : ex.Message);
+                }
             }
-            catch (Passw0rd.Core.CoreException ex) when (ex.Code == ErrorCode.Unsupported)
+            Update(s =>
             {
-                // No Windows Hello: there is nothing to sign with.
-            }
-            catch (Passw0rd.Core.CoreException ex)
-            {
-                return (false, ex.Code == ErrorCode.Cancelled ? null : ex.Message);
-            }
+                change(s);
+                s.SecuritySignature = signature;
+            });
+            return (true, null);
         }
-        Update(s =>
+        finally
         {
-            change(s);
-            s.SecuritySignature = signature;
-        });
-        return (true, null);
+            _protectedGate.Release();
+        }
     }
 
     /// <summary>Applies <paramref name="change"/> and persists (atomic replace).</summary>

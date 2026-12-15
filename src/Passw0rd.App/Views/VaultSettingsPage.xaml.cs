@@ -424,13 +424,33 @@ public sealed partial class VaultSettingsPage : Page
         ShowVault();
     }
 
+    private bool _actionInFlight;
+
+    private async Task RunActionAsync(Func<Task> action)
+    {
+        if (_actionInFlight)
+            return;
+        _actionInFlight = true;
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _actionInFlight = false;
+        }
+    }
+
     private async void OnVerifyPassword(object sender, RoutedEventArgs e)
-        => await SecureDialogs.CheckPasswordAsync(Vault.Id);
+        => await RunActionAsync(() => SecureDialogs.CheckPasswordAsync(Vault.Id));
 
     private async void OnVerifyRecoveryKey(object sender, RoutedEventArgs e)
-        => await SecureDialogs.CheckRecoveryKeyAsync(Vault.Id);
+        => await RunActionAsync(() => SecureDialogs.CheckRecoveryKeyAsync(Vault.Id));
 
     private async void OnChangePassword(object sender, RoutedEventArgs e)
+        => await RunActionAsync(ChangePasswordAsync);
+
+    private async Task ChangePasswordAsync()
     {
         var vault = Vault;
         var confirmsWithHello = await HelloConfirmsApprovalsAsync();
@@ -450,7 +470,7 @@ public sealed partial class VaultSettingsPage : Page
                 SecureDialogs.MasterPasswordMinLength,
                 explanation,
                 Confirm: "Change",
-                Footer: await Dialogs.HelloNoteAsync("Change")),
+                Footer: Dialogs.HelloNote("Change", confirmsWithHello)),
             async (buffer, _) => changed = await App.Core.ChangePasswordAsync(vault.Id, buffer, App.Window.Hwnd));
         if (changed is null)
             return;
@@ -460,10 +480,11 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     private async void OnAddVaultKey(object sender, RoutedEventArgs e)
-    {
-        await HardwareKeyDialogs.AddVaultKeyAsync(Vault);
-        ShowVault();
-    }
+        => await RunActionAsync(async () =>
+        {
+            await HardwareKeyDialogs.AddVaultKeyAsync(Vault);
+            ShowVault();
+        });
 
     private async void OnDeviceBindingToggled(object sender, RoutedEventArgs e)
     {
@@ -491,6 +512,9 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     private async void OnNewRecoveryKey(object sender, RoutedEventArgs e)
+        => await RunActionAsync(NewRecoveryKeyAsync);
+
+    private async Task NewRecoveryKeyAsync()
     {
         var vault = Vault;
         var confirmsWithHello = await HelloConfirmsApprovalsAsync();
@@ -503,7 +527,7 @@ public sealed partial class VaultSettingsPage : Page
             Text = "Your current recovery key will stop working.",
             TextWrapping = TextWrapping.Wrap,
         });
-        panel.Children.Add(await Dialogs.HelloNoteAsync("Create"));
+        panel.Children.Add(Dialogs.HelloNote("Create", confirmsWithHello));
         var dialog = new ContentDialog
         {
             Title = "Create a new recovery key?",
