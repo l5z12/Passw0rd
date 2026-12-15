@@ -16,7 +16,7 @@ using Windows.System;
 namespace Passw0rd.App.Views;
 
 /// <summary>
-/// The shell's title bar: the menu button, icon and title on the left; search, centred on the
+/// The shell's title bar: back and menu buttons, icon and title on the left; search, centred on the
 /// window; the vault menu and Lock against the caption buttons.
 /// </summary>
 public sealed partial class ShellPage
@@ -90,6 +90,7 @@ public sealed partial class ShellPage
         _xamlRoot.Changed += OnXamlRootChanged;
         ShellTitleBar.LayoutUpdated += OnTitleBarLayoutUpdated;
         UpdateVaultButton();
+        UpdateBackButton();
         LayoutTitleBar();
     }
 
@@ -104,7 +105,27 @@ public sealed partial class ShellPage
             SetPassthrough([]);
     }
 
+    private void OnBackRequested(object sender, RoutedEventArgs e)
+    {
+        // Let ButtonBase finish its pointer release (Pressed -> Normal) before GoBackAsync disables it.
+        DispatcherQueue.TryEnqueue(() => _ = GoBackAsync());
+    }
+
     private void OnPaneToggleRequested(object sender, RoutedEventArgs e) => Nav.IsPaneOpen = !Nav.IsPaneOpen;
+
+    private void UpdateBackButton()
+    {
+        var previous = ContentFrame.BackStack.LastOrDefault();
+        BackButton.IsEnabled = previous is not null;
+        var label = previous?.SourcePageType switch
+        {
+            var t when t == typeof(HealthPage) => "Back to Health",
+            var t when t == typeof(SettingsPage) => "Back to Settings",
+            _ => "Back",
+        };
+        ToolTipService.SetToolTip(BackButton, label + " (Alt+Left)");
+        AutomationProperties.SetName(BackButton, label);
+    }
 
     /// <summary>Like the system title bar: the title and icon fade while another window is active.</summary>
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
@@ -165,8 +186,8 @@ public sealed partial class ShellPage
         if (_xamlRoot is not { } root)
             return;
         var scale = root.RasterizationScale;
-        var rects = new List<RectInt32>(4);
-        foreach (var element in new FrameworkElement[] { PaneButton, SearchBox, VaultButton, LockButton })
+        var rects = new List<RectInt32>(5);
+        foreach (var element in new FrameworkElement[] { BackButton, PaneButton, SearchBox, VaultButton, LockButton })
         {
             if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0)
                 continue;
@@ -345,6 +366,8 @@ public sealed partial class ShellPage
     /// <summary>The box searches the open item list; it follows that list's query (a Health drill-in starts empty).</summary>
     private void OnContentNavigated(object sender, NavigationEventArgs e)
     {
+        if (!_clearingBackStack)
+            UpdateBackButton();
         if (_itemsPage is { } old)
         {
             old.ViewModel.PropertyChanged -= OnItemsPropertyChanged;

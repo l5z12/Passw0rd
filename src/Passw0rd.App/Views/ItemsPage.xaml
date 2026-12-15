@@ -120,30 +120,10 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <!--
-                    Back shows only when another page opened this one. Its spacing is a margin:
-                    Grid.ColumnSpacing would still apply while it is collapsed.
-                -->
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <Button
-                        x:Name="BackButton"
-                        Style="{StaticResource SubtleButtonStyle}"
-                        Margin="-8,0,4,0"
-                        Padding="8"
-                        VerticalAlignment="Center"
-                        Visibility="Collapsed"
-                        Click="OnBack">
-                        <FontIcon Glyph="&#xE72B;" FontSize="14" />
-                    </Button>
-                    <TextBlock Grid.Column="1" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" AutomationProperties.HeadingLevel="Level1">
-                        <Run Text="{x:Bind ViewModel.Title}" />
-                        <Run Text="{x:Bind ViewModel.CountText, Mode=OneWay}" FontSize="14" FontWeight="Normal" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                    </TextBlock>
-                </Grid>
+                <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" AutomationProperties.HeadingLevel="Level1">
+                    <Run Text="{x:Bind ViewModel.Title}" />
+                    <Run Text="{x:Bind ViewModel.CountText, Mode=OneWay}" FontSize="14" FontWeight="Normal" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                </TextBlock>
                 <DropDownButton x:Name="NewButton" Grid.Column="1" Visibility="{x:Bind ViewModel.CanCreate}" Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="New item">
                     <StackPanel Style="{StaticResource IconLabelPanelStyle}">
                         <FontIcon Glyph="&#xE710;" Style="{StaticResource IconLabelGlyphStyle}" />

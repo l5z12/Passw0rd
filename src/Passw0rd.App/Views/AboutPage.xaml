@@ -7,26 +7,7 @@
 
     <ScrollViewer>
         <StackPanel Padding="36,24,36,36" Spacing="16">
-            <!-- Opened from Settings: Back returns there (as on an item opened from Health). -->
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Button
-                    x:Name="BackButton"
-                    Style="{StaticResource SubtleButtonStyle}"
-                    Margin="-8,0,4,4"
-                    Padding="8"
-                    VerticalAlignment="Center"
-                    Visibility="Collapsed"
-                    Click="OnBack"
-                    ToolTipService.ToolTip="Back to Settings (Alt+Left)"
-                    AutomationProperties.Name="Back to Settings">
-                    <FontIcon Glyph="&#xE72B;" FontSize="14" />
-                </Button>
-                <TextBlock Grid.Column="1" x:Uid="AboutTitle" Text="About Passw0rd" Style="{StaticResource PageTitleStyle}" VerticalAlignment="Center" />
-            </Grid>
+            <TextBlock x:Uid="AboutTitle" Text="About Passw0rd" Style="{StaticResource PageTitleStyle}" />
 
             <InfoBar
                 IsOpen="{x:Bind ViewModel.Error, Mode=OneWay, Converter={StaticResource NotNullConverter}}"

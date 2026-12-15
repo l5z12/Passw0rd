@@ -317,14 +317,25 @@ public sealed partial class ShellPage : Page
         _ => true,
     };
 
+    private bool _clearingBackStack;
+
     /// <summary>
     /// Opens a page from the menu. Menu pages are not a history: Back only returns from a page one of
-    /// them opened (an item from Health). Pages read the back stack once loaded, after this clears it.
+    /// them opened (an item from Health, or About from Settings).
     /// </summary>
     private void ShowPage(Type page, object? parameter)
     {
-        ContentFrame.Navigate(page, parameter, new SuppressNavigationTransitionInfo());
-        ContentFrame.BackStack.Clear();
+        _clearingBackStack = true;
+        try
+        {
+            ContentFrame.Navigate(page, parameter, new SuppressNavigationTransitionInfo());
+            ContentFrame.BackStack.Clear();
+        }
+        finally
+        {
+            _clearingBackStack = false;
+        }
+        UpdateBackButton();
     }
 
     private async Task GoBackAsync(bool toStart = false)
