@@ -61,6 +61,7 @@ public sealed partial class VaultSettingsPage : Page
             HelloToggle.IsEnabled = Vault.HelloEnabled;
             HelloDetail.Text = "Windows Hello is not set up on this device (Settings › Accounts › Sign-in options).";
             ShowPreferHello();
+        ShowVaultSecureDesktop();
         }
         _loading = false;
     }
@@ -77,7 +78,10 @@ public sealed partial class VaultSettingsPage : Page
         if (!account)
             ShowLockedName();
         var keePass = Vault.Kind == VaultKind.Kdbx;
+        VerifyAccountPasswordButton.Visibility = account && Vault.CanVerifyPassword ? Visibility.Visible : Visibility.Collapsed;
+        VerifyPasswordButton.Visibility = !account && Vault.CanVerifyPassword ? Visibility.Visible : Visibility.Collapsed;
         RecoveryRow.Visibility = account || keePass ? Visibility.Collapsed : Visibility.Visible;
+        VerifyRecoveryKeyButton.Visibility = !account && !keePass && Vault.HasRecoveryKey ? Visibility.Visible : Visibility.Collapsed;
         KeePassKeyRow.Visibility = KeePassEncryptionRow.Visibility = keePass ? Visibility.Visible : Visibility.Collapsed;
         if (keePass)
         {
@@ -93,6 +97,7 @@ public sealed partial class VaultSettingsPage : Page
         HelloToggle.IsEnabled = _helloAvailable || Vault.HelloEnabled;
         HelloExpander.IsExpanded = Vault.HelloEnabled;
         ShowPreferHello();
+        ShowVaultSecureDesktop();
         HardwareToggle.IsOn = Vault.HardwareUnlockEnabled;
         HardwareDetail.Text = Vault.HardwareUnlockEnabled
             ? (Vault.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey") + ", on this device only."
@@ -421,22 +426,54 @@ public sealed partial class VaultSettingsPage : Page
         ShowVault();
     }
 
-    private async void OnChangePassword(object sender, RoutedEventArgs e)
+    private bool _actionInFlight;
+
+    private async Task RunActionAsync(Func<Task> action)
     {
-        PasswordChanged? changed = null;
-        if (!await SecureDialogs.VerifyAsync("Change master password", "First, enter your current master password.", "Current master password",
-                buffer => App.Core.VerifyPasswordAsync(Vault.Id, buffer)))
+        if (_actionInFlight)
             return;
+        _actionInFlight = true;
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _actionInFlight = false;
+        }
+    }
+
+    private async void OnVerifyPassword(object sender, RoutedEventArgs e)
+        => await RunActionAsync(() => SecureDialogs.CheckPasswordAsync(Vault));
+
+    private async void OnVerifyRecoveryKey(object sender, RoutedEventArgs e)
+        => await RunActionAsync(() => SecureDialogs.CheckRecoveryKeyAsync(Vault));
+
+    private async void OnChangePassword(object sender, RoutedEventArgs e)
+        => await RunActionAsync(ChangePasswordAsync);
+
+    private async Task ChangePasswordAsync()
+    {
+        var vault = Vault;
+        var confirmsWithHello = await HelloConfirmsApprovalsAsync();
+        if (!confirmsWithHello
+            && !await SecureDialogs.VerifyLocalCredentialAsync("Change master password", vault))
+            return;
+        var explanation = vault.Kind == VaultKind.Kdbx
+            ? "Windows Hello, PIN and hardware-key unlock turn off on this PC. Any key file or YubiKey set for this database stays in place."
+            : "The vault also gets a new key, so older copies and backups that the old password opens show nothing saved from now on. "
+                + "Windows Hello, PIN and hardware-key unlock turn off on this PC, and you get a new recovery key. "
+                + "Other devices need the new password, and must open the vault again.";
+        PasswordChanged? changed = null;
         await SecureDialogs.NewSecretAsync(
             new SecureDialogs.NewSecretOptions(
                 "Change master password",
                 "New master password",
                 SecureDialogs.MasterPasswordMinLength,
-                "The vault also gets a new key, so older copies and backups that the old password opens show nothing saved from now on. "
-                    + "Windows Hello, PIN and hardware-key unlock turn off on this PC, and you get a new recovery key. "
-                    + "Other devices need the new password, and must open the vault again.",
-                Confirm: "Change"),
-            async (buffer, _) => changed = await App.Core.ChangePasswordAsync(Vault.Id, buffer));
+                explanation,
+                Confirm: "Change",
+                Footer: Dialogs.HelloNote("Change", confirmsWithHello)),
+            async (buffer, _) => changed = await App.Core.ChangePasswordAsync(vault.Id, buffer, App.Window.Hwnd));
         if (changed is null)
             return;
         Publish(changed.Vault);
@@ -445,10 +482,11 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     private async void OnAddVaultKey(object sender, RoutedEventArgs e)
-    {
-        await HardwareKeyDialogs.AddVaultKeyAsync(Vault);
-        ShowVault();
-    }
+        => await RunActionAsync(async () =>
+        {
+            await HardwareKeyDialogs.AddVaultKeyAsync(Vault);
+            ShowVault();
+        });
 
     private async void OnDeviceBindingToggled(object sender, RoutedEventArgs e)
     {
@@ -463,7 +501,8 @@ public sealed partial class VaultSettingsPage : Page
                 : "Afterwards the master password alone opens this vault file again, on any PC. The TPM key is deleted.",
             "Master password",
             async password => await App.Core.SetDeviceBindingAsync(vault.Id, password, bind),
-            bind ? "Tie to this PC" : "Untie");
+            bind ? "Tie to this PC" : "Untie",
+            vault: vault);
         if (!done)
         {
             _loading = true;
@@ -476,16 +515,55 @@ public sealed partial class VaultSettingsPage : Page
     }
 
     private async void OnNewRecoveryKey(object sender, RoutedEventArgs e)
+        => await RunActionAsync(NewRecoveryKeyAsync);
+
+    private async Task NewRecoveryKeyAsync()
     {
-        if (!await Dialogs.ConfirmAsync("Create a new recovery key?", "Your current recovery key will stop working.", "Create"))
+        var vault = Vault;
+        var confirmsWithHello = await HelloConfirmsApprovalsAsync();
+        if (!confirmsWithHello
+            && !await SecureDialogs.VerifyLocalCredentialAsync("Create a new recovery key", vault))
+            return;
+        var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Your current recovery key will stop working.",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(Dialogs.HelloNote("Create", confirmsWithHello));
+        var dialog = new ContentDialog
+        {
+            Title = "Create a new recovery key?",
+            Content = panel,
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        if (await Dialogs.ShowAsync(dialog) != ContentDialogResult.Primary)
             return;
         try
         {
-            await SecureDialogs.ShowRecoveryKeyAsync(await App.Core.RegenerateRecoveryKeyAsync(Vault.Id));
+            await SecureDialogs.ShowRecoveryKeyAsync(await App.Core.RegenerateRecoveryKeyAsync(vault.Id, App.Window.Hwnd));
+        }
+        catch (CoreException ex) when (ex.Code == ErrorCode.Cancelled)
+        {
+            // User dismissed Windows Hello.
         }
         catch (CoreException ex)
         {
             await Dialogs.ErrorAsync("Couldn't create a recovery key", ex);
+        }
+    }
+
+    private static async Task<bool> HelloConfirmsApprovalsAsync()
+    {
+        try
+        {
+            return (await App.Core.GetHelloStatusAsync()).ConfirmsApprovals;
+        }
+        catch (CoreException)
+        {
+            return false;
         }
     }
 
@@ -532,6 +610,173 @@ public sealed partial class VaultSettingsPage : Page
         bool? prefer = PreferHelloBox.SelectedIndex switch { 1 => true, 2 => false, _ => null };
         App.Settings.SetVaultPreferWindowsHello(_preferHelloPath, prefer);
         UpdatePreferHelloDetail();
+    }
+
+    private string _secureDesktopPath = "";
+    private bool _savingSecureDesktop;
+
+    private void ShowVaultSecureDesktop()
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            _secureDesktopPath = Vault.Path;
+            var hasRecovery = Vault.Kind == VaultKind.Local;
+            VaultSecureDesktopRecoveryCard.Visibility = hasRecovery ? Visibility.Visible : Visibility.Collapsed;
+            var cfg = App.Settings.VaultSecureDesktopFor(_secureDesktopPath);
+            VaultSecureDesktopModeBox.SelectedIndex = cfg switch
+            {
+                null => 0,
+                { Enabled: true } => 1,
+                { Enabled: false } => 2,
+            };
+            var s = App.Settings.Current;
+            VaultSecureDesktopUnlockToggle.IsOn = cfg?.Unlock ?? s.SecureDesktopUnlock;
+            VaultSecureDesktopVerifyToggle.IsOn = cfg?.Verify ?? s.SecureDesktopVerify;
+            VaultSecureDesktopRecoveryToggle.IsOn = cfg?.RecoveryKey ?? s.SecureDesktopRecoveryKey;
+            SyncVaultSecureDesktopChrome(cfg);
+            VaultSecureDesktopExpander.IsExpanded = cfg?.Enabled == true;
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+    }
+
+    private void SyncVaultSecureDesktopChrome(VaultSecureDesktopConfig? cfg)
+    {
+        var customOn = cfg?.Enabled == true;
+        VaultSecureDesktopModeBox.IsEnabled = !_savingSecureDesktop;
+        VaultSecureDesktopUnlockCard.IsEnabled = !_savingSecureDesktop && customOn;
+        VaultSecureDesktopVerifyCard.IsEnabled = !_savingSecureDesktop && customOn;
+        VaultSecureDesktopRecoveryCard.IsEnabled = !_savingSecureDesktop && customOn;
+        var hasRecovery = Vault.Kind == VaultKind.Local;
+        VaultSecureDesktopDetail.Text = cfg switch
+        {
+            null => DescribeDefaultSecureDesktop(hasRecovery),
+            { Enabled: false } => "Always off for this vault (normal window input; you can still switch to secure desktop per prompt).",
+            { Enabled: true } => DescribeCustomSecureDesktop(cfg, hasRecovery),
+        };
+    }
+
+    private static string DescribeDefaultSecureDesktop(bool hasRecovery)
+    {
+        var s = App.Settings.Current;
+        if (!s.SecureDesktopPassword)
+            return "Follows Settings (currently off).";
+        var parts = new List<string>(3);
+        if (s.SecureDesktopUnlock)
+            parts.Add("unlocking");
+        if (s.SecureDesktopVerify)
+            parts.Add("verifying");
+        if (hasRecovery && s.SecureDesktopRecoveryKey)
+            parts.Add("recovery key");
+        return parts.Count == 0
+            ? "Follows Settings (currently on, no prompts selected)."
+            : $"Follows Settings (currently on: {string.Join(", ", parts)}).";
+    }
+
+    private static string DescribeCustomSecureDesktop(VaultSecureDesktopConfig cfg, bool hasRecovery)
+    {
+        var parts = new List<string>(3);
+        if (cfg.Unlock)
+            parts.Add("unlocking");
+        if (cfg.Verify)
+            parts.Add("verifying");
+        if (hasRecovery && cfg.RecoveryKey)
+            parts.Add("recovery key");
+        return parts.Count == 0
+            ? "Always on for this vault, with no prompts selected below."
+            : $"Always on for this vault ({string.Join(", ", parts)}).";
+    }
+
+    private async Task SaveVaultSecureDesktopAsync(VaultSecureDesktopConfig? next, bool expandIfSaved = false)
+    {
+        if (_savingSecureDesktop)
+            return;
+        var path = _secureDesktopPath;
+        _savingSecureDesktop = true;
+        SyncVaultSecureDesktopChrome(next);
+        try
+        {
+            var (saved, error) = await App.Settings.SetVaultSecureDesktopAsync(path, next);
+            if (!saved && error is not null)
+                await Dialogs.InfoAsync("Setting not changed", error);
+            if (saved && expandIfSaved && App.Vaults.Current?.Path == path)
+                VaultSecureDesktopExpander.IsExpanded = true;
+        }
+        finally
+        {
+            _savingSecureDesktop = false;
+            if (App.Vaults.Current?.Path == path)
+            {
+                var wasLoading = _loading;
+                _loading = true;
+                try
+                {
+                    var current = App.Settings.VaultSecureDesktopFor(path);
+                    VaultSecureDesktopModeBox.SelectedIndex = current switch
+                    {
+                        null => 0,
+                        { Enabled: true } => 1,
+                        { Enabled: false } => 2,
+                    };
+                    var s = App.Settings.Current;
+                    VaultSecureDesktopUnlockToggle.IsOn = current?.Unlock ?? s.SecureDesktopUnlock;
+                    VaultSecureDesktopVerifyToggle.IsOn = current?.Verify ?? s.SecureDesktopVerify;
+                    VaultSecureDesktopRecoveryToggle.IsOn = current?.RecoveryKey ?? s.SecureDesktopRecoveryKey;
+                    SyncVaultSecureDesktopChrome(current);
+                    if (current?.Enabled != true)
+                        VaultSecureDesktopExpander.IsExpanded = false;
+                }
+                finally
+                {
+                    _loading = wasLoading;
+                }
+            }
+        }
+    }
+
+    private async void OnVaultSecureDesktopModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || _savingSecureDesktop || VaultSecureDesktopModeBox.SelectedIndex < 0)
+            return;
+        var s = App.Settings.Current;
+        var existing = App.Settings.VaultSecureDesktopFor(_secureDesktopPath);
+        VaultSecureDesktopConfig? next = VaultSecureDesktopModeBox.SelectedIndex switch
+        {
+            1 => new VaultSecureDesktopConfig
+            {
+                Enabled = true,
+                Unlock = existing?.Unlock ?? s.SecureDesktopUnlock,
+                Verify = existing?.Verify ?? s.SecureDesktopVerify,
+                RecoveryKey = existing?.RecoveryKey ?? s.SecureDesktopRecoveryKey,
+            },
+            2 => new VaultSecureDesktopConfig
+            {
+                Enabled = false,
+                Unlock = existing?.Unlock ?? s.SecureDesktopUnlock,
+                Verify = existing?.Verify ?? s.SecureDesktopVerify,
+                RecoveryKey = existing?.RecoveryKey ?? s.SecureDesktopRecoveryKey,
+            },
+            _ => null,
+        };
+        await SaveVaultSecureDesktopAsync(next, expandIfSaved: next?.Enabled == true);
+    }
+
+    private async void OnVaultSecureDesktopSubToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _savingSecureDesktop || VaultSecureDesktopModeBox.SelectedIndex != 1)
+            return;
+        var next = new VaultSecureDesktopConfig
+        {
+            Enabled = true,
+            Unlock = VaultSecureDesktopUnlockToggle.IsOn,
+            Verify = VaultSecureDesktopVerifyToggle.IsOn,
+            RecoveryKey = VaultSecureDesktopRecoveryToggle.IsOn,
+        };
+        await SaveVaultSecureDesktopAsync(next);
     }
 
     private async void OnHelloToggled(object sender, RoutedEventArgs e)

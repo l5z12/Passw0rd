@@ -104,6 +104,18 @@ impl CompositeKey {
         )
     }
 
+    /// Whether this session knows a password part that [`Self::password_matches`] can check.
+    #[must_use]
+    pub fn can_verify_password(&self) -> bool {
+        matches!(
+            &self.base,
+            Base::Parts {
+                password: Some(_),
+                ..
+            }
+        )
+    }
+
     /// What PIN / Windows Hello keep to reopen the database: SHA-256 of the password and key
     /// file parts. `None` with a hardware key (its response depends on each file's seed).
     #[must_use]
@@ -122,9 +134,6 @@ impl CompositeKey {
             Base::Parts {
                 password: Some(h), ..
             } => Some(ct_eq(&h[..], &sha256_parts(&[password]))),
-            Base::Parts {
-                retry_empty: true, ..
-            } => Some(password.is_empty()),
             _ => None,
         }
     }

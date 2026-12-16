@@ -55,7 +55,15 @@ fn is_prompt_unsafe(c: char) -> bool {
 
 /// Keeps untrusted vault and file names single-line and free of control or bidi-override
 /// characters before interpolating them into the Windows Hello confirmation message.
-fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
+    sanitize_prompt_text_with_limit(raw, fallback, 80)
+}
+
+pub(crate) fn sanitize_prompt_text_with_limit(
+    raw: &str,
+    fallback: &str,
+    max_chars: usize,
+) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if is_prompt_unsafe(c) { ' ' } else { c })
@@ -64,9 +72,8 @@ fn sanitize_prompt_text(raw: &str, fallback: &str) -> String {
     if collapsed.is_empty() {
         return fallback.to_owned();
     }
-    const MAX_CHARS: usize = 80;
     let mut chars = collapsed.chars();
-    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         format!("{head}\u{2026}")
     } else {

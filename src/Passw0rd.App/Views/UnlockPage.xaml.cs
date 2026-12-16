@@ -20,11 +20,15 @@ public sealed partial class UnlockPage : Page
     private bool _helloAvailable;
     private bool _autoPrompted;
     private bool _waitForActivation;
+    private bool _secureDesktopActive;
+    private string? _defaultUnlockText;
 
     public UnlockPage()
     {
         InitializeComponent();
+        _defaultUnlockText = UnlockButtonText.Text;
         Loaded += OnLoaded;
+        SizeChanged += (_, _) => UpdateRecoveryLayout();
         Unloaded += OnUnloaded;
     }
 
@@ -156,17 +160,18 @@ public sealed partial class UnlockPage : Page
     private void SetMode(Mode mode)
     {
         _mode = mode;
+        _secureDesktopActive = false;
         var v = Vault;
         var helloMode = mode == Mode.Hello;
         if (!helloMode)
             _waitForActivation = false;
-        Secret.Clear();
+        Secret.ReleaseBuffer();
+        RecoverySecret.ReleaseBuffer();
         // A placeholder rather than a header: the field is the page's only input, so a left-aligned
         // label above it only broke up the centred column. It is also the field's accessible name.
         Secret.PlaceholderText = mode switch
         {
             Mode.Pin => "PIN",
-            Mode.Recovery => "Recovery key (XXXX-XXXX-…)",
             _ => "Master password",
         };
         UsePasswordLink.Visibility = mode != Mode.Password ? Visibility.Visible : Visibility.Collapsed;
@@ -177,26 +182,75 @@ public sealed partial class UnlockPage : Page
         LinkRow.Visibility = UsePasswordLink.Visibility == Visibility.Visible || UsePinLink.Visibility == Visibility.Visible || UseRecoveryLink.Visibility == Visibility.Visible
             ? Visibility.Visible
             : Visibility.Collapsed;
-        // With the secure desktop setting on, the master password is never typed in this window.
-        SecretRow.Visibility = helloMode || AskOnSecureDesktop ? Visibility.Collapsed : Visibility.Visible;
+        // With the secure desktop setting on (or once switched to secure desktop), the secret is
+        // never typed in this window.
+        UpdateInputSurface(helloMode);
         SecureDesktopButton.Visibility = mode == Mode.Password ? Visibility.Visible : Visibility.Collapsed;
         UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
         HelloPrimaryButton.Visibility = helloMode ? Visibility.Visible : Visibility.Collapsed;
         HelloButton.Visibility = !helloMode && _helloAvailable && v?.HelloEnabled == true ? Visibility.Visible : Visibility.Collapsed;
         Error.IsOpen = false;
+        var recoveryMode = mode == Mode.Recovery;
+        var sd = UseSecureDesktop;
         if (helloMode)
             HelloPrimaryButton.Focus(FocusState.Programmatic);
-        else if (!AskOnSecureDesktop)
+        else if (recoveryMode && !sd)
+            RecoverySecret.FocusFirst();
+        else if (!sd)
             Secret.Focus(FocusState.Programmatic);
     }
 
-    /// <summary>The master password is asked on Passw0rd's own desktop (setting) rather than in this window.</summary>
-    private bool AskOnSecureDesktop => _mode == Mode.Password && App.Settings.Current.SecureDesktopPassword;
+    private void UpdateInputSurface(bool helloMode)
+    {
+        var recoveryMode = _mode == Mode.Recovery;
+        var sd = !helloMode && UseSecureDesktop;
+        var showSecret = !helloMode && !recoveryMode && !sd;
+        var showRecovery = recoveryMode && !sd;
+
+        Secret.IsEnabled = showSecret;
+        RecoverySecret.IsEnabled = showRecovery;
+        SecretRow.Visibility = showSecret ? Visibility.Visible : Visibility.Collapsed;
+        RecoveryRow.Visibility = showRecovery ? Visibility.Visible : Visibility.Collapsed;
+        SecureDesktopCard.Visibility = sd ? Visibility.Visible : Visibility.Collapsed;
+        if (sd)
+        {
+            SecureDesktopDetail.Text = _secureDesktopActive && !AskOnSecureDesktop
+                ? "Normal-window input is closed while you type on the isolated Windows secure desktop."
+                : (recoveryMode
+                    ? "Your recovery key will be entered on the isolated Windows secure desktop."
+                    : "Your master password will be entered on the isolated Windows secure desktop.");
+        }
+        UnlockButtonText.Text = sd ? "Unlock on secure desktop" : (_defaultUnlockText is { Length: > 0 } label ? label : "Unlock");
+        UpdateRecoveryLayout();
+    }
+
+    /// <summary>The secret is asked on Passw0rd's own desktop (setting) rather than in this window.</summary>
+    private bool AskOnSecureDesktop =>
+        (_mode == Mode.Password && App.Settings.UseSecureDesktopForUnlockOf(Vault))
+        || (_mode == Mode.Recovery && App.Settings.UseSecureDesktopForRecoveryKeyOf(Vault));
+
+    private bool UseSecureDesktop => AskOnSecureDesktop || _secureDesktopActive;
+
+    /// <summary>Widens the centered column to fit all 13 recovery boxes on 1 row when the window has room.</summary>
+    private void UpdateRecoveryLayout()
+    {
+        if (_mode == Mode.Recovery && !UseSecureDesktop)
+        {
+            var available = ActualWidth > 0 ? ActualWidth - 72 : 900;
+            var width = Controls.RecoveryKeyInputBox.WidthFor(available);
+            ContentColumn.MaxWidth = Math.Max(400, width);
+            RecoverySecret.SetMaxWidth(width);
+        }
+        else
+        {
+            ContentColumn.MaxWidth = 400;
+        }
+    }
 
     private void SetControlsEnabled(bool enabled)
     {
         UnlockButton.IsEnabled = HelloPrimaryButton.IsEnabled = HelloButton.IsEnabled = HardwareButton.IsEnabled = enabled;
-        VaultPicker.IsEnabled = UsePasswordLink.IsEnabled = UsePinLink.IsEnabled = UseRecoveryLink.IsEnabled = SecureDesktopButton.IsEnabled = enabled;
+        VaultPicker.IsEnabled = UsePasswordLink.IsEnabled = UsePinLink.IsEnabled = UseRecoveryLink.IsEnabled = SecureDesktopButton.IsEnabled = RecoverySecureDesktopLink.IsEnabled = enabled;
     }
 
     private async Task UnlockAsync(Func<Task> unlock, bool isHello = false)
@@ -210,6 +264,7 @@ public sealed partial class UnlockPage : Page
         var needsKey = _mode == Mode.Password && ((_isKeePass && YubiKeyBox.SelectedIndex > 0) || Vault?.RequiresHardwareKey == true);
         TouchHint.Visibility = needsKey ? Visibility.Visible : Visibility.Collapsed;
         SetControlsEnabled(false);
+        var restoreFocus = false;
         try
         {
             await unlock(); // On success the window navigates away from this page.
@@ -267,26 +322,51 @@ public sealed partial class UnlockPage : Page
                 Secret.Clear();
                 Error.Message = Dialogs.Describe(ex);
                 Error.IsOpen = ex.Code != ErrorCode.Cancelled;
-                if (_mode == Mode.Hello)
-                    HelloPrimaryButton.Focus(FocusState.Programmatic);
-                else if (!AskOnSecureDesktop)
-                    Secret.Focus(FocusState.Programmatic);
+                restoreFocus = true;
             }
         }
         finally
         {
             _busy = false;
+            _secureDesktopActive = false;
             Busy.Visibility = Visibility.Collapsed;
             TouchHint.Visibility = Visibility.Collapsed;
             SetControlsEnabled(true);
+            if (IsLoaded)
+            {
+                UpdateInputSurface(_mode == Mode.Hello);
+                if (restoreFocus && Vault?.Id == vaultId)
+                {
+                    if (_mode == Mode.Hello)
+                        HelloPrimaryButton.Focus(FocusState.Programmatic);
+                    else if (UseSecureDesktop)
+                        UnlockButton.Focus(FocusState.Programmatic);
+                    else if (_mode == Mode.Recovery)
+                        RecoverySecret.FocusFirst();
+                    else
+                        Secret.Focus(FocusState.Programmatic);
+                }
+            }
         }
     }
 
     private async void OnUnlock(object sender, RoutedEventArgs e)
     {
-        if (AskOnSecureDesktop)
+        if (UseSecureDesktop)
         {
             await UnlockOnSecureDesktopAsync();
+            return;
+        }
+        if (_mode == Mode.Recovery)
+        {
+            if (!RecoverySecret.IsComplete)
+            {
+                Error.Message = "Enter all 13 groups (52 characters) of your recovery key.";
+                Error.IsOpen = true;
+                RecoverySecret.FocusFirst();
+                return;
+            }
+            await UnlockWithAsync(RecoverySecret.Buffer, fromSecureDesktop: false);
             return;
         }
         var keePass = _isKeePass && _mode == Mode.Password;
@@ -297,38 +377,85 @@ public sealed partial class UnlockPage : Page
             Secret.Focus(FocusState.Programmatic);
             return;
         }
-        await UnlockWithAsync(Secret.Buffer);
+        await UnlockWithAsync(Secret.Buffer, fromSecureDesktop: false);
     }
 
-    private async void OnSecureDesktop(object sender, RoutedEventArgs e) => await UnlockOnSecureDesktopAsync();
+    private async void OnSecureDesktop(object sender, RoutedEventArgs e)
+        => await UnlockOnSecureDesktopAsync();
 
     /// <summary>
     /// Windows' password prompt on the secure desktop: keyloggers and other programs on the normal
-    /// desktop can't read the keystrokes, and the text goes straight into the core.
+    /// desktop can't read the keystrokes, and the text goes straight into the core. While the
+    /// prompt is open, the normal WinUI input interface is immediately wiped and removed; if the
+    /// user cancels (and settings don't enforce secure desktop), it returns to normal.
     /// </summary>
     private async Task UnlockOnSecureDesktopAsync()
     {
         if (_busy || Vault is not { } v)
             return;
-        SecureInputBuffer typed;
+        var vaultId = v.Id;
+        _busy = true;
+        _secureDesktopActive = true;
+        Error.IsOpen = false;
+        Busy.Visibility = Visibility.Visible;
+        SetControlsEnabled(false);
+        Secret.ReleaseBuffer();
+        RecoverySecret.ReleaseBuffer();
+        UpdateInputSurface(helloMode: false);
+
+        SecureInputBuffer? typed = null;
+        var handoff = false;
         try
         {
+            var isRecovery = _mode == Mode.Recovery;
+            var promptMessage = isRecovery
+                ? $"Type the 13-group recovery key for {v.Name}."
+                : $"Type the master password for {v.Name}.";
             typed = await App.Core.PromptSecureDesktopAsync(
                 "Unlock " + v.Name,
-                $"Type the master password for {v.Name}.",
-                ((FrameworkElement)App.Window.Content).ActualTheme == ElementTheme.Dark);
+                promptMessage,
+                ((FrameworkElement)App.Window.Content).ActualTheme == ElementTheme.Dark,
+                recoveryKey: isRecovery);
+            if (IsLoaded && Vault?.Id == vaultId)
+                handoff = true;
         }
         catch (CoreException ex)
         {
-            Error.Message = Dialogs.Describe(ex);
-            Error.IsOpen = ex.Code != ErrorCode.Cancelled;
-            return;
+            if (IsLoaded && Vault?.Id == vaultId)
+            {
+                Error.Message = Dialogs.Describe(ex);
+                Error.IsOpen = ex.Code != ErrorCode.Cancelled;
+            }
         }
-        using (typed)
-            await UnlockWithAsync(typed);
+        finally
+        {
+            _busy = false;
+            if (!handoff)
+            {
+                typed?.Dispose();
+                _secureDesktopActive = false;
+                Busy.Visibility = Visibility.Collapsed;
+                SetControlsEnabled(true);
+                if (IsLoaded && Vault?.Id == vaultId)
+                {
+                    UpdateInputSurface(_mode == Mode.Hello);
+                    if (UseSecureDesktop)
+                        UnlockButton.Focus(FocusState.Programmatic);
+                    else if (_mode == Mode.Recovery)
+                        RecoverySecret.FocusFirst();
+                    else if (_mode != Mode.Hello)
+                        Secret.Focus(FocusState.Programmatic);
+                }
+            }
+        }
+        if (handoff && typed is not null)
+        {
+            using (typed)
+                await UnlockWithAsync(typed, fromSecureDesktop: true);
+        }
     }
 
-    private async Task UnlockWithAsync(SecureInputBuffer buffer)
+    private async Task UnlockWithAsync(SecureInputBuffer buffer, bool fromSecureDesktop)
     {
         var keePass = _isKeePass && _mode == Mode.Password;
         var keyFile = keePass && KeyFileBox.Text.Length > 0 ? KeyFileBox.Text : null;
@@ -338,7 +465,7 @@ public sealed partial class UnlockPage : Page
             var path = Vault?.Path ?? "";
             await UnlockAsync(async () =>
             {
-                await App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockKeePassAsync(id, buffer, keyFile, KeePassDialogs.Slot(slot)));
+                await App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockKeePassAsync(id, buffer, keyFile, KeePassDialogs.Slot(slot), requireSecureDesktop: fromSecureDesktop));
                 App.Settings.RememberKeePassKey(path, keyFile, slot);
             });
             return;
@@ -346,8 +473,8 @@ public sealed partial class UnlockPage : Page
         await UnlockAsync(() => App.Vaults.UnlockCurrentAsync(_mode switch
         {
             Mode.Pin => (core, id) => core.UnlockWithPinAsync(id, buffer),
-            Mode.Recovery => (core, id) => core.UnlockWithRecoveryKeyAsync(id, buffer),
-            _ => (core, id) => core.UnlockWithPasswordAsync(id, buffer, App.Window.Hwnd),
+            Mode.Recovery => (core, id) => core.UnlockWithRecoveryKeyAsync(id, buffer, requireSecureDesktop: fromSecureDesktop),
+            _ => (core, id) => core.UnlockWithPasswordAsync(id, buffer, App.Window.Hwnd, requireSecureDesktop: fromSecureDesktop),
         }));
     }
 

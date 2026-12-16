@@ -105,6 +105,7 @@ internal static class HardwareKeyDialogs
     public static async Task AddVaultKeyAsync(VaultInfo vault)
     {
         ArgumentNullException.ThrowIfNull(vault);
+        var useSecureDesktop = App.Settings.UseSecureDesktopForVerifyOf(vault);
         var password = new SecureInputBox { Header = "Master password" };
         var box = KeyBox();
         var require = new CheckBox
@@ -118,13 +119,32 @@ internal static class HardwareKeyDialogs
             Text = "The key is stored in the vault file, so it works on every device. Add a second key as a backup; the recovery key still opens the vault without one.",
             TextWrapping = TextWrapping.Wrap,
         });
-        panel.Children.Add(password);
+        if (useSecureDesktop)
+        {
+            panel.Children.Add(SecureDialogs.CreateSecureDesktopCard(
+                "Secure desktop input",
+                "Your master password will be entered on the isolated Windows secure desktop."));
+        }
+        else
+        {
+            panel.Children.Add(password);
+            password.Loaded += (_, _) => password.Focus(FocusState.Programmatic);
+        }
         panel.Children.Add(box);
         panel.Children.Add(require);
         panel.Children.Add(Caption(Help));
-        password.Loaded += (_, _) => password.Focus(FocusState.Programmatic);
         await RunAsync("Add a security key", "Add", panel, async () =>
         {
+            if (useSecureDesktop)
+            {
+                using var typed = await App.Core.PromptSecureDesktopAsync(
+                    "Add a security key",
+                    "Type your master password to add this security key.",
+                    ((FrameworkElement)App.Window.Content).ActualTheme == ElementTheme.Dark,
+                    confirmLabel: "Add");
+                App.Vaults.Publish(await App.Core.AddVaultHardwareKeyAsync(vault.Id, typed, KeyFrom(box), require.IsChecked == true, App.Window.Hwnd));
+                return;
+            }
             if (password.Length == 0)
                 throw new InvalidOperationException("Enter the master password.");
             App.Vaults.Publish(await App.Core.AddVaultHardwareKeyAsync(vault.Id, password.Buffer, KeyFrom(box), require.IsChecked == true, App.Window.Hwnd));
@@ -142,6 +162,7 @@ internal static class HardwareKeyDialogs
             $"Remove {Describe(slot.Kind, slot.Serial, slot.Slot)} from this vault?" + (last ? " Afterwards the master password alone opens the vault." : ""),
             "Master password",
             async buffer => App.Vaults.Publish(await App.Core.RemoveVaultHardwareKeyAsync(vault.Id, buffer, (uint)index)),
-            confirm: "Remove");
+            confirm: "Remove",
+            vault: vault);
     }
 }

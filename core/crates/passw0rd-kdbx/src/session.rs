@@ -266,6 +266,14 @@ impl KdbxVault {
         Ok(())
     }
 
+    /// Whether [`Self::verify_password`] can check a master password in this session.
+    #[must_use]
+    pub fn can_verify_password(&self) -> bool {
+        self.unlocked
+            .as_ref()
+            .is_some_and(|u| u.key.can_verify_password())
+    }
+
     /// Checks the master password of an unlocked database (item re-prompt).
     pub fn verify_password(&self, password: &[u8]) -> Result<()> {
         match self.unlocked()?.key.password_matches(password) {
@@ -422,6 +430,24 @@ impl KdbxVault {
             Ok(())
         })
         .map(|_| ())
+    }
+
+    /// Checks that a credential change is valid without touching the database or hardware key.
+    pub fn check_credential_change(
+        &self,
+        password: Option<&[u8]>,
+        key_file: KeyFileChange<'_>,
+        hardware_after: Option<bool>,
+    ) -> Result<()> {
+        let u = self.unlocked()?;
+        let key = u.key.changed(password, key_file)?;
+        let will_have_hardware = hardware_after.unwrap_or_else(|| u.key.has_hardware_key());
+        if !key.has_any_part() && !will_have_hardware {
+            return Err(VaultError::Invalid(
+                "a KeePass database needs a password, a key file or a hardware key".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Changes the password (`Some`; empty = none) and/or key file and/or hardware key. The KDF

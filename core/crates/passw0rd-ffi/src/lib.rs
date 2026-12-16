@@ -253,6 +253,58 @@ pub extern "C" fn p0_secure_input_free(id: u64) -> i32 {
     guard_i32(|| secure_input::free(id))
 }
 
+/// Creates an empty 13×4 grouped recovery-key buffer (returns 0 while secure desktop is active).
+#[unsafe(no_mangle)]
+pub extern "C" fn p0_secure_input_new_recovery() -> u64 {
+    catch_unwind(secure_input::create_recovery).unwrap_or(0)
+}
+
+/// Inserts one Crockford base32 UTF-16 code unit into a recovery-key buffer at `(group, pos)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p0_secure_input_recovery_insert(id: u64, group: u32, pos: u32, unit: u16) -> i32 {
+    guard_i32(|| secure_input::recovery_insert(id, group, pos, unit))
+}
+
+/// Deletes one character from a recovery-key buffer (`forward != 0` for Delete, `0` for Backspace).
+#[unsafe(no_mangle)]
+pub extern "C" fn p0_secure_input_recovery_delete(
+    id: u64,
+    group: u32,
+    pos: u32,
+    forward: i32,
+) -> i32 {
+    guard_i32(|| secure_input::recovery_delete(id, group, pos, forward != 0))
+}
+
+/// Pastes the clipboard directly into a recovery-key buffer starting at `start_group`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p0_secure_input_recovery_paste(id: u64, start_group: u32) -> i32 {
+    guard_i32(|| secure_input::recovery_paste(id, start_group))
+}
+
+/// Reads a recovery-key group's length (`0..=4`). Only writes ASCII UTF-16 code units into
+/// `out_units` when `reveal != 0` and `out_units` is non-null.
+///
+/// # Safety
+/// When `reveal != 0` and `out_units` is non-null, `out_units` must point to 4 writable `u16`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p0_secure_input_recovery_group(
+    id: u64,
+    group: u32,
+    reveal: i32,
+    out_units: *mut u16,
+) -> i32 {
+    guard_i32(|| {
+        let out = if reveal != 0 && !out_units.is_null() {
+            // SAFETY: caller guarantees `out_units` points to 4 writable `u16` elements.
+            Some(unsafe { &mut *out_units.cast::<[u16; 4]>() })
+        } else {
+            None
+        };
+        secure_input::recovery_group(id, group, reveal != 0, out)
+    })
+}
+
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len > 0`.
 unsafe fn input_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {

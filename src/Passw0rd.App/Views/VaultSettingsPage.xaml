@@ -51,7 +51,10 @@
                 <StackPanel x:Name="AccountSecurityPanel" Spacing="6">
                     <toolkit:SettingsCard Header="Master password" Description="Changing it logs out every session of the account.">
                         <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
-                        <Button Content="Change…" Click="OnChangeAccountPassword" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="VerifyAccountPasswordButton" Content="Verify…" Click="OnVerifyPassword" />
+                            <Button Content="Change…" Click="OnChangeAccountPassword" />
+                        </StackPanel>
                     </toolkit:SettingsCard>
                     <toolkit:SettingsCard Header="Encryption key settings">
                         <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE713;" /></toolkit:SettingsCard.HeaderIcon>
@@ -114,7 +117,10 @@
             </toolkit:SettingsExpander>
             <toolkit:SettingsCard x:Name="PasswordRow" Header="Master password" Description="Protects the vault file everywhere it is copied.">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8D7;" /></toolkit:SettingsCard.HeaderIcon>
-                <Button Content="Change…" Click="OnChangePassword" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="VerifyPasswordButton" Content="Verify…" Click="OnVerifyPassword" />
+                    <Button Content="Change…" Click="OnChangePassword" />
+                </StackPanel>
             </toolkit:SettingsCard>
             <toolkit:SettingsCard x:Name="KeePassKeyRow" Header="Key file and YubiKey" Visibility="Collapsed">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE8E5;" /></toolkit:SettingsCard.HeaderIcon>
@@ -149,7 +155,10 @@
             </toolkit:SettingsCard>
             <toolkit:SettingsCard x:Name="RecoveryRow" Header="Recovery key" Description="Creating a new one makes the old key stop working.">
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE777;" /></toolkit:SettingsCard.HeaderIcon>
-                <Button Content="Create new…" Click="OnNewRecoveryKey" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="VerifyRecoveryKeyButton" Content="Verify…" Click="OnVerifyRecoveryKey" />
+                    <Button Content="Create new…" Click="OnNewRecoveryKey" />
+                </StackPanel>
             </toolkit:SettingsCard>
 
             <TextBlock Text="Unlock on this device" Style="{StaticResource SectionHeaderStyle}" />
@@ -179,6 +188,26 @@
                 <toolkit:SettingsCard.Description><TextBlock x:Name="HardwareDetail" Text="A YubiKey or FIDO2 security key, on this device only." /></toolkit:SettingsCard.Description>
                 <ToggleSwitch x:Name="HardwareToggle" AutomationProperties.Name="Unlock with a hardware key" Toggled="OnHardwareToggled" />
             </toolkit:SettingsCard>
+            <toolkit:SettingsExpander x:Name="VaultSecureDesktopExpander" Header="Type secrets on the secure desktop">
+                <toolkit:SettingsExpander.HeaderIcon><FontIcon Glyph="&#xE765;" /></toolkit:SettingsExpander.HeaderIcon>
+                <toolkit:SettingsExpander.Description><TextBlock x:Name="VaultSecureDesktopDetail" TextWrapping="Wrap" /></toolkit:SettingsExpander.Description>
+                <ComboBox x:Name="VaultSecureDesktopModeBox" MinWidth="160" SelectionChanged="OnVaultSecureDesktopModeChanged" AutomationProperties.Name="Secure desktop for this vault">
+                    <ComboBoxItem Content="Use default" />
+                    <ComboBoxItem Content="Always on" />
+                    <ComboBoxItem Content="Always off" />
+                </ComboBox>
+                <toolkit:SettingsExpander.Items>
+                    <toolkit:SettingsCard x:Name="VaultSecureDesktopUnlockCard" Header="Unlocking this vault" Description="Ask for this vault's master password on the secure desktop when unlocking.">
+                        <ToggleSwitch x:Name="VaultSecureDesktopUnlockToggle" AutomationProperties.Name="Secure desktop when unlocking this vault" Toggled="OnVaultSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard x:Name="VaultSecureDesktopVerifyCard" Header="Verifying password and re-prompt" Description="Ask on the secure desktop when checking the master password, unlocking protected items, or changing vault security.">
+                        <ToggleSwitch x:Name="VaultSecureDesktopVerifyToggle" AutomationProperties.Name="Secure desktop when verifying password for this vault" Toggled="OnVaultSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard x:Name="VaultSecureDesktopRecoveryCard" Header="Recovery key" Description="Ask for the 13-group recovery key on the secure desktop when unlocking or verifying (clipboard paste is unavailable there).">
+                        <ToggleSwitch x:Name="VaultSecureDesktopRecoveryToggle" AutomationProperties.Name="Secure desktop for recovery key of this vault" Toggled="OnVaultSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                </toolkit:SettingsExpander.Items>
+            </toolkit:SettingsExpander>
 
             <TextBlock Text="Items" Style="{StaticResource SectionHeaderStyle}" />
             <toolkit:SettingsCard Header="Import and export" Description="Bring items in from Bitwarden, 1Password, LastPass, KeePass, browsers and others; export as Bitwarden JSON, CSV or a KeePass database.">

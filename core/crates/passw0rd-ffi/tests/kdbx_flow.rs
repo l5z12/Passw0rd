@@ -96,6 +96,7 @@ fn keepass_database_over_the_abi() {
     assert_eq!(
         expect_error(Op::RegenerateRecoveryKey(RegenerateRecoveryKeyRequest {
             vault_id: id.clone(),
+            hwnd: 0,
         })),
         ErrorCode::Unsupported
     );
@@ -121,6 +122,8 @@ fn keepass_database_over_the_abi() {
         panic!()
     };
     assert!(v.unlocked);
+    assert!(!v.has_recovery_key);
+    assert!(v.can_verify_password);
     let R::ItemList(list) = call(Op::ListItems(ListItemsRequest {
         vault_id: id.clone(),
         ..Default::default()
@@ -148,6 +151,7 @@ fn keepass_database_over_the_abi() {
         panic!()
     };
     assert!(v.unlocked);
+    assert!(!v.can_verify_password);
 
     // Drop the key file (keeping the password): the password alone opens it afterwards.
     assert_eq!(
@@ -164,12 +168,15 @@ fn keepass_database_over_the_abi() {
         vault_id: id.clone(),
     }));
     call(unlock_with(&id, "kdbx password", &key_file));
-    call(Op::ChangeVaultPassword(ChangeVaultPasswordRequest {
+    let R::PasswordChanged(changed) = call(Op::ChangeVaultPassword(ChangeVaultPasswordRequest {
         vault_id: id.clone(),
         keep_password: true,
         remove_key_file: true,
         ..Default::default()
-    }));
+    })) else {
+        panic!()
+    };
+    assert!(!changed.vault.unwrap().pin_enabled);
     call(Op::LockVault(LockVaultRequest {
         vault_id: id.clone(),
     }));

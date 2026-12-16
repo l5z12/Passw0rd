@@ -80,4 +80,24 @@ internal static unsafe partial class CoreNative
     [LibraryImport(Lib, EntryPoint = "p0_secure_input_free")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int SecureInputFree(ulong id);
+
+    [LibraryImport(Lib, EntryPoint = "p0_secure_input_new_recovery")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial ulong SecureInputNewRecovery();
+
+    [LibraryImport(Lib, EntryPoint = "p0_secure_input_recovery_insert")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int SecureInputRecoveryInsert(ulong id, uint group, uint pos, ushort unit);
+
+    [LibraryImport(Lib, EntryPoint = "p0_secure_input_recovery_delete")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int SecureInputRecoveryDelete(ulong id, uint group, uint pos, int forward);
+
+    [LibraryImport(Lib, EntryPoint = "p0_secure_input_recovery_paste")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int SecureInputRecoveryPaste(ulong id, uint startGroup);
+
+    [LibraryImport(Lib, EntryPoint = "p0_secure_input_recovery_group")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int SecureInputRecoveryGroup(ulong id, uint group, int reveal, ushort* outUnits);
 }

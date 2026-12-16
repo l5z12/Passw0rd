@@ -415,6 +415,17 @@ internal static class KeePassDialogs
     public static async Task ChangeKeyAsync(VaultInfo vault)
     {
         ArgumentNullException.ThrowIfNull(vault);
+        var confirmsWithHello = false;
+        try
+        {
+            confirmsWithHello = (await App.Core.GetHelloStatusAsync()).ConfirmsApprovals;
+        }
+        catch (CoreException)
+        {
+        }
+        if (!confirmsWithHello
+            && !await SecureDialogs.VerifyLocalCredentialAsync("Key file and YubiKey", vault))
+            return;
         var keyFile = new KeyFilePicker(vault.Name, offerKeep: true);
         var yubikey = YubiKeyBox(offerKeep: true);
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
@@ -427,6 +438,7 @@ internal static class KeePassDialogs
         });
         panel.Children.Add(keyFile.Panel);
         panel.Children.Add(yubikey);
+        panel.Children.Add(Dialogs.HelloNote("Save", confirmsWithHello));
         panel.Children.Add(progress);
         panel.Children.Add(error);
         var dialog = new ContentDialog
@@ -453,7 +465,8 @@ internal static class KeePassDialogs
                     keyFilePath: keyFile.Keep || keyFile.Remove ? null : keyFile.Path,
                     removeKeyFile: keyFile.Remove,
                     hardwareKey: slotIndex >= 2 ? Slot(slotIndex - 1) : null,
-                    removeHardwareKey: slotIndex == 1);
+                    removeHardwareKey: slotIndex == 1,
+                    hwnd: App.Window.Hwnd);
                 var (oldFile, oldSlot) = App.Settings.KeePassKeyFor(vault.Path);
                 App.Settings.RememberKeePassKey(
                     vault.Path,

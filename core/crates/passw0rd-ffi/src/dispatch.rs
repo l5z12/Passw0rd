@@ -313,6 +313,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::AddVaultHardwareKey(r) => {
+            if vault_policy(state, &r.vault_id).verify
+                && !secure_input::is_from_secure_desktop(r.password.as_ref())
+            {
+                return Err(invalid(
+                    "the master password must be typed on the secure desktop",
+                ));
+            }
             let password = secure_text(r.password.as_ref())?;
             let choice = r.key.ok_or_else(|| invalid("choose a hardware key"))?;
             if !matches!(state.vaults().get(&r.vault_id)?, LocalFile::Pw0(_)) {
@@ -336,6 +343,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::SetDeviceBinding(r) => {
+            if vault_policy(state, &r.vault_id).verify
+                && !secure_input::is_from_secure_desktop(r.password.as_ref())
+            {
+                return Err(invalid(
+                    "the master password must be typed on the secure desktop",
+                ));
+            }
             let password = secure_text(r.password.as_ref())?;
             let mut v = state.vaults();
             match v.get_mut(&r.vault_id)? {
@@ -369,6 +383,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
         }
         Op::BenchmarkKdbxKdf(r) => Ok(R::KdbxKdfBenchmark(kdbx_settings::benchmark(&r)?)),
         Op::RemoveVaultHardwareKey(r) => {
+            if vault_policy(state, &r.vault_id).verify
+                && !secure_input::is_from_secure_desktop(r.password.as_ref())
+            {
+                return Err(invalid(
+                    "the master password must be typed on the secure desktop",
+                ));
+            }
             let password = secure_text(r.password.as_ref())?;
             let mut v = state.vaults();
             match v.get_mut(&r.vault_id)? {
@@ -481,6 +502,52 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
                 .transpose()
                 .map_err(VaultError::from)?
                 .map(passw0rd_crypto::Zeroizing::new);
+            let prompt = {
+                let v = state.vaults();
+                let vault = v.get(&r.vault_id)?;
+                let _ = vault.doc()?;
+                let prompt_name = crate::convert::sanitize_prompt_text(&vault.name(), "this vault");
+                match vault {
+                    LocalFile::Kdbx(k) => {
+                        use passw0rd_kdbx::key::KeyFileChange;
+                        let kf = match (&key_file, r.remove_key_file) {
+                            (Some(data), _) => KeyFileChange::Set(data),
+                            (None, true) => KeyFileChange::Remove,
+                            (None, false) => KeyFileChange::Keep,
+                        };
+                        let hw_after = match (&r.hardware_key, r.remove_hardware_key) {
+                            (Some(_), _) => Some(true),
+                            (None, true) => Some(false),
+                            (None, false) => None,
+                        };
+                        k.check_credential_change(
+                            password.as_ref().map(|p| p.as_bytes()),
+                            kf,
+                            hw_after,
+                        )?;
+                        if r.keep_password {
+                            format!("Change the key file or security key for {prompt_name}?")
+                        } else {
+                            format!("Change the master password for {prompt_name}?")
+                        }
+                    }
+                    LocalFile::Pw0(_) => {
+                        if key_file.is_some() || r.hardware_key.is_some() || r.keep_password {
+                            return Err(invalid(
+                                "key files and YubiKeys are for KeePass databases",
+                            ));
+                        }
+                        if password.as_ref().is_none_or(|p| p.is_empty()) {
+                            return Err(invalid("enter a master password"));
+                        }
+                        format!("Change the master password for {prompt_name}?")
+                    }
+                }
+            };
+            // Changing a vault's password or key file locks out old keys (or rekeys the vault):
+            // like export and conversion, require Windows Hello when Hello is set up.
+            state.confirm_with_hello(r.hwnd, &prompt)?;
+
             let mut v = state.vaults();
             let mut recovery_key = None;
             match v.get_mut(&r.vault_id)? {
@@ -498,16 +565,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
                         (None, false) => HardwareChange::Keep,
                     };
                     k.change_credentials(password.as_ref().map(|p| p.as_bytes()), kf, hw)?;
+                    // The composite key changed: PIN, Windows Hello and hardware-key unlock held
+                    // the old one.
+                    let _ = v.unlock.forget(&r.vault_id);
                 }
                 other => {
-                    if key_file.is_some() || r.hardware_key.is_some() || r.keep_password {
-                        return Err(invalid("key files and YubiKeys are for KeePass databases"));
-                    }
                     let password = password.unwrap_or_default();
-                    if password.is_empty() {
-                        return Err(invalid("enter a master password"));
-                    }
-                    recovery_key = other.change_password(password.as_bytes(), 0)?;
+                    recovery_key = other.change_password(password.as_bytes(), r.hwnd)?;
                     // The vault key changed: PIN, Windows Hello and hardware-key unlock on this
                     // device held the old one.
                     let _ = v.unlock.forget(&r.vault_id);
@@ -522,6 +586,22 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             if account(state, &r.vault_id).is_some() {
                 return Err(unsupported_for_accounts("a recovery key"));
             }
+            let prompt_name = {
+                let v = state.vaults();
+                let vault = v.get(&r.vault_id)?;
+                if matches!(vault, LocalFile::Kdbx(_)) {
+                    return Err(VaultError::Unsupported(
+                        "recovery keys (KeePass databases have none)",
+                    )
+                    .into());
+                }
+                let _ = vault.doc()?;
+                crate::convert::sanitize_prompt_text(&vault.name(), "this vault")
+            };
+            state.confirm_with_hello(
+                r.hwnd,
+                &format!("Create a new recovery key for {prompt_name}?"),
+            )?;
             let key = state
                 .vaults()
                 .get_mut(&r.vault_id)?
@@ -578,6 +658,35 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::VerifyPassword(r) => {
+            let policy = vault_policy(state, &r.vault_id);
+            if r.recovery_key.is_some() {
+                if r.password.is_some() {
+                    return Err(invalid("provide either a password or a recovery key"));
+                }
+                if (r.require_secure_desktop || policy.recovery_key)
+                    && !secure_input::is_from_secure_desktop(r.recovery_key.as_ref())
+                {
+                    return Err(invalid(
+                        "the recovery key must be typed on the secure desktop",
+                    ));
+                }
+                if account(state, &r.vault_id).is_some() {
+                    return Err(unsupported_for_accounts("a recovery key"));
+                }
+                let recovery_key = secure_text(r.recovery_key.as_ref())?;
+                state
+                    .vaults()
+                    .get(&r.vault_id)?
+                    .verify_recovery_key(&recovery_key)?;
+                return Ok(ok());
+            }
+            if (r.require_secure_desktop || policy.verify)
+                && !secure_input::is_from_secure_desktop(r.password.as_ref())
+            {
+                return Err(invalid(
+                    "the master password must be typed on the secure desktop",
+                ));
+            }
             let password = secure_text(r.password.as_ref())?;
             if let Some(a) = account(state, &r.vault_id) {
                 bw::verify_password(&a, password.as_bytes())?;
@@ -1216,18 +1325,42 @@ fn forget_unused_local_key(state: &State, vault_id: &str) -> Result<(), Failure>
     Ok(())
 }
 
+fn vault_policy(state: &State, vault_id: &str) -> crate::core::SecureDesktopFlags {
+    let path = if let Some(a) = account(state, vault_id) {
+        Some(format!("bitwarden:{}", lock_account(&a).user_id()))
+    } else {
+        state
+            .vaults()
+            .get(vault_id)
+            .ok()
+            .map(|v| v.path().display().to_string())
+    };
+    state.secure_desktop_policy_for(path.as_deref())
+}
+
 fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Result<R, Failure> {
     use unlock_vault_request::Method;
     let id = r.vault_id;
     let bitwarden = account(state, &id);
+    let policy = vault_policy(state, &id);
     match r.method.ok_or_else(|| invalid("choose how to unlock"))? {
         Method::Password(input) => {
             let password = secure_text(Some(&input))?;
+            let key_file =
+                (!r.key_file_path.trim().is_empty()).then(|| PathBuf::from(r.key_file_path.trim()));
+            let has_password_input =
+                !password.is_empty() || (key_file.is_none() && r.hardware_key.is_none());
+            if has_password_input
+                && (r.require_secure_desktop || policy.unlock)
+                && !secure_input::is_from_secure_desktop(Some(&input))
+            {
+                return Err(invalid(
+                    "the master password must be typed on the secure desktop",
+                ));
+            }
             match bitwarden {
                 Some(a) => bw::unlock_password(state, &id, a, password.as_bytes())?,
                 None => {
-                    let key_file = (!r.key_file_path.trim().is_empty())
-                        .then(|| PathBuf::from(r.key_file_path.trim()));
                     // Key derivation (and a YubiKey touch) takes a while; the registry lock
                     // is held, as for every other unlock.
                     state.vaults().get_mut(&id)?.unlock_password(
@@ -1240,6 +1373,13 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             }
         }
         Method::RecoveryKey(input) => {
+            if (r.require_secure_desktop || policy.recovery_key)
+                && !secure_input::is_from_secure_desktop(Some(&input))
+            {
+                return Err(invalid(
+                    "the recovery key must be typed on the secure desktop",
+                ));
+            }
             if bitwarden.is_some() {
                 return Err(unsupported_for_accounts("a recovery key"));
             }
@@ -1429,15 +1569,24 @@ pub(crate) fn copy(
     Ok(())
 }
 
-/// The master password typed on the secure desktop, into a new SecureInput buffer.
+/// The master password or recovery key typed on the secure desktop, into a new SecureInput buffer.
 fn prompt_secure_desktop(r: &passw0rd_proto::v1::PromptSecureDesktopRequest) -> Result<R, Failure> {
     use passw0rd_win::desktop_prompt::{PromptError, PromptText, prompt};
     // One prompt at a time (Hello prompts share this).
     let _one_at_a_time = crate::core::hello_prompt();
+    // Immediately wipe any in-progress normal-desktop input buffers and refuse normal-desktop
+    // input mutations until the secure desktop prompt exits.
+    let _guard = secure_input::SecureDesktopGuard::enter();
     let text = PromptText {
-        title: r.caption.clone(),
-        message: r.message.clone(),
+        title: crate::convert::sanitize_prompt_text_with_limit(&r.caption, "Passw0rd", 80),
+        message: crate::convert::sanitize_prompt_text_with_limit(&r.message, "", 400),
         dark: r.dark,
+        recovery_key: r.recovery_key,
+        confirm_label: if r.confirm_label.trim().is_empty() {
+            String::new()
+        } else {
+            crate::convert::sanitize_prompt_text_with_limit(&r.confirm_label, "", 32)
+        },
     };
     let password = prompt(&text).map_err(|e| {
         let code = match e {

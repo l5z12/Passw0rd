@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Passw0rd.App.Controls.RecoveryKeyInputBox"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <StackPanel Spacing="8">
+        <TextBlock x:Name="HeaderText" Visibility="Collapsed" />
+        <StackPanel x:Name="RowsPanel" Spacing="8" />
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                x:Name="HintText"
+                VerticalAlignment="Center"
+                TextWrapping="Wrap"
+                AutomationProperties.LiveSetting="Polite"
+                Style="{StaticResource CaptionTextBlockStyle}"
+                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                Text="Paste a full key in any box. Press Insert to show or hide." />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <HyperlinkButton
+                    x:Name="RevealButton"
+                    Content="Show key (Ins)"
+                    Padding="0"
+                    FontSize="12"
+                    Click="OnRevealClick" />
+                <TextBlock
+                    x:Name="CounterText"
+                    VerticalAlignment="Center"
+                    AutomationProperties.LiveSetting="Polite"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    Text="0 / 52" />
+                <HyperlinkButton
+                    x:Name="ClearButton"
+                    Content="Clear"
+                    Padding="0"
+                    FontSize="12"
+                    Visibility="Collapsed"
+                    Click="OnClearClick" />
+            </StackPanel>
+        </Grid>
+    </StackPanel>
+</UserControl>

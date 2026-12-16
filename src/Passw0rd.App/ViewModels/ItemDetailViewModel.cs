@@ -334,7 +334,8 @@ public sealed partial class ItemDetailViewModel : ObservableObject, IDisposable
             "Master password required",
             $"\"{Name}\" is protected. Enter the master password to continue.",
             "Master password",
-            buffer => App.Core.VerifyPasswordAsync(_vaultId, buffer));
+            (buffer, fromSecureDesktop) => App.Core.VerifyPasswordAsync(_vaultId, buffer, requireSecureDesktop: fromSecureDesktop),
+            vault: App.Vaults.Vaults.FirstOrDefault(v => v.Id == _vaultId));
         return _repromptSatisfied;
     }
 

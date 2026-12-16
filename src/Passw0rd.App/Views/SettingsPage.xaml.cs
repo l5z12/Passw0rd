@@ -95,6 +95,8 @@ public sealed partial class SettingsPage : Page
         CaptureToggle.IsOn = s.CaptureProtection;
         IdleSimulatedToggle.IsOn = s.IdleCountsSimulatedInput;
         SecureDesktopToggle.IsOn = s.SecureDesktopPassword;
+        SecureDesktopExpander.IsExpanded = s.SecureDesktopPassword;
+        SyncSecureDesktopSubSettings(s);
         PreferHelloToggle.IsOn = s.PreferWindowsHello;
         _ = ShowSecuritySettingsNoteAsync();
         ThemeBox.SelectedItem = s.Theme;
@@ -702,27 +704,55 @@ public sealed partial class SettingsPage : Page
             : "Without Windows Hello, other programs running as you could change these settings.";
     }
 
+    private int _savingProtected;
+
+    private void SetProtectedControlsEnabled(bool enabled)
+    {
+        var s = App.Settings.Current;
+        AutoLockBox.IsEnabled = enabled;
+        ClipboardBox.IsEnabled = enabled;
+        LockOnSystemLock.IsEnabled = enabled;
+        LockOnSleep.IsEnabled = enabled;
+        LockOnMinimize.IsEnabled = enabled;
+        CaptureToggle.IsEnabled = enabled;
+        IdleSimulatedToggle.IsEnabled = enabled;
+        SecureDesktopToggle.IsEnabled = enabled;
+        var subEnabled = enabled && s.SecureDesktopPassword;
+        SecureDesktopUnlockCard.IsEnabled = SecureDesktopVerifyCard.IsEnabled = SecureDesktopRecoveryCard.IsEnabled = subEnabled;
+    }
+
     /// <summary>
     /// Saves a security setting; Windows Hello confirms it when set up. If it isn't saved
     /// (cancelled or failed), <paramref name="revert"/> puts the control back.
     /// </summary>
     private async Task<bool> SaveProtectedAsync(Action<AppSettings> change, Action revert)
     {
-        var (saved, error) = await App.Settings.UpdateProtectedAsync(change);
-        if (saved)
-            return true;
-        _loading = true;
+        _savingProtected++;
+        SetProtectedControlsEnabled(false);
         try
         {
-            revert();
+            var (saved, error) = await App.Settings.UpdateProtectedAsync(change);
+            if (saved)
+                return true;
+            _loading = true;
+            try
+            {
+                revert();
+            }
+            finally
+            {
+                _loading = false;
+            }
+            if (error is not null)
+                await Dialogs.InfoAsync("Setting not changed", error);
+            return false;
         }
         finally
         {
-            _loading = false;
+            _savingProtected--;
+            if (_savingProtected == 0)
+                SetProtectedControlsEnabled(true);
         }
-        if (error is not null)
-            await Dialogs.InfoAsync("Setting not changed", error);
-        return false;
     }
 
     private async void OnAutoLockChanged(object sender, SelectionChangedEventArgs e)
@@ -775,12 +805,56 @@ public sealed partial class SettingsPage : Page
         await SaveProtectedAsync(s => s.IdleCountsSimulatedInput = on, () => IdleSimulatedToggle.IsOn = App.Settings.Current.IdleCountsSimulatedInput);
     }
 
+    private void SyncSecureDesktopSubSettings(AppSettings s)
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            SecureDesktopUnlockToggle.IsOn = s.SecureDesktopUnlock;
+            SecureDesktopVerifyToggle.IsOn = s.SecureDesktopVerify;
+            SecureDesktopRecoveryToggle.IsOn = s.SecureDesktopRecoveryKey;
+            SecureDesktopUnlockCard.IsEnabled = SecureDesktopVerifyCard.IsEnabled = SecureDesktopRecoveryCard.IsEnabled = _savingProtected == 0 && s.SecureDesktopPassword;
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+    }
+
     private async void OnSecureDesktopToggled(object sender, RoutedEventArgs e)
     {
         if (_loading)
             return;
         var on = SecureDesktopToggle.IsOn;
-        await SaveProtectedAsync(s => s.SecureDesktopPassword = on, () => SecureDesktopToggle.IsOn = App.Settings.Current.SecureDesktopPassword);
+        await SaveProtectedAsync(
+            s => s.SecureDesktopPassword = on,
+            () =>
+            {
+                var s = App.Settings.Current;
+                SecureDesktopToggle.IsOn = s.SecureDesktopPassword;
+                SyncSecureDesktopSubSettings(s);
+            });
+        var current = App.Settings.Current;
+        SyncSecureDesktopSubSettings(current);
+        SecureDesktopExpander.IsExpanded = current.SecureDesktopPassword;
+    }
+
+    private async void OnSecureDesktopSubToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        var unlock = SecureDesktopUnlockToggle.IsOn;
+        var verify = SecureDesktopVerifyToggle.IsOn;
+        var recovery = SecureDesktopRecoveryToggle.IsOn;
+        await SaveProtectedAsync(
+            s =>
+            {
+                s.SecureDesktopUnlock = unlock;
+                s.SecureDesktopVerify = verify;
+                s.SecureDesktopRecoveryKey = recovery;
+            },
+            () => SyncSecureDesktopSubSettings(App.Settings.Current));
     }
 
     private void OnPreferHelloToggled(object sender, RoutedEventArgs e)

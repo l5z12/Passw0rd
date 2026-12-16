@@ -762,6 +762,19 @@ fn hardware_slots_require_the_key_and_survive_a_password_change() {
     v.lock();
     assert!(v.unlock_recovery(&old_rk).is_err());
     v.unlock_recovery(&rk).unwrap();
+    // Unlocked via recovery key on a hardware-required vault: password check is unavailable,
+    // while recovery-key verification succeeds.
+    assert!(v.has_recovery_key());
+    assert!(!v.can_verify_password());
+    v.verify_recovery_key(&rk).unwrap();
+    assert!(matches!(
+        v.verify_recovery_key(&old_rk),
+        Err(VaultError::Authentication)
+    ));
+    assert!(matches!(
+        v.verify_recovery_key("not-a-recovery-key"),
+        Err(VaultError::Invalid(_))
+    ));
 
     // Removing the last hardware slot brings back the plain password slot.
     v.unlock_password_with(b"new password!", &mut fake_key(b"yubikey secret"))

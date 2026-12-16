@@ -72,10 +72,34 @@
                 <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xED1A;" /></toolkit:SettingsCard.HeaderIcon>
                 <ToggleSwitch x:Name="CaptureToggle" AutomationProperties.Name="Hide Passw0rd from screenshots and screen sharing" Toggled="OnCaptureToggled" />
             </toolkit:SettingsCard>
-            <toolkit:SettingsCard Header="Type master passwords on the secure desktop" Description="Unlock switches to a separate screen of Passw0rd's own, where keyloggers on your desktop can't see what you type and no program can hook in. Paste doesn't work there.">
-                <toolkit:SettingsCard.HeaderIcon><FontIcon Glyph="&#xE765;" /></toolkit:SettingsCard.HeaderIcon>
-                <ToggleSwitch x:Name="SecureDesktopToggle" AutomationProperties.Name="Type master passwords on the secure desktop" Toggled="OnSecureDesktopToggled" />
-            </toolkit:SettingsCard>
+            <!-- Opens when secure desktop is turned on; sub-settings stay visible but disabled while it is off. -->
+            <toolkit:SettingsExpander
+                x:Name="SecureDesktopExpander"
+                Header="Type secrets on the secure desktop"
+                Description="Switches to a separate screen of Passw0rd's own, where keyloggers on your desktop can't see what you type and no program can hook in. Paste doesn't work there.">
+                <toolkit:SettingsExpander.HeaderIcon><FontIcon Glyph="&#xE765;" /></toolkit:SettingsExpander.HeaderIcon>
+                <ToggleSwitch x:Name="SecureDesktopToggle" AutomationProperties.Name="Type secrets on the secure desktop" Toggled="OnSecureDesktopToggled" />
+                <toolkit:SettingsExpander.Items>
+                    <toolkit:SettingsCard
+                        x:Name="SecureDesktopUnlockCard"
+                        Header="Unlocking vaults"
+                        Description="Use the secure desktop when unlocking a vault with its master password.">
+                        <ToggleSwitch x:Name="SecureDesktopUnlockToggle" AutomationProperties.Name="Use secure desktop when unlocking vaults" Toggled="OnSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard
+                        x:Name="SecureDesktopVerifyCard"
+                        Header="Verifying passwords and re-prompts"
+                        Description="Use the secure desktop when verifying a master password, confirming protected items, or authorizing changes.">
+                        <ToggleSwitch x:Name="SecureDesktopVerifyToggle" AutomationProperties.Name="Use secure desktop when verifying passwords and re-prompts" Toggled="OnSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                    <toolkit:SettingsCard
+                        x:Name="SecureDesktopRecoveryCard"
+                        Header="Typing recovery keys"
+                        Description="Use the secure desktop when unlocking or verifying with a recovery key. Paste doesn't work there.">
+                        <ToggleSwitch x:Name="SecureDesktopRecoveryToggle" AutomationProperties.Name="Use secure desktop when typing recovery keys" Toggled="OnSecureDesktopSubToggled" />
+                    </toolkit:SettingsCard>
+                </toolkit:SettingsExpander.Items>
+            </toolkit:SettingsExpander>
             <toolkit:SettingsExpander Header="Process hardening" Description="Windows protections Passw0rd turns on at start. Turn one off only if another program on this PC stops Passw0rd from working. Changing them needs administrator permission (they are kept for the whole PC, where other programs can't change them) and applies at the next start.">
                 <toolkit:SettingsExpander.HeaderIcon><FontIcon Glyph="&#xEA18;" /></toolkit:SettingsExpander.HeaderIcon>
                 <!-- One card per protection (built in code). -->

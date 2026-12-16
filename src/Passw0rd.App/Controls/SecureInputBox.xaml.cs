@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Passw0rd.Core;
+using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
 
@@ -24,7 +25,12 @@ public sealed partial class SecureInputBox : UserControl
 
     public static readonly DependencyProperty PlaceholderTextProperty = DependencyProperty.Register(
         nameof(PlaceholderText), typeof(string), typeof(SecureInputBox),
-        new PropertyMetadata(null, (d, _) => ((SecureInputBox)d).Render()));
+        new PropertyMetadata(null, (d, _) =>
+        {
+            var box = (SecureInputBox)d;
+            box.UpdateHeader();
+            box.Render();
+        }));
 
     private SecureInputBuffer? _buffer;
 
@@ -74,48 +80,83 @@ public sealed partial class SecureInputBox : UserControl
 
     public event EventHandler? LengthChanged;
 
-    public void Clear() => _buffer?.Clear();
-
-    private void ReleaseBuffer()
+    public void Clear()
     {
+        if (_buffer is null)
+            return;
+        try
+        {
+            _buffer.Clear();
+        }
+        catch (CoreException)
+        {
+            ReleaseBuffer();
+        }
+    }
+
+    /// <summary>Wipes and frees the core-side buffer immediately (used when switching to secure desktop).</summary>
+    public void ReleaseBuffer()
+    {
+        var hadContent = Length > 0;
         _buffer?.Dispose();
         _buffer = null;
         Render();
+        if (hadContent)
+            LengthChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnCharacterReceived(UIElement sender, CharacterReceivedRoutedEventArgs e)
     {
+        if (!IsEnabled || !IsLoaded)
+            return;
         if (e.Character >= ' ' && e.Character != '\u007f')
         {
-            Buffer.Append(e.Character);
+            try
+            {
+                Buffer.Append(e.Character);
+            }
+            catch (CoreException)
+            {
+                // Core rejected normal-desktop input (e.g. while secure desktop is active).
+                ReleaseBuffer();
+            }
             e.Handled = true;
         }
     }
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (!IsEnabled || !IsLoaded)
+            return;
         var ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
-        switch (e.Key)
+        try
         {
-            case VirtualKey.Back when ctrl:
-                Buffer.Clear();
-                e.Handled = true;
-                break;
-            case VirtualKey.Back:
-                Buffer.Backspace();
-                e.Handled = true;
-                break;
-            case VirtualKey.Enter when Submitted is not null:
-                // Without a handler, Enter bubbles up (e.g. to a dialog's default button).
-                Submitted.Invoke(this, EventArgs.Empty);
-                e.Handled = true;
-                break;
-            case VirtualKey.V when ctrl:
-                Buffer.Paste();
-                e.Handled = true;
-                break;
-            case VirtualKey.CapitalLock:
-                break;
+            switch (e.Key)
+            {
+                case VirtualKey.Back when ctrl:
+                    Buffer.Clear();
+                    e.Handled = true;
+                    break;
+                case VirtualKey.Back:
+                    Buffer.Backspace();
+                    e.Handled = true;
+                    break;
+                case VirtualKey.Enter when Submitted is not null:
+                    // Without a handler, Enter bubbles up (e.g. to a dialog's default button).
+                    Submitted.Invoke(this, EventArgs.Empty);
+                    e.Handled = true;
+                    break;
+                case VirtualKey.V when ctrl:
+                    Buffer.Paste();
+                    e.Handled = true;
+                    break;
+                case VirtualKey.CapitalLock:
+                    break;
+            }
+        }
+        catch (CoreException)
+        {
+            ReleaseBuffer();
         }
         UpdateCapsLock();
     }
@@ -148,6 +189,22 @@ public sealed partial class SecureInputBox : UserControl
         Bullets.Text = new string('●', Math.Min(length, 48));
         Placeholder.Text = PlaceholderText ?? "";
         Placeholder.Visibility = length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (length > 0)
+            DispatcherQueue?.TryEnqueue(() => BulletsScroll.ChangeView(BulletsScroll.ScrollableWidth, null, null, disableAnimation: true));
+    }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        var desired = base.MeasureOverride(availableSize);
+        // Never widen a dialog or parent layout as bullets are typed (like PasswordBox):
+        // width comes from the parent container or explicit Width/MinWidth.
+        var headerWidth = HeaderText.Visibility == Visibility.Visible ? HeaderText.DesiredSize.Width : 0;
+        var placeholderWidth = string.IsNullOrEmpty(PlaceholderText) ? 0 : Placeholder.DesiredSize.Width + 28;
+        var stableWidth = Math.Max(MinWidth, Math.Max(64, Math.Max(headerWidth, placeholderWidth)));
+        var width = double.IsNaN(Width)
+            ? Math.Min(availableSize.Width, stableWidth)
+            : Math.Min(availableSize.Width, Width);
+        return new Size(width, desired.Height);
     }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new SecureInputAutomationPeer(this);
@@ -178,11 +235,20 @@ public sealed partial class SecureInputBox : UserControl
         public void SetValue(string value)
         {
             var box = (SecureInputBox)Owner;
-            box.Buffer.Clear();
-            foreach (var c in value ?? "")
+            if (!box.IsEnabled || box.Visibility != Visibility.Visible || !box.IsLoaded)
+                return;
+            try
             {
-                if (c >= ' ' && c != '\u007f')
-                    box.Buffer.Append(c);
+                box.Buffer.Clear();
+                foreach (var c in value ?? "")
+                {
+                    if (c >= ' ' && c != '\u007f')
+                        box.Buffer.Append(c);
+                }
+            }
+            catch (CoreException)
+            {
+                box.ReleaseBuffer();
             }
         }
     }

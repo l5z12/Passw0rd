@@ -427,11 +427,17 @@ public sealed partial class PasskeyWindow : Window
         TryAutoPromptHello();
     }
 
+    private bool _secureDesktopActive;
+
+    private bool AskOnSecureDesktop => _unlockMode == UnlockMode.Password && App.Settings.UseSecureDesktopForUnlockOf(SelectedLocked);
+    private bool UseSecureDesktop => AskOnSecureDesktop || (_unlockMode == UnlockMode.Password && _secureDesktopActive);
+
     private void OnUsePassword(object sender, RoutedEventArgs e)
     {
         _unlockMode = UnlockMode.Password;
         UpdateSecretMode();
-        Secret.Focus(FocusState.Programmatic);
+        if (!UseSecureDesktop)
+            Secret.Focus(FocusState.Programmatic);
     }
 
     private void OnUsePin(object sender, RoutedEventArgs e)
@@ -451,9 +457,21 @@ public sealed partial class PasskeyWindow : Window
         if (_unlockMode == UnlockMode.Pin && vault?.PinEnabled != true)
             _unlockMode = UnlockMode.Password;
         if (clearSecret)
-            Secret.Clear();
-        Secret.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
+            Secret.ReleaseBuffer();
+        var sd = !helloMode && UseSecureDesktop;
+        var showSecret = !helloMode && !sd;
+        Secret.IsEnabled = showSecret;
+        SecretRow.Visibility = showSecret ? Visibility.Visible : Visibility.Collapsed;
+        SecureDesktopButton.Visibility = _unlockMode == UnlockMode.Password ? Visibility.Visible : Visibility.Collapsed;
+        SecureDesktopCard.Visibility = sd ? Visibility.Visible : Visibility.Collapsed;
+        if (sd)
+        {
+            SecureDesktopDetail.Text = _secureDesktopActive && !AskOnSecureDesktop
+                ? "Normal-window input is closed while you type on the isolated Windows secure desktop."
+                : "Your master password will be entered on the isolated Windows secure desktop.";
+        }
         Secret.Header = _unlockMode == UnlockMode.Pin ? "PIN" : "Master password";
+        UnlockButton.Content = sd ? "Unlock on secure desktop" : "Unlock";
         UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
         HelloPrimaryButton.Visibility = helloMode ? Visibility.Visible : Visibility.Collapsed;
         HelloButton.Visibility = !helloMode && helloUsable ? Visibility.Visible : Visibility.Collapsed;
@@ -480,12 +498,70 @@ public sealed partial class PasskeyWindow : Window
 
     private void OnSecretSubmitted(object? sender, EventArgs e) => OnUnlock(sender!, new RoutedEventArgs());
 
+    private async void OnSecureDesktop(object sender, RoutedEventArgs e)
+    {
+        if (_busy || SelectedLocked is not { } vault)
+            return;
+        await UnlockOnSecureDesktopAsync(vault);
+    }
+
     private async void OnUnlock(object sender, RoutedEventArgs e)
     {
-        if (_busy || SelectedLocked is not { } vault || Secret.Length == 0)
+        if (_busy || SelectedLocked is not { } vault)
+            return;
+        if (UseSecureDesktop)
+        {
+            await UnlockOnSecureDesktopAsync(vault);
+            return;
+        }
+        if (Secret.Length == 0)
             return;
         var buffer = Secret.Buffer;
         await UnlockAsync(vault.Id, () => _unlockMode == UnlockMode.Pin ? App.Core.UnlockWithPinAsync(vault.Id, buffer) : App.Core.UnlockWithPasswordAsync(vault.Id, buffer));
+    }
+
+    private async Task UnlockOnSecureDesktopAsync(VaultInfo vault)
+    {
+        _secureDesktopActive = true;
+        Secret.ReleaseBuffer();
+        UpdateSecretMode(clearSecret: false);
+        SetBusy(true);
+        SecureInputBuffer typed;
+        try
+        {
+            typed = await App.Core.PromptSecureDesktopAsync(
+                "Unlock " + vault.Name,
+                $"Type the master password for {vault.Name}.",
+                ((FrameworkElement)Content).ActualTheme == ElementTheme.Dark);
+        }
+        catch (CoreException ex)
+        {
+            _secureDesktopActive = false;
+            if (!_closed)
+            {
+                SetBusy(false);
+                UpdateSecretMode(clearSecret: false);
+                if (ex.Code != ErrorCode.Cancelled)
+                    ShowError(Dialogs.Describe(ex));
+                if (!UseSecureDesktop)
+                    Secret.Focus(FocusState.Programmatic);
+            }
+            return;
+        }
+        using (typed)
+        {
+            if (_closed || SelectedLocked?.Id != vault.Id)
+            {
+                _secureDesktopActive = false;
+                if (!_closed)
+                {
+                    SetBusy(false);
+                    UpdateSecretMode(clearSecret: false);
+                }
+                return;
+            }
+            await UnlockAsync(vault.Id, () => App.Core.UnlockWithPasswordAsync(vault.Id, typed, Hwnd, requireSecureDesktop: true));
+        }
     }
 
     private async void OnHello(object sender, RoutedEventArgs e)
@@ -540,9 +616,11 @@ public sealed partial class PasskeyWindow : Window
         }
         finally
         {
+            _secureDesktopActive = false;
             if (!_closed)
             {
                 SetBusy(false);
+                UpdateSecretMode(clearSecret: false);
                 if (_session.IsCreate)
                     ConfirmButton.IsEnabled = _targets.Count > 0;
                 else
