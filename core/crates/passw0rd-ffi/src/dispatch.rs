@@ -313,7 +313,7 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::AddVaultHardwareKey(r) => {
-            if state.secure_desktop_policy().verify
+            if vault_policy(state, &r.vault_id).verify
                 && !secure_input::is_from_secure_desktop(r.password.as_ref())
             {
                 return Err(invalid(
@@ -343,7 +343,7 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::SetDeviceBinding(r) => {
-            if state.secure_desktop_policy().verify
+            if vault_policy(state, &r.vault_id).verify
                 && !secure_input::is_from_secure_desktop(r.password.as_ref())
             {
                 return Err(invalid(
@@ -383,7 +383,7 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
         }
         Op::BenchmarkKdbxKdf(r) => Ok(R::KdbxKdfBenchmark(kdbx_settings::benchmark(&r)?)),
         Op::RemoveVaultHardwareKey(r) => {
-            if state.secure_desktop_policy().verify
+            if vault_policy(state, &r.vault_id).verify
                 && !secure_input::is_from_secure_desktop(r.password.as_ref())
             {
                 return Err(invalid(
@@ -658,7 +658,7 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::VerifyPassword(r) => {
-            let policy = state.secure_desktop_policy();
+            let policy = vault_policy(state, &r.vault_id);
             if r.recovery_key.is_some() {
                 if r.password.is_some() {
                     return Err(invalid("provide either a password or a recovery key"));
@@ -1325,11 +1325,24 @@ fn forget_unused_local_key(state: &State, vault_id: &str) -> Result<(), Failure>
     Ok(())
 }
 
+fn vault_policy(state: &State, vault_id: &str) -> crate::core::SecureDesktopFlags {
+    let path = if let Some(a) = account(state, vault_id) {
+        Some(format!("bitwarden:{}", lock_account(&a).user_id()))
+    } else {
+        state
+            .vaults()
+            .get(vault_id)
+            .ok()
+            .map(|v| v.path().display().to_string())
+    };
+    state.secure_desktop_policy_for(path.as_deref())
+}
+
 fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Result<R, Failure> {
     use unlock_vault_request::Method;
     let id = r.vault_id;
     let bitwarden = account(state, &id);
-    let policy = state.secure_desktop_policy();
+    let policy = vault_policy(state, &id);
     match r.method.ok_or_else(|| invalid("choose how to unlock"))? {
         Method::Password(input) => {
             let password = secure_text(Some(&input))?;

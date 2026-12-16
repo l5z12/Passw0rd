@@ -118,16 +118,16 @@ internal static class SecureDialogs
     }
 
     /// <summary>Asks for an existing secret and runs <paramref name="action"/> with it.</summary>
-    public static Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, Task> action, string confirm = "Continue", string? placeholder = null, double width = DefaultDialogWidth)
-        => VerifyAsync(title, message, label, (buffer, _) => action(buffer), confirm, placeholder, width);
+    public static Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, Task> action, string confirm = "Continue", string? placeholder = null, double width = DefaultDialogWidth, VaultInfo? vault = null)
+        => VerifyAsync(title, message, label, (buffer, _) => action(buffer), confirm, placeholder, width, vault);
 
     /// <summary>
     /// Asks for an existing secret and runs <paramref name="action"/> with it, passing whether the
     /// secret came from Passw0rd's isolated secure desktop.
     /// </summary>
-    public static async Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, bool, Task> action, string confirm = "Continue", string? placeholder = null, double width = DefaultDialogWidth)
+    public static async Task<bool> VerifyAsync(string title, string message, string label, Func<SecureInputBuffer, bool, Task> action, string confirm = "Continue", string? placeholder = null, double width = DefaultDialogWidth, VaultInfo? vault = null)
     {
-        var enforceSecureDesktop = App.Settings.UseSecureDesktopForVerify;
+        var enforceSecureDesktop = App.Settings.UseSecureDesktopForVerifyOf(vault ?? App.Vaults.Current);
         var input = new SecureInputBox { Header = label, PlaceholderText = placeholder };
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false };
         var progress = CreateBusyBar();
@@ -353,9 +353,11 @@ internal static class SecureDialogs
     /// Lets the user check their master password against an unlocked vault without changing state;
     /// switches to a clean verified confirmation with a single Done button on match.
     /// </summary>
-    public static async Task CheckPasswordAsync(string vaultId)
+    public static async Task CheckPasswordAsync(VaultInfo vault)
     {
-        if (App.Settings.UseSecureDesktopForVerify)
+        ArgumentNullException.ThrowIfNull(vault);
+        var vaultId = vault.Id;
+        if (App.Settings.UseSecureDesktopForVerifyOf(vault))
         {
             await CheckOnSecureDesktopAsync(
                 title: "Verify master password",
@@ -581,9 +583,11 @@ internal static class SecureDialogs
     /// Lets the user check their 13-group recovery key against an unlocked vault without changing
     /// state; switches to a clean verified confirmation with a single Done button on match.
     /// </summary>
-    public static async Task CheckRecoveryKeyAsync(string vaultId)
+    public static async Task CheckRecoveryKeyAsync(VaultInfo vault)
     {
-        if (App.Settings.UseSecureDesktopForRecoveryKey)
+        ArgumentNullException.ThrowIfNull(vault);
+        var vaultId = vault.Id;
+        if (App.Settings.UseSecureDesktopForRecoveryKeyOf(vault))
         {
             await CheckOnSecureDesktopAsync(
                 title: "Verify recovery key",
@@ -988,13 +992,14 @@ internal static class SecureDialogs
                 title,
                 "First, enter your current master password.",
                 "Current master password",
-                (buffer, fromSecureDesktop) => App.Core.VerifyPasswordAsync(vault.Id, buffer, requireSecureDesktop: fromSecureDesktop));
+                (buffer, fromSecureDesktop) => App.Core.VerifyPasswordAsync(vault.Id, buffer, requireSecureDesktop: fromSecureDesktop),
+                vault: vault);
         if (!canPassword && canRecovery)
-            return await VerifyRecoveryKeyAsync(title, "First, enter your recovery key.", vault.Id);
+            return await VerifyRecoveryKeyAsync(title, "First, enter your recovery key.", vault);
 
         var usingRecovery = false;
-        var passwordSecure = App.Settings.UseSecureDesktopForVerify;
-        var recoverySecure = App.Settings.UseSecureDesktopForRecoveryKey;
+        var passwordSecure = App.Settings.UseSecureDesktopForVerifyOf(vault);
+        var recoverySecure = App.Settings.UseSecureDesktopForRecoveryKeyOf(vault);
         var inSecureDesktop = false;
         var busy = false;
         var verifiedOnSecureDesktop = false;
@@ -1348,9 +1353,10 @@ internal static class SecureDialogs
         return verifiedOnSecureDesktop || result == ContentDialogResult.Primary;
     }
 
-    private static async Task<bool> VerifyRecoveryKeyAsync(string title, string message, string vaultId)
+    private static async Task<bool> VerifyRecoveryKeyAsync(string title, string message, VaultInfo vault)
     {
-        var enforceSecureDesktop = App.Settings.UseSecureDesktopForRecoveryKey;
+        var vaultId = vault.Id;
+        var enforceSecureDesktop = App.Settings.UseSecureDesktopForRecoveryKeyOf(vault);
         var dialogWidth = enforceSecureDesktop ? DefaultDialogWidth : RecoveryDialogWidth();
         var input = new RecoveryKeyInputBox { Header = "Recovery key" };
         input.SetMaxWidth(dialogWidth);

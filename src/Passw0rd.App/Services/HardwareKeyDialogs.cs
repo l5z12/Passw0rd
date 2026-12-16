@@ -105,7 +105,7 @@ internal static class HardwareKeyDialogs
     public static async Task AddVaultKeyAsync(VaultInfo vault)
     {
         ArgumentNullException.ThrowIfNull(vault);
-        var useSecureDesktop = App.Settings.UseSecureDesktopForVerify;
+        var useSecureDesktop = App.Settings.UseSecureDesktopForVerifyOf(vault);
         var password = new SecureInputBox { Header = "Master password" };
         var box = KeyBox();
         var require = new CheckBox
@@ -162,6 +162,7 @@ internal static class HardwareKeyDialogs
             $"Remove {Describe(slot.Kind, slot.Serial, slot.Slot)} from this vault?" + (last ? " Afterwards the master password alone opens the vault." : ""),
             "Master password",
             async buffer => App.Vaults.Publish(await App.Core.RemoveVaultHardwareKeyAsync(vault.Id, buffer, (uint)index)),
-            confirm: "Remove");
+            confirm: "Remove",
+            vault: vault);
     }
 }

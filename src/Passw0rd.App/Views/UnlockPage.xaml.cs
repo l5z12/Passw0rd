@@ -226,8 +226,8 @@ public sealed partial class UnlockPage : Page
 
     /// <summary>The secret is asked on Passw0rd's own desktop (setting) rather than in this window.</summary>
     private bool AskOnSecureDesktop =>
-        (_mode == Mode.Password && App.Settings.UseSecureDesktopForUnlock)
-        || (_mode == Mode.Recovery && App.Settings.UseSecureDesktopForRecoveryKey);
+        (_mode == Mode.Password && App.Settings.UseSecureDesktopForUnlockOf(Vault))
+        || (_mode == Mode.Recovery && App.Settings.UseSecureDesktopForRecoveryKeyOf(Vault));
 
     private bool UseSecureDesktop => AskOnSecureDesktop || _secureDesktopActive;
 

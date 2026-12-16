@@ -340,7 +340,50 @@ fn vault_lifecycle_over_the_abi() {
         })),
         ErrorCode::InvalidArgument
     );
+    // Per-vault override can exempt this vault even when the global policy is on.
+    let exempt_line = format!(
+        "SecureDesktopPassword=True\nVaultSecureDesktop=0110:{}\n",
+        path.display().to_string().to_uppercase()
+    );
+    let R::SettingsCheck(_) = call(Op::VerifySettings(VerifySettingsRequest {
+        data: exempt_line.into_bytes(),
+        signature: Vec::new(),
+    })) else {
+        panic!()
+    };
+    let R::Vault(reunlocked_exempt) = call(Op::UnlockVault(UnlockVaultRequest {
+        vault_id: vid.clone(),
+        method: Some(unlock_vault_request::Method::Password(SecureInputRef {
+            id: pw_both,
+        })),
+        ..Default::default()
+    })) else {
+        panic!()
+    };
+    assert!(reunlocked_exempt.unlocked);
+    // Per-vault override can enforce secure desktop on this vault even when global is off.
+    let strict_line = format!(
+        "SecureDesktopPassword=False\nVaultSecureDesktop=1111:{}\n",
+        path.display().to_string().to_uppercase()
+    );
+    let R::SettingsCheck(_) = call(Op::VerifySettings(VerifySettingsRequest {
+        data: strict_line.into_bytes(),
+        signature: Vec::new(),
+    })) else {
+        panic!()
+    };
+    assert_eq!(
+        expect_error(Op::VerifyPassword(VerifyPasswordRequest {
+            vault_id: vid.clone(),
+            password: input(pw_both),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidArgument
+    );
     // Disable policy and confirm explicit require_secure_desktop still rejects, while normal succeeds.
+    call(Op::LockVault(LockVaultRequest {
+        vault_id: vid.clone(),
+    }));
     let R::SettingsCheck(_) = call(Op::VerifySettings(VerifySettingsRequest {
         data: b"SecureDesktopPassword=False\n".to_vec(),
         signature: Vec::new(),

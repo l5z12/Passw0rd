@@ -1,5 +1,6 @@
 //! Process-global core state: configuration, the tokio runtime and the event sink.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -15,12 +16,32 @@ use crate::{
 };
 use passw0rd_proto::v1::ErrorCode;
 
-/// Secure-desktop requirements parsed from verified/signed security settings.
+/// Effective secure-desktop requirements for a vault (or the global default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SecureDesktopPolicy {
+pub(crate) struct SecureDesktopFlags {
     pub unlock: bool,
     pub verify: bool,
     pub recovery_key: bool,
+}
+
+/// Secure-desktop policy parsed from verified/signed security settings, including optional
+/// per-vault overrides keyed by upper-cased `VaultInfo.Path`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SecureDesktopPolicy {
+    pub global: SecureDesktopFlags,
+    pub vaults: HashMap<String, SecureDesktopFlags>,
+}
+
+impl SecureDesktopPolicy {
+    pub(crate) fn for_vault(&self, vault_path: Option<&str>) -> SecureDesktopFlags {
+        if let Some(path) = vault_path
+            && !path.is_empty()
+            && let Some(&flags) = self.vaults.get(&path.to_uppercase())
+        {
+            return flags;
+        }
+        self.global
+    }
 }
 
 /// State shared with request handlers.
@@ -48,11 +69,11 @@ impl State {
         }
     }
 
-    pub(crate) fn secure_desktop_policy(&self) -> SecureDesktopPolicy {
-        *self
-            .secure_desktop
+    pub(crate) fn secure_desktop_policy_for(&self, vault_path: Option<&str>) -> SecureDesktopFlags {
+        self.secure_desktop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .for_vault(vault_path)
     }
 
     pub(crate) fn set_secure_desktop_policy(&self, policy: SecureDesktopPolicy) {

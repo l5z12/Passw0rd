@@ -3,6 +3,8 @@
 //! weakening auto-lock, clipboard clearing or capture protection there takes the user's Hello
 //! check, and a file changed without it is noticed at the next start.
 
+use std::collections::HashMap;
+
 use passw0rd_proto::v1::response::Result as R;
 use passw0rd_proto::v1::{
     ErrorCode, SettingsCheck, SettingsSignature, SettingsTrust, SignSettingsRequest,
@@ -10,14 +12,15 @@ use passw0rd_proto::v1::{
 };
 use passw0rd_win::hello;
 
-use crate::core::{SecureDesktopPolicy, State};
+use crate::core::{SecureDesktopFlags, SecureDesktopPolicy, State};
 use crate::dispatch::{Failure, fail};
 
 const PREFIX: &[u8] = b"passw0rd-settings-v1\0";
 
-/// Extracts the secure-desktop policy from the canonical `ProtectedText` bytes signed/verified
-/// by Windows Hello. Defaults match `AppSettings` (`SecureDesktopPassword=False`,
-/// `SecureDesktopUnlock=True`, `SecureDesktopVerify=True`, `SecureDesktopRecoveryKey=False`).
+/// Extracts the global and per-vault secure-desktop policy from the canonical `ProtectedText`
+/// bytes signed/verified by Windows Hello. Defaults match `AppSettings`
+/// (`SecureDesktopPassword=False`, `SecureDesktopUnlock=True`, `SecureDesktopVerify=True`,
+/// `SecureDesktopRecoveryKey=False`).
 pub(crate) fn parse_secure_desktop_policy(data: &[u8]) -> SecureDesktopPolicy {
     let Ok(text) = std::str::from_utf8(data) else {
         return SecureDesktopPolicy::default();
@@ -26,10 +29,27 @@ pub(crate) fn parse_secure_desktop_policy(data: &[u8]) -> SecureDesktopPolicy {
     let mut unlock = true;
     let mut verify = true;
     let mut recovery = false;
+    let mut vaults = HashMap::new();
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        if k == "VaultSecureDesktop" {
+            if let Some((bits, key)) = v.split_once(':')
+                && bits.len() == 4
+                && !key.is_empty()
+            {
+                let b = bits.as_bytes();
+                let enabled = b[0] == b'1';
+                let flags = SecureDesktopFlags {
+                    unlock: enabled && b[1] == b'1',
+                    verify: enabled && b[2] == b'1',
+                    recovery_key: enabled && b[3] == b'1',
+                };
+                vaults.insert(key.to_uppercase(), flags);
+            }
+            continue;
+        }
         let on = v.eq_ignore_ascii_case("true");
         match k {
             "SecureDesktopPassword" => master = on,
@@ -40,9 +60,12 @@ pub(crate) fn parse_secure_desktop_policy(data: &[u8]) -> SecureDesktopPolicy {
         }
     }
     SecureDesktopPolicy {
-        unlock: master && unlock,
-        verify: master && verify,
-        recovery_key: master && recovery,
+        global: SecureDesktopFlags {
+            unlock: master && unlock,
+            verify: master && verify,
+            recovery_key: master && recovery,
+        },
+        vaults,
     }
 }
 
@@ -156,25 +179,41 @@ mod tests {
 
     #[test]
     fn parses_secure_desktop_sub_settings() {
+        let off = parse_secure_desktop_policy(b"SecureDesktopPassword=False\n");
+        assert_eq!(off.for_vault(None), SecureDesktopFlags::default());
+
+        let on = parse_secure_desktop_policy(b"SecureDesktopPassword=True\n");
         assert_eq!(
-            parse_secure_desktop_policy(b"SecureDesktopPassword=False\n"),
-            SecureDesktopPolicy::default()
-        );
-        assert_eq!(
-            parse_secure_desktop_policy(b"SecureDesktopPassword=True\n"),
-            SecureDesktopPolicy {
+            on.for_vault(None),
+            SecureDesktopFlags {
                 unlock: true,
                 verify: true,
                 recovery_key: false,
             }
         );
+
+        let custom = parse_secure_desktop_policy(
+            b"SecureDesktopPassword=True\nSecureDesktopUnlock=False\nSecureDesktopRecoveryKey=True\n\
+              VaultSecureDesktop=0110:C:\\VAULTS\\DEV.PW0VAULT\n\
+              VaultSecureDesktop=1101:BITWARDEN:USER-1\n",
+        );
         assert_eq!(
-            parse_secure_desktop_policy(
-                b"SecureDesktopPassword=True\nSecureDesktopUnlock=False\nSecureDesktopRecoveryKey=True\n"
-            ),
-            SecureDesktopPolicy {
+            custom.for_vault(Some("C:\\vaults\\other.pw0vault")),
+            SecureDesktopFlags {
                 unlock: false,
                 verify: true,
+                recovery_key: true,
+            }
+        );
+        assert_eq!(
+            custom.for_vault(Some("c:\\vaults\\dev.pw0vault")),
+            SecureDesktopFlags::default()
+        );
+        assert_eq!(
+            custom.for_vault(Some("bitwarden:user-1")),
+            SecureDesktopFlags {
+                unlock: true,
+                verify: false,
                 recovery_key: true,
             }
         );

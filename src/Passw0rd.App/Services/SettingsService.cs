@@ -25,6 +25,8 @@ public sealed class AppSettings
     public bool SecureDesktopVerify { get; set; } = true;
     /// <summary>Use the secure desktop when unlocking or verifying with a recovery key (when <see cref="SecureDesktopPassword"/> is on; paste doesn't work there).</summary>
     public bool SecureDesktopRecoveryKey { get; set; }
+    /// <summary>Per-vault override of secure desktop settings, by upper-cased <c>VaultInfo.Path</c> (file path, or <c>"bitwarden:"</c> and user id). Missing: follow the global default. Signed with Windows Hello.</summary>
+    public Dictionary<string, VaultSecureDesktopConfig> VaultSecureDesktop { get; set; } = [];
     /// <summary>When Windows Hello unlock is turned on for a vault, offer Windows Hello first and prompt automatically (the default for vaults without their own setting).</summary>
     public bool PreferWindowsHello { get; set; } = true;
     /// <summary>Per-vault override of <see cref="PreferWindowsHello"/>, by upper-cased <c>VaultInfo.Path</c> (a file path, or <c>"bitwarden:"</c> and the user id). Missing: follow the global default.</summary>
@@ -106,6 +108,15 @@ public sealed class WindowPlacement
     public bool Maximized { get; set; }
 }
 
+/// <summary>Per-vault secure desktop override (signed with Windows Hello as part of security settings).</summary>
+public sealed class VaultSecureDesktopConfig
+{
+    public bool Enabled { get; set; }
+    public bool Unlock { get; set; } = true;
+    public bool Verify { get; set; } = true;
+    public bool RecoveryKey { get; set; }
+}
+
 /// <summary>What a locked vault file is called on this PC (Vault settings › Name while locked).
 /// Stored unencrypted, which the setting says.</summary>
 public sealed class LockedVaultName
@@ -161,6 +172,7 @@ public sealed class SettingsService
             {
                 var loaded = JsonSerializer.Deserialize(File.ReadAllText(_path), SettingsJsonContext.Default.AppSettings) ?? new();
                 loaded.VaultPreferWindowsHello ??= [];
+                loaded.VaultSecureDesktop ??= [];
                 return loaded;
             }
         }
@@ -192,12 +204,75 @@ public sealed class SettingsService
             text += "SecureDesktopVerify=False\n";
         if (s.SecureDesktopRecoveryKey)
             text += "SecureDesktopRecoveryKey=True\n";
+        if (s.VaultSecureDesktop is { Count: > 0 })
+        {
+            foreach (var (rawKey, cfg) in s.VaultSecureDesktop
+                .Where(kv => !string.IsNullOrEmpty(kv.Key) && kv.Value is not null)
+                .OrderBy(kv => kv.Key.ToUpperInvariant(), StringComparer.Ordinal))
+            {
+                var cleanKey = rawKey.Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal).ToUpperInvariant();
+                if (cleanKey.Length == 0)
+                    continue;
+                var bits = string.Concat(
+                    cfg.Enabled ? "1" : "0",
+                    cfg.Unlock ? "1" : "0",
+                    cfg.Verify ? "1" : "0",
+                    cfg.RecoveryKey ? "1" : "0");
+                text += $"VaultSecureDesktop={bits}:{cleanKey}\n";
+            }
+        }
         return text;
     }
 
     public bool UseSecureDesktopForUnlock => Current.SecureDesktopPassword && Current.SecureDesktopUnlock;
     public bool UseSecureDesktopForVerify => Current.SecureDesktopPassword && Current.SecureDesktopVerify;
     public bool UseSecureDesktopForRecoveryKey => Current.SecureDesktopPassword && Current.SecureDesktopRecoveryKey;
+
+    /// <summary>The vault's own secure desktop override (null: follow Passw0rd's global setting).</summary>
+    public VaultSecureDesktopConfig? VaultSecureDesktopFor(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return null;
+        return Current.VaultSecureDesktop?.TryGetValue(path.ToUpperInvariant(), out var cfg) == true ? cfg : null;
+    }
+
+    public bool UseSecureDesktopForUnlockOf(VaultInfo? vault) => UseSecureDesktopForUnlockOf(vault?.Path);
+    public bool UseSecureDesktopForUnlockOf(string? vaultPath)
+        => VaultSecureDesktopFor(vaultPath) is { } cfg ? cfg.Enabled && cfg.Unlock : UseSecureDesktopForUnlock;
+
+    public bool UseSecureDesktopForVerifyOf(VaultInfo? vault) => UseSecureDesktopForVerifyOf(vault?.Path);
+    public bool UseSecureDesktopForVerifyOf(string? vaultPath)
+        => VaultSecureDesktopFor(vaultPath) is { } cfg ? cfg.Enabled && cfg.Verify : UseSecureDesktopForVerify;
+
+    public bool UseSecureDesktopForRecoveryKeyOf(VaultInfo? vault) => UseSecureDesktopForRecoveryKeyOf(vault?.Path);
+    public bool UseSecureDesktopForRecoveryKeyOf(string? vaultPath)
+        => VaultSecureDesktopFor(vaultPath) is { } cfg ? cfg.Enabled && cfg.RecoveryKey : UseSecureDesktopForRecoveryKey;
+
+    /// <summary>Sets or clears a vault's secure desktop override (signed with Windows Hello when set up).</summary>
+    public Task<(bool Saved, string? Error)> SetVaultSecureDesktopAsync(string path, VaultSecureDesktopConfig? config)
+    {
+        if (string.IsNullOrEmpty(path))
+            return Task.FromResult<(bool, string?)>((false, null));
+        var key = path.ToUpperInvariant();
+        return UpdateProtectedAsync(s =>
+        {
+            var map = s.VaultSecureDesktop ??= [];
+            if (config is null)
+            {
+                map.Remove(key);
+            }
+            else
+            {
+                map[key] = new VaultSecureDesktopConfig
+                {
+                    Enabled = config.Enabled,
+                    Unlock = config.Unlock,
+                    Verify = config.Verify,
+                    RecoveryKey = config.RecoveryKey,
+                };
+            }
+        });
+    }
 
     private static readonly string s_defaultText = ProtectedText(new AppSettings());
     private readonly SemaphoreSlim _protectedGate = new(1, 1);
@@ -222,6 +297,7 @@ public sealed class SettingsService
         s.SecureDesktopUnlock = d.SecureDesktopUnlock;
         s.SecureDesktopVerify = d.SecureDesktopVerify;
         s.SecureDesktopRecoveryKey = d.SecureDesktopRecoveryKey;
+        s.VaultSecureDesktop = [];
         s.SecuritySignature = null;
     }
 
@@ -266,9 +342,9 @@ public sealed class SettingsService
             change(next);
             var text = ProtectedText(next);
             string? signature = null;
-            // Also sign when turning off SecureDesktopPassword so the Rust core updates its
-            // enforced SecureDesktopPolicy (with Windows Hello confirmation when set up).
-            var mustSyncCore = text != s_defaultText || Current.SecureDesktopPassword != next.SecureDesktopPassword;
+            // Also sign/sync when reverting back to defaults (e.g. turning off SecureDesktopPassword
+            // or removing a per-vault override) so the Rust core updates its enforced SecureDesktopPolicy.
+            var mustSyncCore = text != s_defaultText || ProtectedText(Current) != text;
             if (mustSyncCore)
             {
                 var bytes = System.Text.Encoding.UTF8.GetBytes(text);

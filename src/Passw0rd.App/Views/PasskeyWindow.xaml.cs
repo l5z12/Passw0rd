@@ -429,7 +429,7 @@ public sealed partial class PasskeyWindow : Window
 
     private bool _secureDesktopActive;
 
-    private bool AskOnSecureDesktop => _unlockMode == UnlockMode.Password && App.Settings.UseSecureDesktopForUnlock;
+    private bool AskOnSecureDesktop => _unlockMode == UnlockMode.Password && App.Settings.UseSecureDesktopForUnlockOf(SelectedLocked);
     private bool UseSecureDesktop => AskOnSecureDesktop || (_unlockMode == UnlockMode.Password && _secureDesktopActive);
 
     private void OnUsePassword(object sender, RoutedEventArgs e)
