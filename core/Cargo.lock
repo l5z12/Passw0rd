@@ -1411,7 +1411,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "passw0rd-bitwarden"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-browser"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-crypto",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-crypto"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-ffi"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-bitwarden",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-fido2"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-crypto",
@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-interchange"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "flate2",
  "passw0rd-crypto",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-kdbx"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aes",
  "cbc",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-proto"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-secmem"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "windows-sys 0.101.0",
  "zeroize",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-ssh"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-crypto",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-tools"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-crypto",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-vault"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "passw0rd-crypto",
  "passw0rd-proto",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "passw0rd-win"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "passw0rd-fido2",
