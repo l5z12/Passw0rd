@@ -43,7 +43,8 @@ pub struct Registration {
 pub struct Signed {
     pub credential_id: Vec<u8>,
     pub auth_data: Vec<u8>,
-    /// ASN.1 DER ECDSA signature over `auth_data || client_data_hash`.
+    /// Signature over `auth_data || client_data_hash` (ASN.1 DER for ECDSA, raw 64-byte for
+    /// Ed25519, PKCS#1 v1.5 for RS256).
     pub signature: Vec<u8>,
     pub user_handle: Vec<u8>,
     /// The passkey's new counter, when it changed and must be saved (only for passkeys whose
@@ -58,31 +59,60 @@ pub fn credential_id(c: &Fido2Credential) -> Option<Vec<u8>> {
 }
 
 fn parse_credential_id(id: &str) -> Option<Vec<u8>> {
+    let id = id.trim();
     if let Some(b64) = id.strip_prefix("b64.") {
-        return decode_b64(b64)
+        return b64::decode_lenient(b64)
             .map(|v| v.to_vec())
             .filter(|v| !v.is_empty());
     }
     let bytes = id.as_bytes();
-    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
+    let hex: Vec<u8> = if bytes.len() == 36 && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-') {
+        bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (![8, 13, 18, 23].contains(&i)).then_some(b))
+            .collect()
+    } else if bytes.len() == 32 {
+        bytes.to_vec()
+    } else {
+        return None;
+    };
+    if hex.len() != 32 {
         return None;
     }
-    let hex: Vec<u8> = bytes.iter().copied().filter(|&b| b != b'-').collect();
     let nibble = |c: u8| (c as char).to_digit(16);
-    hex.chunks(2)
-        .map(|p| u8::try_from(nibble(p[0])? * 16 + nibble(p[1])?).ok())
+    hex.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| u8::try_from(nibble(hi)? * 16 + nibble(lo)?).ok())
         .collect()
 }
 
-/// Base64url (Bitwarden's form) or standard base64.
-fn decode_b64(s: &str) -> Option<Zeroizing<Vec<u8>>> {
-    b64::decode_url(s).or_else(|| b64::decode(s))
+/// Normalizes a relying-party ID for comparison and registration: trimmed, without a trailing
+/// DNS root dot, lowercased.
+#[must_use]
+pub fn normalize_rp_id(rp_id: &str) -> String {
+    let trimmed = rp_id.trim();
+    trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Normalized relying-party comparison: trimmed, case-insensitive, ignoring a trailing root dot.
+#[must_use]
+pub fn rp_id_matches(stored: &str, requested: &str) -> bool {
+    let a = stored.trim();
+    let a = a.strip_suffix('.').unwrap_or(a);
+    let b = requested.trim();
+    let b = b.strip_suffix('.').unwrap_or(b);
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
 /// The relying party's user ID of a stored passkey.
 #[must_use]
 pub fn user_handle(c: &Fido2Credential) -> Vec<u8> {
-    decode_b64(&c.user_handle)
+    b64::decode_lenient(&c.user_handle)
         .map(|v| v.to_vec())
         .unwrap_or_default()
 }
@@ -91,7 +121,7 @@ pub fn user_handle(c: &Fido2Credential) -> Vec<u8> {
 /// party) it must match one of them; with `None`, it must be discoverable.
 #[must_use]
 pub fn usable_for(c: &Fido2Credential, rp_id: &str, allow: Option<&[Vec<u8>]>) -> bool {
-    if !c.rp_id.eq_ignore_ascii_case(rp_id) {
+    if !rp_id_matches(&c.rp_id, rp_id) {
         return false;
     }
     match allow {
@@ -104,7 +134,7 @@ pub fn usable_for(c: &Fido2Credential, rp_id: &str, allow: Option<&[Vec<u8>]>) -
 /// passkey for this account on this relying party).
 #[must_use]
 pub fn excluded(c: &Fido2Credential, rp_id: &str, exclude: &[Vec<u8>]) -> bool {
-    c.rp_id.eq_ignore_ascii_case(rp_id) && credential_id(c).is_some_and(|id| exclude.contains(&id))
+    rp_id_matches(&c.rp_id, rp_id) && credential_id(c).is_some_and(|id| exclude.contains(&id))
 }
 
 fn cose_es256(point: &[u8]) -> Result<Vec<u8>> {
@@ -197,26 +227,37 @@ pub fn sign(
     client_data_hash: &[u8],
     user_verified: bool,
 ) -> Result<Signed> {
-    if !c.rp_id.eq_ignore_ascii_case(rp_id) {
+    if !rp_id_matches(&c.rp_id, rp_id) {
         return Err(Error::BadPasskey("it belongs to another site"));
     }
-    if !c.key_type.eq_ignore_ascii_case("public-key")
-        || !c.key_algorithm.eq_ignore_ascii_case("ECDSA")
-        || !c.key_curve.eq_ignore_ascii_case("P-256")
-    {
-        return Err(Error::Unsupported(
-            "only ES256 (ECDSA P-256) passkeys can sign",
-        ));
+    if !c.key_type.is_empty() && !c.key_type.eq_ignore_ascii_case("public-key") {
+        return Err(Error::Unsupported("unsupported passkey key type"));
     }
     let credential_id = credential_id(c).ok_or(Error::BadPasskey("invalid credential ID"))?;
-    let pkcs8 = decode_b64(&c.key_value).ok_or(Error::BadPasskey("invalid private key"))?;
+    let pkcs8 =
+        b64::decode_lenient(&c.key_value).ok_or(Error::BadPasskey("invalid private key"))?;
     let new_counter = (c.counter > 0).then(|| c.counter.saturating_add(1));
     let auth_data = auth_data(rp_id, user_verified, new_counter.unwrap_or(c.counter), None);
     let mut signed = Zeroizing::new(Vec::with_capacity(auth_data.len() + client_data_hash.len()));
     signed.extend_from_slice(&auth_data);
     signed.extend_from_slice(client_data_hash);
-    let signature =
-        ecdsa::sign_p256(&pkcs8, &signed).map_err(|_| Error::BadPasskey("invalid private key"))?;
+    let alg = c.key_algorithm.trim().to_ascii_uppercase();
+    let curve = c.key_curve.trim().to_ascii_uppercase();
+    let signature = match (alg.as_str(), curve.as_str()) {
+        ("ECDSA" | "", "P-256" | "SECP256R1" | "PRIME256V1" | "") | ("ES256", _) => {
+            ecdsa::sign_p256(&pkcs8, &signed)
+        }
+        ("ECDSA" | "", "P-384" | "SECP384R1") | ("ES384", _) => ecdsa::sign_p384(&pkcs8, &signed),
+        ("ECDSA" | "", "P-521" | "SECP521R1") | ("ES512", _) => ecdsa::sign_p521(&pkcs8, &signed),
+        ("EDDSA" | "", "ED25519") | ("EDDSA", "") | ("ED25519", _) => {
+            ecdsa::sign_ed25519(&pkcs8, &signed)
+        }
+        ("RSA" | "RS256" | "RSASSA-PKCS1-V1_5", _) => ecdsa::sign_rs256(&pkcs8, &signed),
+        _ => {
+            return Err(Error::Unsupported("passkey key algorithm is not supported"));
+        }
+    }
+    .map_err(|_| Error::BadPasskey("invalid private key"))?;
     Ok(Signed {
         credential_id,
         auth_data,
@@ -313,15 +354,120 @@ mod tests {
         assert_eq!(raw.len(), 16);
         c.credential_id = "b64.AQIDBA".into();
         assert_eq!(credential_id(&c).unwrap(), [1, 2, 3, 4]);
+        // Unpadded standard base64 (with + or /) and unhyphenated UUIDs also decode.
+        c.credential_id = " b64.+/8 ".into();
+        assert_eq!(credential_id(&c).unwrap(), [0xfb, 0xff]);
+        c.credential_id = "D548826E79B4DB40A3D811116F7E8349".into();
+        assert_eq!(credential_id(&c).unwrap()[..4], [0xd5, 0x48, 0x82, 0x6e]);
+        assert!(rp_id_matches(" www.npmjs.com. ", "WWW.NPMJS.COM"));
+        assert!(!rp_id_matches("www.npmjs.com..", "www.npmjs.com"));
+        assert!(!rp_id_matches("", "example.com"));
         for bad in [
             "",
             "b64.",
             "not-a-uuid",
             "d548826e-79b4-db40-a3d8-11116f7e834z",
+            "1234567--9012-3456-7890-123456789012",
+            "------------------------------------",
+            "d548826e-79b4-db40--3d8-11116f7e8349",
         ] {
             c.credential_id = bad.into();
             assert_eq!(credential_id(&c), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn signs_imported_non_es256_passkeys() {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::rsa::{KeySize, PrivateDecryptingKey};
+        use aws_lc_rs::signature::{
+            self, ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P521_SHA512_ASN1_SIGNING, EcdsaKeyPair,
+            Ed25519KeyPair, KeyPair, RsaKeyPair,
+        };
+
+        let rng = SystemRandom::new();
+        let hash = sha256(b"imported");
+
+        // Ed25519 (e.g. KeePassXC)
+        let ed_doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ed_kp = Ed25519KeyPair::from_pkcs8(ed_doc.as_ref()).unwrap();
+        let ed_cred = Fido2Credential {
+            credential_id: "0f7dc5d9-69ce-4652-8572-6877fd695062".into(),
+            key_type: "public-key".into(),
+            key_algorithm: "EdDSA".into(),
+            key_curve: "Ed25519".into(),
+            key_value: b64::encode_url_unpadded(ed_doc.as_ref()),
+            rp_id: "example.com".into(),
+            ..Default::default()
+        };
+        let s = sign(&ed_cred, "example.com", &hash, true).unwrap();
+        let signed = [&s.auth_data[..], &hash].concat();
+        UnparsedPublicKey::new(&signature::ED25519, ed_kp.public_key().as_ref())
+            .verify(&signed, &s.signature)
+            .unwrap();
+
+        // ES384 (P-384)
+        let p384_doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
+        let p384_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, p384_doc.as_ref()).unwrap();
+        let p384_cred = Fido2Credential {
+            credential_id: "0f7dc5d9-69ce-4652-8572-6877fd695062".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-384".into(),
+            key_value: b64::encode(p384_doc.as_ref()),
+            rp_id: "example.com".into(),
+            ..Default::default()
+        };
+        let s = sign(&p384_cred, "example.com", &hash, true).unwrap();
+        let signed = [&s.auth_data[..], &hash].concat();
+        UnparsedPublicKey::new(
+            &signature::ECDSA_P384_SHA384_ASN1,
+            p384_kp.public_key().as_ref(),
+        )
+        .verify(&signed, &s.signature)
+        .unwrap();
+
+        // ES512 (P-521)
+        let p521_doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, &rng).unwrap();
+        let p521_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, p521_doc.as_ref()).unwrap();
+        let p521_cred = Fido2Credential {
+            credential_id: "0f7dc5d9-69ce-4652-8572-6877fd695062".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-521".into(),
+            key_value: b64::encode_url_unpadded(p521_doc.as_ref()),
+            rp_id: "example.com".into(),
+            ..Default::default()
+        };
+        let s = sign(&p521_cred, "example.com", &hash, true).unwrap();
+        let signed = [&s.auth_data[..], &hash].concat();
+        UnparsedPublicKey::new(
+            &signature::ECDSA_P521_SHA512_ASN1,
+            p521_kp.public_key().as_ref(),
+        )
+        .verify(&signed, &s.signature)
+        .unwrap();
+
+        // RS256 (RSA)
+        let rsa_key = PrivateDecryptingKey::generate(KeySize::Rsa2048).unwrap();
+        let rsa_doc = rsa_key.as_der().unwrap();
+        let rsa_kp = RsaKeyPair::from_pkcs8(rsa_doc.as_ref()).unwrap();
+        let rsa_cred = Fido2Credential {
+            credential_id: "0f7dc5d9-69ce-4652-8572-6877fd695062".into(),
+            key_algorithm: "RSA".into(),
+            key_value: b64::encode_url_unpadded(rsa_doc.as_ref()),
+            rp_id: "example.com".into(),
+            ..Default::default()
+        };
+        let s = sign(&rsa_cred, "example.com", &hash, true).unwrap();
+        let signed = [&s.auth_data[..], &hash].concat();
+        UnparsedPublicKey::new(
+            &signature::RSA_PKCS1_2048_8192_SHA256,
+            rsa_kp.public_key().as_ref(),
+        )
+        .verify(&signed, &s.signature)
+        .unwrap();
     }
 
     #[test]

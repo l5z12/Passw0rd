@@ -393,7 +393,7 @@ fn decrypt_inner(c: &CipherJson, keys: &AccountKeys) -> Result<(Item, Vec<Attach
                     user_name: d(&f.user_name)?,
                     user_display_name: d(&f.user_display_name)?,
                     counter: d(&f.counter)?.trim().parse().unwrap_or(0),
-                    discoverable: d(&f.discoverable)?.eq_ignore_ascii_case("true"),
+                    discoverable: d(&f.discoverable)?.trim().eq_ignore_ascii_case("true"),
                     creation_date: date(f.creation_date.as_ref()),
                 });
             }

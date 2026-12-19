@@ -66,8 +66,10 @@ pub struct MakeCredentialRequest {
     pub user_name: String,
     pub user_display_name: String,
     pub client_data_hash: Vec<u8>,
-    /// COSE algorithms the relying party accepts, most preferred first.
-    pub algorithms: Vec<i32>,
+    /// COSE algorithms the relying party accepts, most preferred first (`None` only when
+    /// `pubKeyCredParams` itself was empty, which WebAuthn L3 defaults to ES256/RS256;
+    /// `Some(vec![])` means the RP sent entries none of which were supported `public-key` algs).
+    pub algorithms: Option<Vec<i32>>,
     /// The user's existing credentials: holding one of them refuses the request.
     pub exclude: Vec<Vec<u8>>,
     /// The `rk` option (`None`: not given).
@@ -178,19 +180,24 @@ pub fn decode_make_credential(encoded: &[u8]) -> Result<MakeCredentialRequest> {
         .get_int(4)
         .and_then(Value::as_array)
         .ok_or(Error::Malformed("missing pubKeyCredParams"))?;
-    let mut algorithms = Vec::with_capacity(params.len());
-    for p in params {
-        if p.get_text("type").and_then(Value::as_text) != Some("public-key") {
-            continue;
+    let algorithms = if params.is_empty() {
+        None
+    } else {
+        let mut algs = Vec::with_capacity(params.len());
+        for p in params {
+            if p.get_text("type").and_then(Value::as_text) != Some("public-key") {
+                continue;
+            }
+            if let Some(alg) = p
+                .get_text("alg")
+                .and_then(Value::as_int)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                algs.push(alg);
+            }
         }
-        if let Some(alg) = p
-            .get_text("alg")
-            .and_then(Value::as_int)
-            .and_then(|v| i32::try_from(v).ok())
-        {
-            algorithms.push(alg);
-        }
-    }
+        Some(algs)
+    };
     let exclude = credential_ids(map.get_int(5))?.unwrap_or_default();
     let options = map.get_int(7);
     let resident_key = option_bool(options, "rk")?;
@@ -235,7 +242,7 @@ pub fn decode_get_assertion(encoded: &[u8]) -> Result<GetAssertionRequest> {
 
 /// The CTAP2 `authenticatorGetInfo` response (without the status byte) that Windows shows
 /// relying parties: FIDO 2.0/2.1, Passw0rd's AAGUID, discoverable credentials, user presence and
-/// verification, ES256, and an "internal" transport.
+/// verification, ES256, and "internal" + "hybrid" transports (synced passkeys).
 #[must_use]
 pub fn authenticator_info() -> Vec<u8> {
     let t = Value::text;
@@ -253,7 +260,10 @@ pub fn authenticator_info() -> Vec<u8> {
                 (t("uv"), Value::Bool(true)),
             ]),
         ),
-        (Value::Int(9), Value::Array(vec![t("internal")])),
+        (
+            Value::Int(9),
+            Value::Array(vec![t("internal"), t("hybrid")]),
+        ),
         (
             Value::Int(10),
             Value::Array(vec![Value::Map(vec![
@@ -328,6 +338,9 @@ mod tests {
         assert!(versions.contains(&Value::text("FIDO_2_1")));
         let options = info.get_int(4).unwrap();
         assert_eq!(options.get_text("rk"), Some(&Value::Bool(true)));
+        let transports = info.get_int(9).unwrap().as_array().unwrap();
+        assert!(transports.contains(&Value::text("internal")));
+        assert!(transports.contains(&Value::text("hybrid")));
         let alg = &info.get_int(10).unwrap().as_array().unwrap()[0];
         assert_eq!(alg.get_text("alg"), Some(&Value::Int(-7)));
         // Canonical CTAP order: the integer keys ascend.
@@ -439,7 +452,7 @@ mod tests {
             assert_eq!(make.user_name, "alice@example.com");
             assert_eq!(make.user_display_name, "Alice");
             assert_eq!(make.client_data_hash, [0x11; 32]);
-            assert_eq!(make.algorithms, [-7, -257]);
+            assert_eq!(make.algorithms, Some(vec![-7, -257]));
             assert_eq!(make.exclude, [vec![0xaa, 0xbb]]);
             assert_eq!(make.resident_key, Some(true));
             assert_eq!(make.user_verification, Some(false));
@@ -497,6 +510,35 @@ mod tests {
         ]));
         assert_eq!(
             decode_get_assertion(&filtered_allow).unwrap().allow,
+            Some(Vec::new())
+        );
+
+        // Non-empty pubKeyCredParams with only non-public-key entries stays Some(vec![]) (never
+        // falls back to ES256); genuinely empty pubKeyCredParams becomes None.
+        let make_with_params = |params: Vec<Value>| {
+            cbor::encode(&Value::Map(vec![
+                (Value::Int(1), Value::Bytes(vec![0x11; 32])),
+                (Value::Int(2), Value::Map(vec![(t("id"), t("example.com"))])),
+                (
+                    Value::Int(3),
+                    Value::Map(vec![(t("id"), Value::Bytes(vec![1]))]),
+                ),
+                (Value::Int(4), Value::Array(params)),
+            ]))
+        };
+        assert_eq!(
+            decode_make_credential(&make_with_params(Vec::new()))
+                .unwrap()
+                .algorithms,
+            None
+        );
+        assert_eq!(
+            decode_make_credential(&make_with_params(vec![Value::Map(vec![
+                (t("alg"), Value::Int(-7)),
+                (t("type"), t("other-kind")),
+            ])]))
+            .unwrap()
+            .algorithms,
             Some(Vec::new())
         );
 

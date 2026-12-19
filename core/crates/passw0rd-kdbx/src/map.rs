@@ -477,12 +477,23 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn key_algorithm(der: &[u8]) -> (&'static str, &'static str) {
     const EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
     const P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    const P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+    const P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
     const ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
     const RSA: &[u8] = &[
         0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
     ];
     if contains(der, EC_PUBLIC_KEY) {
-        ("ECDSA", if contains(der, P256) { "P-256" } else { "" })
+        let curve = if contains(der, P256) {
+            "P-256"
+        } else if contains(der, P384) {
+            "P-384"
+        } else if contains(der, P521) {
+            "P-521"
+        } else {
+            ""
+        };
+        ("ECDSA", curve)
     } else if contains(der, ED25519) {
         ("EdDSA", "Ed25519")
     } else if contains(der, RSA) {
@@ -501,12 +512,24 @@ fn credential_id_text(raw: &[u8]) -> String {
 }
 
 fn credential_id_raw(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
     if let Some(rest) = text.strip_prefix("b64.") {
-        return b64::decode_url(rest)
-            .or_else(|| b64::decode(rest))
-            .map(|v| v.to_vec());
+        return b64::decode_lenient(rest)
+            .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty());
     }
-    let hex: Vec<u8> = text.bytes().filter(|&b| b != b'-').collect();
+    let bytes = text.as_bytes();
+    let hex: Vec<u8> = if bytes.len() == 36 && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-') {
+        bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (![8, 13, 18, 23].contains(&i)).then_some(b))
+            .collect()
+    } else if bytes.len() == 32 {
+        bytes.to_vec()
+    } else {
+        return None;
+    };
     if hex.len() == 32 && hex.iter().all(u8::is_ascii_hexdigit) {
         return Some(uuid_of(text).to_vec());
     }
@@ -522,7 +545,7 @@ fn read_passkey(
     let pem = s.take_value(KPEX_PRIVATE_KEY);
     let der = pem_to_der(&pem)?;
     let id_text = s.take_value(KPEX_CREDENTIAL_ID);
-    let raw_id = b64::decode_url(id_text.trim()).or_else(|| b64::decode(id_text.trim()))?;
+    let raw_id = b64::decode_lenient(&id_text)?;
     let (alg, curve) = key_algorithm(&der);
     for k in [KPEX_FLAG_BE, KPEX_FLAG_BS] {
         s.take(k);
@@ -1538,9 +1561,7 @@ fn write_passkey(
     let Some(raw_id) = credential_id_raw(&c.credential_id) else {
         return Ok(());
     };
-    let der = b64::decode_url(&c.key_value)
-        .or_else(|| b64::decode(&c.key_value))
-        .ok_or_else(|| corrupt("passkey key"))?;
+    let der = b64::decode_lenient(&c.key_value).ok_or_else(|| corrupt("passkey key"))?;
     out.push(KPEX_USERNAME, &c.user_name, false);
     out.push(KPEX_CREDENTIAL_ID, &b64::encode_url_unpadded(&raw_id), true);
     out.push(KPEX_PRIVATE_KEY, &der_to_pem(&der), true);
@@ -2296,4 +2317,28 @@ pub fn touch_master_key(doc: &mut VaultDocument, now: i64) {
         .unwrap_or_else(|| new_meta(&doc.name, doc.created));
     meta.set_child_text("MasterKeyChanged", &time::encode(now));
     doc.extensions.insert(EXT_META.into(), xml::to_store(&meta));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passkey_key_algorithm_and_credential_id_parsing() {
+        const EC: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+        const P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
+        assert_eq!(key_algorithm(&[EC, P384].concat()), ("ECDSA", "P-384"));
+        assert_eq!(key_algorithm(&[EC, P521].concat()), ("ECDSA", "P-521"));
+
+        assert_eq!(credential_id_raw(" b64.+/8 "), Some(vec![0xfb, 0xff]));
+        assert_eq!(
+            credential_id_raw("1234567--9012-3456-7890-123456789012"),
+            None
+        );
+        assert_eq!(
+            credential_id_raw("------------------------------------"),
+            None
+        );
+    }
 }

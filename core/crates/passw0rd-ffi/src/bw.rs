@@ -134,7 +134,10 @@ pub(crate) fn start_live(
         let st = Arc::clone(state);
         let id = id.clone();
         Arc::new(move |e| match e {
-            HubEvent::Changed => emit_changed(&st, &id),
+            HubEvent::Changed => {
+                emit_changed(&st, &id);
+                crate::passkeys::refresh_soon(&st);
+            }
             HubEvent::Live(_) | HubEvent::Synced => emit_status(&st, &id, false, String::new()),
             HubEvent::LoggedOut => {
                 // A request ending every session reports this logout itself, with why.
@@ -143,6 +146,7 @@ pub(crate) fn start_live(
                     return;
                 }
                 let _ = logout(&st, &id);
+                crate::passkeys::refresh_soon(&st);
                 emit_status(
                     &st,
                     &id,
@@ -184,11 +188,13 @@ pub(crate) fn start_live(
                 Ok(changed) => {
                     if changed {
                         emit_changed(&st, &id);
+                        crate::passkeys::refresh_soon(&st);
                     }
                     emit_status(&st, &id, false, String::new());
                 }
                 Err(BwError::LoggedOut(m)) => {
                     let _ = logout(&st, &id);
+                    crate::passkeys::refresh_soon(&st);
                     emit_status(&st, &id, true, m);
                     return;
                 }

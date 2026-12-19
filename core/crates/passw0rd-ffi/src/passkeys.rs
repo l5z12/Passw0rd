@@ -132,7 +132,9 @@ pub(crate) fn start(
 ) -> Result<String, Failure> {
     let (rp_id, hash) = match &request {
         Decoded::Create(r) => {
-            if !r.algorithms.contains(&(passw0rd_fido2::ES256 as i32)) {
+            if let Some(algs) = &r.algorithms
+                && !algs.contains(&(passw0rd_fido2::ES256 as i32))
+            {
                 return Err(fail(
                     ErrorCode::Unsupported,
                     "the site accepts no kind of passkey Passw0rd can make (ES256)",
@@ -250,6 +252,7 @@ pub(crate) fn describe(v: &Vaults, id: &str) -> Result<PasskeyRequest, Failure> 
                         item_name: item.name.clone(),
                         user_name: login.username.clone(),
                         has_passkey: !login.fido2_credentials.is_empty(),
+                        credential_id: String::new(),
                     };
                     if out.excluded.is_none()
                         && login
@@ -291,6 +294,7 @@ pub(crate) fn describe(v: &Vaults, id: &str) -> Result<PasskeyRequest, Failure> 
                                 c.user_name.clone()
                             },
                             has_passkey: true,
+                            credential_id: c.credential_id.clone(),
                         });
                     }
                 }
@@ -465,15 +469,22 @@ fn sign_in(
     let credential = login
         .fido2_credentials
         .iter_mut()
-        .find(|c| passkey::usable_for(c, &req.rp_id, req.allow.as_deref()))
+        .find(|c| {
+            passkey::usable_for(c, &req.rp_id, req.allow.as_deref())
+                && (r.credential_id.is_empty() || c.credential_id == r.credential_id)
+        })
         .ok_or_else(|| {
             fail(
                 ErrorCode::NotFound,
                 "this login has no passkey for the site",
             )
         })?;
-    let signed = passkey::sign(credential, &req.rp_id, &req.client_data_hash, verified)
-        .map_err(|e| fail(ErrorCode::Corrupt, e.to_string()))?;
+    let signed = passkey::sign(credential, &req.rp_id, &req.client_data_hash, verified).map_err(
+        |e| match e {
+            passw0rd_fido2::Error::Unsupported(_) => fail(ErrorCode::Unsupported, e.to_string()),
+            e => fail(ErrorCode::Corrupt, e.to_string()),
+        },
+    )?;
     if let Some(counter) = signed.new_counter {
         credential.counter = counter;
         save(state, &r.vault_id, item)?;
@@ -502,19 +513,26 @@ pub(crate) fn register(state: &State, r: &PasskeyProviderRegisterRequest) -> Res
         plugin::PluginError::Unavailable => fail(ErrorCode::Unsupported, e.to_string()),
         e => fail(ErrorCode::Internal, e.to_string()),
     };
+    let _guard = lock(&PUBLISH_LOCK);
     if r.register {
         let info = passw0rd_fido2::authenticator_info();
         let logo = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         let (light, dark) = (logo(&r.light_logo), logo(&r.dark_logo));
-        plugin::register(&plugin::Details {
+        let details = plugin::Details {
             name: "Passw0rd",
             clsid: PLUGIN_CLSID,
             rp_id: PLUGIN_RP_ID,
             light_logo: light.as_deref(),
             dark_logo: dark.as_deref(),
             authenticator_info: &info,
-        })
-        .map_err(failed)?;
+        };
+        if r.update_only {
+            if plugin::update_if_registered(&details).map_err(failed)? {
+                *lock(&PUBLISHED) = None;
+            }
+            return Ok(R::PasskeyProviderStatus(provider_status()));
+        }
+        plugin::register(&details).map_err(failed)?;
     } else {
         plugin::unregister(PLUGIN_CLSID).map_err(failed)?;
         let v = state.vaults();
@@ -529,6 +547,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Serializes Windows passkey registration and credential-cache updates (lock order: always
+/// acquired before `state.vaults()`).
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 /// Whether the app turned on Windows' autofill list (Settings › Suggest my passkeys); `None`
 /// until it says, so nothing is published before the app has read its settings.
 static AUTOFILL: Mutex<Option<bool>> = Mutex::new(None);
@@ -555,10 +576,8 @@ pub(crate) fn refresh_soon(state: &Arc<State>) {
                     while let Ok(newer) = rx.recv_timeout(REFRESH_DELAY) {
                         latest = newer;
                     }
-                    if let Some(state) = latest.upgrade()
-                        && *lock(&AUTOFILL) == Some(true)
-                    {
-                        let _ = publish(&state, true, false);
+                    if let Some(state) = latest.upgrade() {
+                        let _ = publish(&state, false);
                     }
                 }
             });
@@ -567,26 +586,73 @@ pub(crate) fn refresh_soon(state: &Arc<State>) {
     let _ = lock(tx).send(Arc::downgrade(state));
 }
 
-/// The autofill entries of one unlocked vault's discoverable passkeys.
+/// The Windows credential-cache entries of one unlocked vault's passkeys (both discoverable
+/// passkeys and non-discoverable WebAuthn 2FA credentials, since Windows 11 matches
+/// `allowCredentials` against this list before calling a plugin authenticator).
 fn index_entries(vault_id: &str, doc: &VaultDocument) -> Vec<PasskeyIndexEntry> {
     doc.items
         .iter()
         .filter(|i| i.archived_date == 0)
-        .filter_map(login_of)
-        .flat_map(|l| l.fido2_credentials.iter())
-        .filter(|c| c.discoverable)
-        .filter_map(|c| {
+        .filter_map(|item| login_of(item).map(|login| (item, login)))
+        .flat_map(|(item, l)| l.fido2_credentials.iter().map(move |c| (item, l, c)))
+        .filter_map(|(item, login, c)| {
+            let rp_id = passkey::normalize_rp_id(&c.rp_id);
+            if rp_id.is_empty() {
+                return None;
+            }
+            let credential_id = passkey::credential_id(c)?;
+            let first_non_empty = |candidates: &[&str]| -> String {
+                candidates
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let user_name = first_non_empty(&[
+                &c.user_name,
+                &login.username,
+                &c.user_display_name,
+                &item.name,
+            ]);
+            let user_display_name = first_non_empty(&[&c.user_display_name, &user_name]);
+            let rp_name = first_non_empty(&[&c.rp_name, &rp_id]);
             Some(PasskeyIndexEntry {
                 vault_id: vault_id.to_owned(),
-                credential_id: passkey::credential_id(c)?,
-                rp_id: c.rp_id.clone(),
-                rp_name: c.rp_name.clone(),
+                credential_id,
+                rp_id,
+                rp_name,
                 user_id: passkey::user_handle(c),
-                user_name: c.user_name.clone(),
-                user_display_name: c.user_display_name.clone(),
+                user_name,
+                user_display_name,
             })
         })
         .collect()
+}
+
+/// Deduplicates entries by normalized `(rp_id, credential_id)` so duplicate copies of the same
+/// passkey across vaults are only registered once with Windows.
+fn dedupe_credentials(entries: Vec<PasskeyIndexEntry>) -> Vec<plugin::CredentialInfo> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let rp_id = passkey::normalize_rp_id(&e.rp_id);
+        if rp_id.is_empty() || e.credential_id.is_empty() {
+            continue;
+        }
+        if !seen.insert((rp_id.clone(), e.credential_id.clone())) {
+            continue;
+        }
+        out.push(plugin::CredentialInfo {
+            credential_id: e.credential_id,
+            rp_id,
+            rp_name: e.rp_name,
+            user_id: e.user_id,
+            user_name: e.user_name,
+            user_display_name: e.user_display_name,
+        });
+    }
+    out
 }
 
 /// Writes `data` next to `path`, then moves it over `path` (never a half-written file).
@@ -610,13 +676,25 @@ fn load_index(path: &Path) -> PasskeyIndex {
 /// Brings Windows' autofill list up to date: unlocked vaults are read again, vaults no longer
 /// open drop out, locked ones keep what they had (the list stays usable while they are locked).
 pub(crate) fn autofill(state: &State, enabled: bool) -> Result<(), Failure> {
+    let _guard = lock(&PUBLISH_LOCK);
     *lock(&AUTOFILL) = Some(enabled);
-    publish(state, enabled, true)
+    publish_locked(state, enabled, true)
+}
+
+/// Serialized background refresh: re-reads `AUTOFILL` under `PUBLISH_LOCK` so a stale refresh
+/// can never recreate the cache after the user turned passkey suggestions off.
+fn publish(state: &State, force: bool) -> Result<(), Failure> {
+    let _guard = lock(&PUBLISH_LOCK);
+    if *lock(&AUTOFILL) != Some(true) {
+        return Ok(());
+    }
+    publish_locked(state, true, force)
 }
 
 /// `force`: send the list even if it is what Windows was given last (the app asks at start and
 /// when vaults open or lock; Windows may have dropped its copy meanwhile).
-fn publish(state: &State, enabled: bool, force: bool) -> Result<(), Failure> {
+/// Caller must hold `PUBLISH_LOCK`.
+fn publish_locked(state: &State, enabled: bool, force: bool) -> Result<(), Failure> {
     if !provider_status().registered {
         *lock(&PUBLISHED) = None;
         return Ok(());
@@ -649,18 +727,7 @@ fn publish(state: &State, enabled: bool, force: bool) -> Result<(), Failure> {
         let _ = write_replace(&v.passkey_index_path, &sealed);
     }
     drop(v);
-    let list: Vec<plugin::CredentialInfo> = index
-        .entries
-        .into_iter()
-        .map(|e| plugin::CredentialInfo {
-            credential_id: e.credential_id,
-            rp_id: e.rp_id,
-            rp_name: e.rp_name,
-            user_id: e.user_id,
-            user_name: e.user_name,
-            user_display_name: e.user_display_name,
-        })
-        .collect();
+    let list = dedupe_credentials(index.entries);
     plugin::set_credentials(PLUGIN_CLSID, &list).map_err(failed)?;
     *lock(&PUBLISHED) = Some(encoded);
     Ok(())
@@ -720,6 +787,7 @@ mod tests {
                 request_id: request_id.into(),
                 vault_id: vault_id.into(),
                 item_id: item_id.into(),
+                credential_id: String::new(),
             },
         )
         .unwrap();
@@ -737,7 +805,7 @@ mod tests {
             user_name: user.into(),
             user_display_name: user.to_uppercase(),
             client_data_hash: vec![7; 32],
-            algorithms: vec![-8, -7],
+            algorithms: Some(vec![-8, -7]),
             exclude,
             resident_key: Some(true),
             user_verification: Some(true),
@@ -791,6 +859,7 @@ mod tests {
                 request_id: id.clone(),
                 vault_id: vault_id.clone(),
                 item_id: String::new(),
+                credential_id: String::new(),
             },
         )
         .unwrap_err();
@@ -836,6 +905,7 @@ mod tests {
                 request_id: id.clone(),
                 vault_id: vault_id.clone(),
                 item_id: item_id.clone(),
+                credential_id: String::new(),
             },
         );
         assert!(matches!(refused, Err(f) if f.code == ErrorCode::PermissionDenied));
@@ -951,13 +1021,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = State::for_tests(&dir);
         let mut v = state.vaults();
-        // Only ES256 is made.
+        // Only ES256 is made (and a non-empty pubKeyCredParams with no public-key ES256 is refused).
         let Decoded::Create(mut rsa_only) = create_request("bob", Vec::new()) else {
             unreachable!()
         };
-        rsa_only.algorithms = vec![-257];
+        rsa_only.algorithms = Some(vec![-257]);
         assert_eq!(
             start(&mut v, Decoded::Create(rsa_only), 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
+        let Decoded::Create(mut non_public_key_only) = create_request("bob", Vec::new()) else {
+            unreachable!()
+        };
+        non_public_key_only.algorithms = Some(Vec::new());
+        assert_eq!(
+            start(&mut v, Decoded::Create(non_public_key_only), 1)
                 .unwrap_err()
                 .code,
             ErrorCode::Unsupported
@@ -989,5 +1069,206 @@ mod tests {
             Some(PLUGIN_CLSID)
         );
         assert!(parse_guid("nope").is_err());
+    }
+
+    #[test]
+    fn index_includes_non_discoverable_and_deduplicates() {
+        use passw0rd_proto::v1::Fido2Credential;
+
+        let make_cred = |id: &str, rp: &str, discoverable: bool, user_name: &str| Fido2Credential {
+            credential_id: id.into(),
+            rp_id: rp.into(),
+            user_name: user_name.into(),
+            user_handle: "dXNlcg".into(),
+            discoverable,
+            ..Default::default()
+        };
+        let doc = VaultDocument {
+            items: vec![
+                // Non-discoverable 2FA passkey (like npmjs.com): must be indexed so Windows routes
+                // allowCredentials requests to Passw0rd; empty user_name falls back to login.username.
+                Item {
+                    id: "npm".into(),
+                    name: "npm".into(),
+                    data: Some(Data::Login(Login {
+                        username: "npmjs@example.com".into(),
+                        fido2_credentials: vec![make_cred(
+                            "a9f182ca-e9aa-4c06-bbf4-c1ffb656e6fa",
+                            "www.npmjs.com",
+                            false,
+                            "",
+                        )],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                // Archived item stays out of the cache.
+                Item {
+                    id: "archived".into(),
+                    archived_date: 1,
+                    data: Some(Data::Login(Login {
+                        fido2_credentials: vec![make_cred(
+                            "11111111-2222-4333-8444-555555555555",
+                            "archived.example",
+                            true,
+                            "a",
+                        )],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                // Empty RP ID is skipped so it cannot fail Windows' batch call.
+                Item {
+                    id: "empty-rp".into(),
+                    data: Some(Data::Login(Login {
+                        fido2_credentials: vec![make_cred(
+                            "22222222-2222-4333-8444-555555555555",
+                            "   ",
+                            true,
+                            "b",
+                        )],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let entries = index_entries("v1", &doc);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rp_id, "www.npmjs.com");
+        assert_eq!(entries[0].rp_name, "www.npmjs.com");
+        assert_eq!(entries[0].user_name, "npmjs@example.com");
+        assert_eq!(entries[0].user_display_name, "npmjs@example.com");
+
+        // Same credential in a second vault (with different RP casing) deduplicates to one.
+        let mut dup = entries[0].clone();
+        dup.vault_id = "v2".into();
+        dup.rp_id = "WWW.NPMJS.COM".into();
+        let deduped = dedupe_credentials(vec![entries[0].clone(), dup]);
+        assert_eq!(deduped.len(), 1);
+    }
+
+    #[test]
+    fn empty_algorithms_and_multiple_passkeys_per_item() {
+        use passw0rd_crypto::kdf::Argon2Params;
+        use passw0rd_fido2::cbor;
+        use passw0rd_vault::session::LocalVault;
+
+        let dir = std::env::temp_dir().join(format!(
+            "p0-passkeys-multi-{}",
+            passw0rd_crypto::uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = State::for_tests(&dir);
+        let params = Argon2Params::new(Argon2Params::MIN_MEMORY_KIB, 2, 1).unwrap();
+        let (vault, _) =
+            LocalVault::create(&dir.join("t.pw0vault"), "Test", b"pw", params, None).unwrap();
+        let vault_id = state
+            .vaults()
+            .insert(crate::local::LocalFile::Pw0(vault))
+            .unwrap();
+
+        // Empty pubKeyCredParams defaults to ES256 (WebAuthn L3).
+        let Decoded::Create(mut empty_algs) = create_request("alice", Vec::new()) else {
+            unreachable!()
+        };
+        empty_algs.algorithms = None;
+        let id = start(&mut state.vaults(), Decoded::Create(empty_algs), 1).unwrap();
+        cancel(&state, &id);
+
+        // One login holding two passkeys for the same site (one discoverable, one non-discoverable).
+        let first = passkey::register(
+            &NewPasskey {
+                rp_id: "www.npmjs.com",
+                rp_name: "npm",
+                user_id: b"u1",
+                user_name: "u1@example.com",
+                user_display_name: "User 1",
+                discoverable: true,
+            },
+            true,
+            1,
+        )
+        .unwrap();
+        let second = passkey::register(
+            &NewPasskey {
+                rp_id: "www.npmjs.com",
+                rp_name: "npm",
+                user_id: b"u2",
+                user_name: "u2@example.com",
+                user_display_name: "User 2",
+                discoverable: false,
+            },
+            true,
+            2,
+        )
+        .unwrap();
+        save(
+            &state,
+            &vault_id,
+            Item {
+                name: "npm".into(),
+                data: Some(Data::Login(Login {
+                    username: "u1@example.com".into(),
+                    fido2_credentials: vec![first.credential.clone(), second.credential.clone()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let item_id = {
+            let v = state.vaults();
+            let doc = v.get(&vault_id).unwrap().doc().unwrap();
+            doc.items
+                .iter()
+                .find(|i| i.name == "npm")
+                .unwrap()
+                .id
+                .clone()
+        };
+
+        // Sign-in with allowList naming both: selecting the second credential signs with it.
+        let req = Decoded::SignIn(GetAssertionRequest {
+            rp_id: "www.npmjs.com".into(),
+            client_data_hash: vec![5; 32],
+            allow: Some(vec![
+                first.credential_id.clone(),
+                second.credential_id.clone(),
+            ]),
+            user_verification: Some(false),
+        });
+        let id = start(&mut state.vaults(), req, 2).unwrap();
+        let d = describe(&state.vaults(), &id).unwrap();
+        assert_eq!(d.choices.len(), 2);
+        assert_eq!(d.choices[1].credential_id, second.credential.credential_id);
+
+        let r = finish(
+            &state,
+            &PasskeyFinishRequest {
+                request_id: id,
+                vault_id: vault_id.clone(),
+                item_id,
+                credential_id: second.credential.credential_id.clone(),
+            },
+        )
+        .unwrap();
+        let R::PasskeyResponse(resp) = r else {
+            panic!("expected passkey response")
+        };
+        let answer = cbor::decode(&resp.encoded_response).unwrap();
+        assert_eq!(
+            answer
+                .get_int(1)
+                .unwrap()
+                .get_text("id")
+                .unwrap()
+                .as_bytes()
+                .unwrap(),
+            second.credential_id.as_slice()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

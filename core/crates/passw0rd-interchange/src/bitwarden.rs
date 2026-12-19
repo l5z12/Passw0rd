@@ -98,10 +98,24 @@ fn read_login(l: &Value) -> Login {
                     rp_id: s(c, "rpId").into_owned(),
                     user_handle: s(c, "userHandle").into_owned(),
                     user_name: s(c, "userName").into_owned(),
-                    counter: s(c, "counter").parse().unwrap_or(0),
+                    counter: c
+                        .get("counter")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()))
+                        })
+                        .unwrap_or(0),
                     rp_name: s(c, "rpName").into_owned(),
                     user_display_name: s(c, "userDisplayName").into_owned(),
-                    discoverable: s(c, "discoverable") == "true",
+                    discoverable: c
+                        .get("discoverable")
+                        .and_then(|v| {
+                            v.as_bool().or_else(|| {
+                                v.as_str().map(|t| t.trim().eq_ignore_ascii_case("true"))
+                            })
+                        })
+                        .unwrap_or(false),
                     creation_date: date(c, "creationDate"),
                 })
                 .collect()
@@ -846,5 +860,48 @@ mod tests {
         assert_eq!(back.items.len(), 1);
         assert_eq!(back.items[0].notes, "multi\nline");
         assert_eq!(back.items[0].fields[0].name, "PIN");
+    }
+
+    #[test]
+    fn passkey_import_accepts_bool_and_numeric_variants() {
+        let json = r#"{
+            "items": [{
+                "type": 1,
+                "name": "npm",
+                "login": {
+                    "fido2Credentials": [
+                        {
+                            "credentialId": "a9f182ca-e9aa-4c06-bbf4-c1ffb656e6fa",
+                            "rpId": "www.npmjs.com",
+                            "counter": 7,
+                            "discoverable": true
+                        },
+                        {
+                            "credentialId": "0f7dc5d9-69ce-4652-8572-6877fd695062",
+                            "rpId": "github.com",
+                            "counter": " 42 ",
+                            "discoverable": " True "
+                        },
+                        {
+                            "credentialId": "11111111-2222-4333-8444-555555555555",
+                            "rpId": "example.com",
+                            "counter": "0",
+                            "discoverable": false
+                        }
+                    ]
+                }
+            }]
+        }"#;
+        let imported = import_json(json.as_bytes(), None).unwrap();
+        let Some(Data::Login(login)) = &imported.items[0].data else {
+            panic!("expected login")
+        };
+        assert_eq!(login.fido2_credentials.len(), 3);
+        assert_eq!(login.fido2_credentials[0].counter, 7);
+        assert!(login.fido2_credentials[0].discoverable);
+        assert_eq!(login.fido2_credentials[1].counter, 42);
+        assert!(login.fido2_credentials[1].discoverable);
+        assert_eq!(login.fido2_credentials[2].counter, 0);
+        assert!(!login.fido2_credentials[2].discoverable);
     }
 }

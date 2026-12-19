@@ -43,19 +43,36 @@ pub fn decode_url(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     if s.contains(['+', '/']) {
         return None;
     }
-    let mut std: String = s
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            c => c,
-        })
-        .collect();
+    let mut std = Zeroizing::new(
+        s.trim_end_matches('=')
+            .chars()
+            .map(|c| match c {
+                '-' => '+',
+                '_' => '/',
+                c => c,
+            })
+            .collect::<String>(),
+    );
     while !std.len().is_multiple_of(4) {
         std.push('=');
     }
     decode(&std)
+}
+
+/// Decodes either URL-safe or standard base64, trimmed and with or without `=` padding.
+pub fn decode_lenient(s: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let s = s.trim();
+    decode_url(s).or_else(|| {
+        if s.len().is_multiple_of(4) {
+            decode(s)
+        } else {
+            let mut padded = Zeroizing::new(s.trim_end_matches('=').to_owned());
+            while !padded.len().is_multiple_of(4) {
+                padded.push('=');
+            }
+            decode(&padded)
+        }
+    })
 }
 
 fn value(c: u8) -> Option<u32> {
