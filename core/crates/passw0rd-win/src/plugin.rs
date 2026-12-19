@@ -93,9 +93,11 @@ fn validate_details(details: &Details<'_>) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// WebAuthn's maximum credential ID and user handle lengths (`webauthnplugin.h`).
+/// WebAuthn's maximum credential ID, user handle, RP ID, and label lengths (`webauthnplugin.h`).
 const MAX_CREDENTIAL_ID_LEN: usize = 1023;
 const MAX_USER_ID_LEN: usize = 64;
+const MAX_RP_ID_LEN: usize = 253;
+const MAX_LABEL_CHARS: usize = 256;
 
 /// A validated, normalized credential ready for `WebAuthNPluginAuthenticatorAddCredentials`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,58 +110,80 @@ struct PreparedCredential {
     user_display_name: String,
 }
 
-/// Filters and normalizes credentials before touching Windows' cache so a single malformed or
-/// legacy entry cannot fail the batch after `remove_all_credentials`.
-fn prepare_credentials(creds: &[CredentialInfo]) -> Vec<PreparedCredential> {
-    creds
-        .iter()
-        .filter_map(|c| {
-            if c.credential_id.is_empty() || c.credential_id.len() > MAX_CREDENTIAL_ID_LEN {
-                return None;
-            }
-            if c.rp_id.contains('\0')
-                || c.rp_name.contains('\0')
-                || c.user_name.contains('\0')
-                || c.user_display_name.contains('\0')
-            {
-                return None;
-            }
-            let rp_trimmed = c.rp_id.trim();
-            let rp_id = rp_trimmed
-                .strip_suffix('.')
-                .unwrap_or(rp_trimmed)
-                .to_ascii_lowercase();
-            if rp_id.is_empty() {
-                return None;
-            }
-            let rp_name = match c.rp_name.trim() {
-                "" => rp_id.clone(),
-                s => s.to_owned(),
-            };
-            let user_name = match (c.user_name.trim(), c.user_display_name.trim()) {
-                ("", "") => rp_name.clone(),
-                ("", display) => display.to_owned(),
-                (name, _) => name.to_owned(),
-            };
-            let user_display_name = match c.user_display_name.trim() {
-                "" => user_name.clone(),
-                s => s.to_owned(),
-            };
-            let user_id = if c.user_id.is_empty() {
-                c.credential_id[..c.credential_id.len().min(MAX_USER_ID_LEN)].to_vec()
-            } else {
-                c.user_id[..c.user_id.len().min(MAX_USER_ID_LEN)].to_vec()
-            };
-            Some(PreparedCredential {
-                credential_id: c.credential_id.clone(),
-                rp_id,
-                rp_name,
-                user_id,
-                user_name,
-                user_display_name,
-            })
-        })
+fn sanitize_label(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LABEL_CHARS)
         .collect()
+}
+
+/// Filters, normalizes, and deduplicates credentials before touching Windows' cache so a single
+/// malformed or legacy entry cannot fail the batch after `remove_all_credentials` or shadow a
+/// valid duplicate in another vault.
+fn prepare_credentials(creds: &[CredentialInfo]) -> Vec<PreparedCredential> {
+    let mut seen = std::collections::HashSet::with_capacity(creds.len());
+    let mut out = Vec::with_capacity(creds.len());
+    for c in creds {
+        if c.credential_id.is_empty() || c.credential_id.len() > MAX_CREDENTIAL_ID_LEN {
+            continue;
+        }
+        if c.rp_id.contains('\0')
+            || c.rp_name.contains('\0')
+            || c.user_name.contains('\0')
+            || c.user_display_name.contains('\0')
+        {
+            continue;
+        }
+        let rp_trimmed = c.rp_id.trim();
+        let rp_stripped = rp_trimmed.strip_suffix('.').unwrap_or(rp_trimmed);
+        if rp_stripped.is_empty()
+            || rp_stripped.len() > MAX_RP_ID_LEN
+            || rp_stripped.starts_with('.')
+            || rp_stripped.ends_with('.')
+            || rp_stripped
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            continue;
+        }
+        let rp_id = rp_stripped.to_ascii_lowercase();
+        if !seen.insert((rp_id.clone(), c.credential_id.clone())) {
+            continue;
+        }
+        let rp_name = match sanitize_label(&c.rp_name) {
+            s if s.is_empty() => rp_id.clone(),
+            s => s,
+        };
+        let clean_user = sanitize_label(&c.user_name);
+        let clean_display = sanitize_label(&c.user_display_name);
+        let user_name = if !clean_user.is_empty() {
+            clean_user
+        } else if !clean_display.is_empty() {
+            clean_display.clone()
+        } else {
+            rp_name.clone()
+        };
+        let user_display_name = if !clean_display.is_empty() {
+            clean_display
+        } else {
+            user_name.clone()
+        };
+        let user_id = if c.user_id.is_empty() {
+            c.credential_id[..c.credential_id.len().min(MAX_USER_ID_LEN)].to_vec()
+        } else {
+            c.user_id[..c.user_id.len().min(MAX_USER_ID_LEN)].to_vec()
+        };
+        out.push(PreparedCredential {
+            credential_id: c.credential_id.clone(),
+            rp_id,
+            rp_name,
+            user_id,
+            user_name,
+            user_display_name,
+        });
+    }
+    out
 }
 
 /// Removes the provider from Windows.
@@ -575,6 +599,20 @@ mod imp {
         }
         // SAFETY: `details` and the buffers it points into outlive the call.
         let hr = unsafe { (api.add_credentials)(&id, count, details.as_ptr()) };
+        if hr < 0 && details.len() > 1 {
+            // If a single Windows-rejected entry failed the batch, retry one by one so the
+            // remaining passkeys stay registered.
+            let mut added_any = false;
+            for entry in &details {
+                // SAFETY: `entry` and the buffers it points into outlive the call.
+                if unsafe { (api.add_credentials)(&id, 1, entry) } >= 0 {
+                    added_any = true;
+                }
+            }
+            if added_any {
+                return Ok(());
+            }
+        }
         check("Listing passkeys for autofill", hr)
     }
 
@@ -658,8 +696,43 @@ mod tests {
                 user_name: "alice".into(),
                 user_display_name: String::new(),
             },
+            // Invalid entry with NUL in user_name must NOT shadow a valid duplicate after it.
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "dup.example".into(),
+                rp_name: "Dup".into(),
+                user_id: vec![1],
+                user_name: "bad\0user".into(),
+                user_display_name: String::new(),
+            },
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "DUP.EXAMPLE".into(),
+                rp_name: "Dup".into(),
+                user_id: vec![1],
+                user_name: "good".into(),
+                user_display_name: String::new(),
+            },
+            // Duplicate of the valid entry above is deduplicated.
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "dup.example.".into(),
+                rp_name: "Dup2".into(),
+                user_id: vec![1],
+                user_name: "good2".into(),
+                user_display_name: String::new(),
+            },
+            // Invalid RP ID (whitespace or >253 chars) is dropped.
+            CredentialInfo {
+                credential_id: vec![0x88; 16],
+                rp_id: "bad host.example".into(),
+                rp_name: String::new(),
+                user_id: vec![1],
+                user_name: "u".into(),
+                user_display_name: String::new(),
+            },
         ]);
-        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared.len(), 3);
         assert_eq!(prepared[0].rp_id, "www.npmjs.com");
         assert_eq!(prepared[0].rp_name, "www.npmjs.com");
         assert_eq!(prepared[0].user_name, "www.npmjs.com");
@@ -669,5 +742,8 @@ mod tests {
         assert_eq!(prepared[1].rp_id, "example.com");
         assert_eq!(prepared[1].user_id.len(), MAX_USER_ID_LEN);
         assert_eq!(prepared[1].user_display_name, "alice");
+
+        assert_eq!(prepared[2].rp_id, "dup.example");
+        assert_eq!(prepared[2].user_name, "good");
     }
 }

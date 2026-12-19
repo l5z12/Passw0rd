@@ -88,25 +88,41 @@ fn parse_credential_id(id: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Normalizes a relying-party ID for comparison and registration: trimmed, without a trailing
-/// DNS root dot, lowercased.
+/// Whether an incoming relying-party ID is syntactically valid (non-empty, DNS length bound,
+/// no leading/trailing dot, no whitespace or control characters).
+#[must_use]
+pub fn is_valid_rp_id(rp_id: &str) -> bool {
+    !rp_id.is_empty()
+        && rp_id.len() <= 253
+        && !rp_id.starts_with('.')
+        && !rp_id.ends_with('.')
+        && !rp_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+/// Normalizes a stored relying-party ID for comparison and Windows registration: trimmed,
+/// without a trailing DNS root dot, lowercased. Returns empty if not a valid RP ID.
 #[must_use]
 pub fn normalize_rp_id(rp_id: &str) -> String {
     let trimmed = rp_id.trim();
-    trimmed
-        .strip_suffix('.')
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+    let norm = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if !is_valid_rp_id(norm) {
+        return String::new();
+    }
+    norm.to_ascii_lowercase()
 }
 
-/// Normalized relying-party comparison: trimmed, case-insensitive, ignoring a trailing root dot.
+/// Compares a stored passkey's RP ID against a requested RP ID: tolerates a trailing dot or
+/// surrounding whitespace on the stored (imported) entry, while requiring `requested` itself to
+/// be a clean, valid RP ID so `rpIdHash = SHA-256(requested)` cannot be widened across origins.
 #[must_use]
 pub fn rp_id_matches(stored: &str, requested: &str) -> bool {
-    let a = stored.trim();
-    let a = a.strip_suffix('.').unwrap_or(a);
-    let b = requested.trim();
-    let b = b.strip_suffix('.').unwrap_or(b);
-    !a.is_empty() && a.eq_ignore_ascii_case(b)
+    if !is_valid_rp_id(requested) {
+        return false;
+    }
+    let s = normalize_rp_id(stored);
+    !s.is_empty() && s.eq_ignore_ascii_case(requested)
 }
 
 /// The relying party's user ID of a stored passkey.
@@ -118,15 +134,18 @@ pub fn user_handle(c: &Fido2Credential) -> Vec<u8> {
 }
 
 /// Whether `c` can answer a sign-in to `rp_id`: with `allow` (`Some(ids)` named by the relying
-/// party) it must match one of them; with `None`, it must be discoverable.
+/// party) it must match one of them; with `None`, it must be discoverable and have a valid ID.
 #[must_use]
 pub fn usable_for(c: &Fido2Credential, rp_id: &str, allow: Option<&[Vec<u8>]>) -> bool {
     if !rp_id_matches(&c.rp_id, rp_id) {
         return false;
     }
+    let Some(id) = credential_id(c) else {
+        return false;
+    };
     match allow {
         None => c.discoverable,
-        Some(ids) => credential_id(c).is_some_and(|id| ids.contains(&id)),
+        Some(ids) => ids.contains(&id),
     }
 }
 
@@ -183,8 +202,8 @@ fn auth_data(
 
 /// Makes a passkey for `new`. `now_ms` becomes its creation date.
 pub fn register(new: &NewPasskey<'_>, user_verified: bool, now_ms: i64) -> Result<Registration> {
-    if new.rp_id.is_empty() {
-        return Err(Error::Malformed("missing relying party ID"));
+    if !is_valid_rp_id(new.rp_id) {
+        return Err(Error::Malformed("invalid relying party ID"));
     }
     if new.user_id.is_empty() || new.user_id.len() > 64 {
         return Err(Error::Malformed("the user ID must be 1 to 64 bytes"));
@@ -230,7 +249,8 @@ pub fn sign(
     if !rp_id_matches(&c.rp_id, rp_id) {
         return Err(Error::BadPasskey("it belongs to another site"));
     }
-    if !c.key_type.is_empty() && !c.key_type.eq_ignore_ascii_case("public-key") {
+    let key_type = c.key_type.trim();
+    if !key_type.is_empty() && !key_type.eq_ignore_ascii_case("public-key") {
         return Err(Error::Unsupported("unsupported passkey key type"));
     }
     let credential_id = credential_id(c).ok_or(Error::BadPasskey("invalid credential ID"))?;
@@ -244,7 +264,7 @@ pub fn sign(
     let alg = c.key_algorithm.trim().to_ascii_uppercase();
     let curve = c.key_curve.trim().to_ascii_uppercase();
     let signature = match (alg.as_str(), curve.as_str()) {
-        ("ECDSA" | "", "P-256" | "SECP256R1" | "PRIME256V1" | "") | ("ES256", _) => {
+        ("ECDSA" | "", "P-256" | "SECP256R1" | "PRIME256V1") | ("ES256", _) => {
             ecdsa::sign_p256(&pkcs8, &signed)
         }
         ("ECDSA" | "", "P-384" | "SECP384R1") | ("ES384", _) => ecdsa::sign_p384(&pkcs8, &signed),
@@ -360,8 +380,15 @@ mod tests {
         c.credential_id = "D548826E79B4DB40A3D811116F7E8349".into();
         assert_eq!(credential_id(&c).unwrap()[..4], [0xd5, 0x48, 0x82, 0x6e]);
         assert!(rp_id_matches(" www.npmjs.com. ", "WWW.NPMJS.COM"));
+        // Incoming requested RP ID must be strict: never match trailing dot or whitespace.
+        assert!(!rp_id_matches("www.npmjs.com", "www.npmjs.com."));
+        assert!(!rp_id_matches("www.npmjs.com", " www.npmjs.com "));
         assert!(!rp_id_matches("www.npmjs.com..", "www.npmjs.com"));
         assert!(!rp_id_matches("", "example.com"));
+        assert!(!is_valid_rp_id("."));
+        assert!(!is_valid_rp_id("example.com."));
+        assert!(!is_valid_rp_id(" example.com"));
+        assert!(is_valid_rp_id("www.npmjs.com"));
         for bad in [
             "",
             "b64.",

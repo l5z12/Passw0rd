@@ -147,7 +147,7 @@ pub(crate) fn start(
         }
         Decoded::SignIn(r) => (&r.rp_id, &r.client_data_hash),
     };
-    if rp_id.is_empty() || hash.len() != 32 {
+    if !passkey::is_valid_rp_id(rp_id) || hash.len() != 32 {
         return Err(invalid("incomplete passkey request"));
     }
     v.passkeys
@@ -226,7 +226,11 @@ fn each_unlocked(
 
 /// What a request asks for and the unlocked vaults' choices for it.
 pub(crate) fn describe(v: &Vaults, id: &str) -> Result<PasskeyRequest, Failure> {
-    let p = v.passkeys.get(id).ok_or_else(gone)?;
+    let p = v
+        .passkeys
+        .get(id)
+        .filter(|p| p.started.elapsed() < REQUEST_LIFETIME)
+        .ok_or_else(gone)?;
     let mut out = PasskeyRequest {
         request_id: id.to_owned(),
         rp_id: p.rp_id().to_owned(),
@@ -312,7 +316,11 @@ pub(crate) fn choices(state: &State, id: &str) -> Result<R, Failure> {
 pub(crate) fn verify_user(state: &State, id: &str, hwnd: u64) -> Result<R, Failure> {
     let (transaction, user, hint) = {
         let v = state.vaults();
-        let p = v.passkeys.get(id).ok_or_else(gone)?;
+        let p = v
+            .passkeys
+            .get(id)
+            .filter(|p| p.started.elapsed() < REQUEST_LIFETIME)
+            .ok_or_else(gone)?;
         let user = match &p.request {
             Decoded::Create(r) => r.user_name.clone(),
             Decoded::SignIn(_) => String::new(),
@@ -367,7 +375,11 @@ fn load_item(state: &State, vault_id: &str, item_id: &str) -> Result<Item, Failu
 pub(crate) fn finish(state: &State, r: &PasskeyFinishRequest) -> Result<R, Failure> {
     let (request, verified) = {
         let v = state.vaults();
-        let p = v.passkeys.get(&r.request_id).ok_or_else(gone)?;
+        let p = v
+            .passkeys
+            .get(&r.request_id)
+            .filter(|p| p.started.elapsed() < REQUEST_LIFETIME)
+            .ok_or_else(gone)?;
         if p.wants_verification() && !p.verified {
             return Err(fail(
                 ErrorCode::PermissionDenied,
@@ -593,9 +605,9 @@ fn index_entries(vault_id: &str, doc: &VaultDocument) -> Vec<PasskeyIndexEntry> 
     doc.items
         .iter()
         .filter(|i| i.archived_date == 0)
-        .filter_map(|item| login_of(item).map(|login| (item, login)))
-        .flat_map(|(item, l)| l.fido2_credentials.iter().map(move |c| (item, l, c)))
-        .filter_map(|(item, login, c)| {
+        .filter_map(login_of)
+        .flat_map(|l| l.fido2_credentials.iter().map(move |c| (l, c)))
+        .filter_map(|(login, c)| {
             let rp_id = passkey::normalize_rp_id(&c.rp_id);
             if rp_id.is_empty() {
                 return None;
@@ -609,12 +621,9 @@ fn index_entries(vault_id: &str, doc: &VaultDocument) -> Vec<PasskeyIndexEntry> 
                     .unwrap_or_default()
                     .to_owned()
             };
-            let user_name = first_non_empty(&[
-                &c.user_name,
-                &login.username,
-                &c.user_display_name,
-                &item.name,
-            ]);
+            // Never fall back to `item.name`: vault item titles are user-chosen labels that
+            // shouldn't be persisted into Windows' OS-level credential cache.
+            let user_name = first_non_empty(&[&c.user_name, &login.username, &c.user_display_name]);
             let user_display_name = first_non_empty(&[&c.user_display_name, &user_name]);
             let rp_name = first_non_empty(&[&c.rp_name, &rp_id]);
             Some(PasskeyIndexEntry {
@@ -630,35 +639,46 @@ fn index_entries(vault_id: &str, doc: &VaultDocument) -> Vec<PasskeyIndexEntry> 
         .collect()
 }
 
-/// Deduplicates entries by normalized `(rp_id, credential_id)` so duplicate copies of the same
-/// passkey across vaults are only registered once with Windows.
-fn dedupe_credentials(entries: Vec<PasskeyIndexEntry>) -> Vec<plugin::CredentialInfo> {
-    let mut seen = HashSet::with_capacity(entries.len());
-    let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
-        let rp_id = passkey::normalize_rp_id(&e.rp_id);
-        if rp_id.is_empty() || e.credential_id.is_empty() {
-            continue;
-        }
-        if !seen.insert((rp_id.clone(), e.credential_id.clone())) {
-            continue;
-        }
-        out.push(plugin::CredentialInfo {
-            credential_id: e.credential_id,
-            rp_id,
-            rp_name: e.rp_name,
-            user_id: e.user_id,
-            user_name: e.user_name,
-            user_display_name: e.user_display_name,
-        });
-    }
-    out
+/// Converts index entries to Windows plugin credential metadata; filtering and deduplication
+/// happen in `plugin::set_credentials` so an invalid entry in one vault cannot shadow a valid
+/// copy in another.
+fn to_plugin_credentials(entries: Vec<PasskeyIndexEntry>) -> Vec<plugin::CredentialInfo> {
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let rp_id = passkey::normalize_rp_id(&e.rp_id);
+            if rp_id.is_empty() || e.credential_id.is_empty() {
+                return None;
+            }
+            Some(plugin::CredentialInfo {
+                credential_id: e.credential_id,
+                rp_id,
+                rp_name: e.rp_name,
+                user_id: e.user_id,
+                user_name: e.user_name,
+                user_display_name: e.user_display_name,
+            })
+        })
+        .collect()
 }
 
-/// Writes `data` next to `path`, then moves it over `path` (never a half-written file).
+/// Maximum size of the DPAPI-sealed passkey index read from disk.
+const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Writes `data` to a fresh, non-existing temp file next to `path`, then renames it over `path`
+/// (never a half-written file, never follows a pre-planted temp symlink).
 fn write_replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)
+    use std::io::Write;
+
+    let nonce = passw0rd_crypto::uuid_v4().map_err(std::io::Error::other)?;
+    let tmp = path.with_extension(format!("{nonce}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    written
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -666,8 +686,10 @@ fn write_replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn load_index(path: &Path) -> PasskeyIndex {
-    std::fs::read(path)
+    std::fs::metadata(path)
         .ok()
+        .filter(|m| m.is_file() && m.len() <= MAX_INDEX_BYTES)
+        .and_then(|_| std::fs::read(path).ok())
         .and_then(|sealed| crate::vaults::Dpapi.unprotect(&sealed).ok())
         .and_then(|plain| PasskeyIndex::decode(plain.as_slice()).ok())
         .unwrap_or_default()
@@ -695,18 +717,22 @@ fn publish(state: &State, force: bool) -> Result<(), Failure> {
 /// when vaults open or lock; Windows may have dropped its copy meanwhile).
 /// Caller must hold `PUBLISH_LOCK`.
 fn publish_locked(state: &State, enabled: bool, force: bool) -> Result<(), Failure> {
+    let failed = |e: plugin::PluginError| fail(ErrorCode::Internal, e.to_string());
+    if !enabled {
+        let v = state.vaults();
+        let _ = std::fs::remove_file(&v.passkey_index_path);
+        drop(v);
+        *lock(&PUBLISHED) = None;
+        if !provider_status().registered {
+            return Ok(());
+        }
+        return plugin::set_credentials(PLUGIN_CLSID, &[]).map_err(failed);
+    }
     if !provider_status().registered {
         *lock(&PUBLISHED) = None;
         return Ok(());
     }
-    let failed = |e: plugin::PluginError| fail(ErrorCode::Internal, e.to_string());
     let v = state.vaults();
-    if !enabled {
-        let _ = std::fs::remove_file(&v.passkey_index_path);
-        drop(v);
-        *lock(&PUBLISHED) = None;
-        return plugin::set_credentials(PLUGIN_CLSID, &[]).map_err(failed);
-    }
     let mut index = load_index(&v.passkey_index_path);
     let open: HashSet<String> = v.ids().into_iter().collect();
     let mut fresh = Vec::new();
@@ -727,7 +753,7 @@ fn publish_locked(state: &State, enabled: bool, force: bool) -> Result<(), Failu
         let _ = write_replace(&v.passkey_index_path, &sealed);
     }
     drop(v);
-    let list = dedupe_credentials(index.entries);
+    let list = to_plugin_credentials(index.entries);
     plugin::set_credentials(PLUGIN_CLSID, &list).map_err(failed)?;
     *lock(&PUBLISHED) = Some(encoded);
     Ok(())
@@ -836,8 +862,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = State::for_tests(&dir);
         let params = Argon2Params::new(Argon2Params::MIN_MEMORY_KIB, 2, 1).unwrap();
+        let pw = passw0rd_crypto::uuid_v4().unwrap();
         let (vault, _) =
-            LocalVault::create(&dir.join("t.pw0vault"), "Test", b"pw", params, None).unwrap();
+            LocalVault::create(&dir.join("t.pw0vault"), "Test", pw.as_bytes(), params, None)
+                .unwrap();
         let vault_id = state
             .vaults()
             .insert(crate::local::LocalFile::Pw0(vault))
@@ -1142,12 +1170,31 @@ mod tests {
         assert_eq!(entries[0].user_name, "npmjs@example.com");
         assert_eq!(entries[0].user_display_name, "npmjs@example.com");
 
-        // Same credential in a second vault (with different RP casing) deduplicates to one.
-        let mut dup = entries[0].clone();
-        dup.vault_id = "v2".into();
-        dup.rp_id = "WWW.NPMJS.COM".into();
-        let deduped = dedupe_credentials(vec![entries[0].clone(), dup]);
-        assert_eq!(deduped.len(), 1);
+        // Vault item titles are never leaked as user_name when username/display are empty.
+        let secret_title_doc = VaultDocument {
+            items: vec![Item {
+                id: "t".into(),
+                name: "Top Secret Internal Host".into(),
+                data: Some(Data::Login(Login {
+                    fido2_credentials: vec![make_cred(
+                        "a9f182ca-e9aa-4c06-bbf4-c1ffb656e6fa",
+                        "www.npmjs.com",
+                        false,
+                        "",
+                    )],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let secret_entries = index_entries("v1", &secret_title_doc);
+        assert_eq!(secret_entries.len(), 1);
+        assert_eq!(secret_entries[0].user_name, "");
+
+        let converted = to_plugin_credentials(entries);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].rp_id, "www.npmjs.com");
     }
 
     #[test]
@@ -1163,8 +1210,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = State::for_tests(&dir);
         let params = Argon2Params::new(Argon2Params::MIN_MEMORY_KIB, 2, 1).unwrap();
+        let pw = passw0rd_crypto::uuid_v4().unwrap();
         let (vault, _) =
-            LocalVault::create(&dir.join("t.pw0vault"), "Test", b"pw", params, None).unwrap();
+            LocalVault::create(&dir.join("t.pw0vault"), "Test", pw.as_bytes(), params, None)
+                .unwrap();
         let vault_id = state
             .vaults()
             .insert(crate::local::LocalFile::Pw0(vault))
