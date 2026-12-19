@@ -44,6 +44,8 @@ message PasskeyFinishRequest {
   string vault_id = 2;
   // Sign in: the item holding the passkey. Create: the login to add it to (empty: a new login).
   string item_id = 3;
+  // Sign in: the chosen credential's ID when an item holds more than one passkey (empty: first match).
+  string credential_id = 4;
 }
 
 message PasskeyCancelRequest {
@@ -80,6 +82,8 @@ message PasskeyChoice {
   string user_name = 5;
   // Create: this login has a passkey already; the new one replaces it.
   bool has_passkey = 6;
+  // Sign in: the passkey's stored credential ID (disambiguates multiple passkeys on one login).
+  string credential_id = 7;
 }
 
 // The answer for Windows (CTAP2 response bytes).
@@ -95,6 +99,8 @@ message PasskeyProviderRegisterRequest {
   // SVG logos, base64-encoded.
   string light_logo = 2;
   string dark_logo = 3;
+  // When true (with register=true), updates an existing registration without registering anew.
+  bool update_only = 4;
 }
 
 message PasskeyProviderStatus {

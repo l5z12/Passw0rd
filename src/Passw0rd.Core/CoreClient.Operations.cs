@@ -731,9 +731,9 @@ public sealed partial class CoreClient
         => (await Run(new Request { PasskeyVerifyUser = new() { RequestId = requestId, Hwnd = (ulong)hwnd } }, Response.ResultOneofCase.PasskeyRequest, ct).ConfigureAwait(false)).PasskeyRequest;
 
     /// <summary>Answers the request: the encoded response for Windows.</summary>
-    public async Task<byte[]> PasskeyFinishAsync(string requestId, string vaultId, string itemId, CancellationToken ct = default)
+    public async Task<byte[]> PasskeyFinishAsync(string requestId, string vaultId, string itemId, string credentialId = "", CancellationToken ct = default)
     {
-        var request = new Request { PasskeyFinish = new() { RequestId = requestId, VaultId = vaultId, ItemId = itemId } };
+        var request = new Request { PasskeyFinish = new() { RequestId = requestId, VaultId = vaultId, ItemId = itemId, CredentialId = credentialId } };
         return (await Run(request, Response.ResultOneofCase.PasskeyResponse, ct).ConfigureAwait(false)).PasskeyResponse.EncodedResponse.ToByteArray();
     }
 
@@ -744,9 +744,9 @@ public sealed partial class CoreClient
         => (await Run(new Request { PasskeyProviderStatus = new() }, Response.ResultOneofCase.PasskeyProviderStatus, ct).ConfigureAwait(false)).PasskeyProviderStatus;
 
     /// <summary>Registers Passw0rd with Windows as a passkey provider, or removes it.</summary>
-    public async Task<PasskeyProviderStatus> PasskeyProviderRegisterAsync(bool register, string lightLogo, string darkLogo, CancellationToken ct = default)
+    public async Task<PasskeyProviderStatus> PasskeyProviderRegisterAsync(bool register, string lightLogo, string darkLogo, bool updateOnly = false, CancellationToken ct = default)
     {
-        var request = new Request { PasskeyProviderRegister = new() { Register = register, LightLogo = lightLogo, DarkLogo = darkLogo } };
+        var request = new Request { PasskeyProviderRegister = new() { Register = register, LightLogo = lightLogo, DarkLogo = darkLogo, UpdateOnly = updateOnly } };
         return (await Run(request, Response.ResultOneofCase.PasskeyProviderStatus, ct).ConfigureAwait(false)).PasskeyProviderStatus;
     }
 

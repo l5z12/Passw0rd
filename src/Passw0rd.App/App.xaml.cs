@@ -130,6 +130,8 @@ public partial class App : Application
             _ = StartSshAgentAsync();
         if (Settings.Current.BrowserIntegration && !PluginActivated)
             _ = StartBrowserIntegrationAsync();
+        if (!PluginActivated)
+            _ = RefreshPasskeyProviderAsync();
         Vaults.StateChanged += (_, _) => Window.ShowState();
         Window.ShowState();
         Passkeys.MarkReady();
@@ -166,6 +168,31 @@ public partial class App : Application
         catch (Passw0rd.Core.CoreException)
         {
             // Settings shows why it is not running.
+        }
+    }
+
+    /// <summary>
+    /// Refreshes an existing Windows passkey provider registration so updated capabilities
+    /// (authenticatorGetInfo) take effect after an app upgrade without registering anew.
+    /// </summary>
+    private static async Task RefreshPasskeyProviderAsync()
+    {
+        if (CoreClient.Current is not { } core)
+            return;
+        try
+        {
+            var status = await core.PasskeyProviderStatusAsync();
+            if (!status.Registered)
+                return;
+            var logo = Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "PasskeyLogo.svg")));
+            if (CoreClient.Current is not { } liveCore)
+                return;
+            await liveCore.PasskeyProviderRegisterAsync(true, logo, logo, updateOnly: true);
+            UpdatePasskeyAutofill();
+        }
+        catch (Exception ex) when (ex is CoreException or IOException or UnauthorizedAccessException or ObjectDisposedException or InvalidOperationException)
+        {
+            // Best effort (e.g. unpackaged dev builds or app shutting down during startup).
         }
     }
 

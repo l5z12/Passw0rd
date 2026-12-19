@@ -72,13 +72,118 @@ pub fn state(clsid: u128) -> Result<Option<State>, PluginError> {
 /// Registers the provider (or updates its details when it is registered already). The user
 /// still has to turn it on in Windows' settings.
 pub fn register(details: &Details<'_>) -> Result<(), PluginError> {
+    validate_details(details)?;
+    imp::register(details)
+}
+
+/// Updates an existing provider registration without registering a new one. Returns `true` if
+/// the provider was registered and updated, `false` if it is not registered.
+pub fn update_if_registered(details: &Details<'_>) -> Result<bool, PluginError> {
+    validate_details(details)?;
+    imp::update_if_registered(details)
+}
+
+fn validate_details(details: &Details<'_>) -> Result<(), PluginError> {
     if details.name.is_empty() || details.rp_id.is_empty() || details.authenticator_info.is_empty()
     {
         return Err(PluginError::Invalid(
             "missing name, RP ID or authenticator info",
         ));
     }
-    imp::register(details)
+    Ok(())
+}
+
+/// WebAuthn's maximum credential ID, user handle, RP ID, and label lengths (`webauthnplugin.h`).
+const MAX_CREDENTIAL_ID_LEN: usize = 1023;
+const MAX_USER_ID_LEN: usize = 64;
+const MAX_RP_ID_LEN: usize = 253;
+const MAX_LABEL_CHARS: usize = 256;
+
+/// A validated, normalized credential ready for `WebAuthNPluginAuthenticatorAddCredentials`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedCredential {
+    credential_id: Vec<u8>,
+    rp_id: String,
+    rp_name: String,
+    user_id: Vec<u8>,
+    user_name: String,
+    user_display_name: String,
+}
+
+fn sanitize_label(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LABEL_CHARS)
+        .collect()
+}
+
+/// Filters, normalizes, and deduplicates credentials before touching Windows' cache so a single
+/// malformed or legacy entry cannot fail the batch after `remove_all_credentials` or shadow a
+/// valid duplicate in another vault.
+fn prepare_credentials(creds: &[CredentialInfo]) -> Vec<PreparedCredential> {
+    let mut seen = std::collections::HashSet::with_capacity(creds.len());
+    let mut out = Vec::with_capacity(creds.len());
+    for c in creds {
+        if c.credential_id.is_empty() || c.credential_id.len() > MAX_CREDENTIAL_ID_LEN {
+            continue;
+        }
+        if c.rp_id.contains('\0')
+            || c.rp_name.contains('\0')
+            || c.user_name.contains('\0')
+            || c.user_display_name.contains('\0')
+        {
+            continue;
+        }
+        let rp_trimmed = c.rp_id.trim();
+        let rp_stripped = rp_trimmed.strip_suffix('.').unwrap_or(rp_trimmed);
+        if rp_stripped.is_empty()
+            || rp_stripped.len() > MAX_RP_ID_LEN
+            || rp_stripped.starts_with('.')
+            || rp_stripped.ends_with('.')
+            || rp_stripped
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            continue;
+        }
+        let rp_id = rp_stripped.to_ascii_lowercase();
+        if !seen.insert((rp_id.clone(), c.credential_id.clone())) {
+            continue;
+        }
+        let rp_name = match sanitize_label(&c.rp_name) {
+            s if s.is_empty() => rp_id.clone(),
+            s => s,
+        };
+        let clean_user = sanitize_label(&c.user_name);
+        let clean_display = sanitize_label(&c.user_display_name);
+        let user_name = if !clean_user.is_empty() {
+            clean_user
+        } else if !clean_display.is_empty() {
+            clean_display.clone()
+        } else {
+            rp_name.clone()
+        };
+        let user_display_name = if !clean_display.is_empty() {
+            clean_display
+        } else {
+            user_name.clone()
+        };
+        let user_id = if c.user_id.is_empty() {
+            c.credential_id[..c.credential_id.len().min(MAX_USER_ID_LEN)].to_vec()
+        } else {
+            c.user_id[..c.user_id.len().min(MAX_USER_ID_LEN)].to_vec()
+        };
+        out.push(PreparedCredential {
+            credential_id: c.credential_id.clone(),
+            rp_id,
+            rp_name,
+            user_id,
+            user_name,
+            user_display_name,
+        });
+    }
+    out
 }
 
 /// Removes the provider from Windows.
@@ -118,6 +223,9 @@ mod imp {
         Err(PluginError::Unavailable)
     }
     pub(super) fn register(_: &Details<'_>) -> Result<(), PluginError> {
+        Err(PluginError::Unavailable)
+    }
+    pub(super) fn update_if_registered(_: &Details<'_>) -> Result<bool, PluginError> {
         Err(PluginError::Unavailable)
     }
     pub(super) fn unregister(_: u128) -> Result<(), PluginError> {
@@ -384,6 +492,35 @@ mod imp {
         check("Registering the passkey provider", hr)
     }
 
+    pub(super) fn update_if_registered(d: &Details<'_>) -> Result<bool, PluginError> {
+        let api = api()?;
+        if state(d.clsid)?.is_none() {
+            return Ok(false);
+        }
+        let id = guid(d.clsid);
+        let name = wide(d.name)?;
+        let light = wide_opt(d.light_logo)?;
+        let dark = wide_opt(d.dark_logo)?;
+        let details = UPDATE_AUTHENTICATOR_DETAILS {
+            pwszAuthenticatorName: name.as_ptr(),
+            rclsid: &id,
+            rclsidNew: &id,
+            pwszLightThemeLogoSvg: ptr_of(light.as_ref()),
+            pwszDarkThemeLogoSvg: ptr_of(dark.as_ref()),
+            cbAuthenticatorInfo: len32(d.authenticator_info.len())?,
+            pbAuthenticatorInfo: d.authenticator_info.as_ptr(),
+            cSupportedRpIds: 0,
+            ppwszSupportedRpIds: ptr::null(),
+        };
+        // SAFETY: every pointer in `details` outlives the call.
+        let hr = unsafe { (api.update)(&details) };
+        if hr == NTE_NOT_FOUND {
+            return Ok(false);
+        }
+        check("Updating the passkey provider", hr)?;
+        Ok(true)
+    }
+
     pub(super) fn unregister(clsid: u128) -> Result<(), PluginError> {
         let api = api()?;
         let id = guid(clsid);
@@ -421,34 +558,21 @@ mod imp {
     ) -> Result<(), PluginError> {
         let api = api()?;
         let id = guid(clsid);
-        // SAFETY: `id` is valid for the call.
-        let hr = unsafe { (api.remove_all_credentials)(&id) };
-        if hr != NTE_NOT_FOUND {
-            check("Clearing the autofill passkeys", hr)?;
-        }
-        if creds.is_empty() {
-            return Ok(());
-        }
-        let strings = creds
+        // Validate and encode everything before clearing Windows' cache so an encoding failure
+        // never leaves the cache wiped.
+        let prepared = super::prepare_credentials(creds);
+        let strings = prepared
             .iter()
             .map(|c| {
                 Ok([
                     wide(&c.rp_id)?,
-                    wide(if c.rp_name.is_empty() {
-                        &c.rp_id
-                    } else {
-                        &c.rp_name
-                    })?,
+                    wide(&c.rp_name)?,
                     wide(&c.user_name)?,
-                    wide(if c.user_display_name.is_empty() {
-                        &c.user_name
-                    } else {
-                        &c.user_display_name
-                    })?,
+                    wide(&c.user_display_name)?,
                 ])
             })
             .collect::<Result<Vec<_>, PluginError>>()?;
-        let details = creds
+        let details = prepared
             .iter()
             .zip(&strings)
             .map(|(c, [rp_id, rp_name, user, display])| {
@@ -464,8 +588,31 @@ mod imp {
                 })
             })
             .collect::<Result<Vec<_>, PluginError>>()?;
+        let count = len32(details.len())?;
+        // SAFETY: `id` is valid for the call.
+        let hr = unsafe { (api.remove_all_credentials)(&id) };
+        if hr != NTE_NOT_FOUND {
+            check("Clearing the autofill passkeys", hr)?;
+        }
+        if details.is_empty() {
+            return Ok(());
+        }
         // SAFETY: `details` and the buffers it points into outlive the call.
-        let hr = unsafe { (api.add_credentials)(&id, len32(details.len())?, details.as_ptr()) };
+        let hr = unsafe { (api.add_credentials)(&id, count, details.as_ptr()) };
+        if hr < 0 && details.len() > 1 {
+            // If a single Windows-rejected entry failed the batch, retry one by one so the
+            // remaining passkeys stay registered.
+            let mut added_any = false;
+            for entry in &details {
+                // SAFETY: `entry` and the buffers it points into outlive the call.
+                if unsafe { (api.add_credentials)(&id, 1, entry) } >= 0 {
+                    added_any = true;
+                }
+            }
+            if added_any {
+                return Ok(());
+            }
+        }
         check("Listing passkeys for autofill", hr)
     }
 
@@ -494,5 +641,109 @@ mod imp {
             return Err(PluginError::Cancelled);
         }
         check("Windows Hello", hr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_credentials_filters_bad_and_normalizes() {
+        let long_user = vec![0xab; 100];
+        let prepared = prepare_credentials(&[
+            // Embedded NUL is skipped so it cannot fail the whole batch.
+            CredentialInfo {
+                credential_id: vec![1, 2, 3],
+                rp_id: "bad\0.example".into(),
+                rp_name: String::new(),
+                user_id: vec![1],
+                user_name: "u".into(),
+                user_display_name: String::new(),
+            },
+            // Empty credential ID and oversized credential ID are skipped.
+            CredentialInfo {
+                credential_id: Vec::new(),
+                rp_id: "empty.example".into(),
+                rp_name: String::new(),
+                user_id: vec![1],
+                user_name: "u".into(),
+                user_display_name: String::new(),
+            },
+            CredentialInfo {
+                credential_id: vec![9; MAX_CREDENTIAL_ID_LEN + 1],
+                rp_id: "huge.example".into(),
+                rp_name: String::new(),
+                user_id: vec![1],
+                user_name: "u".into(),
+                user_display_name: String::new(),
+            },
+            // Empty user_id falls back to credential_id; empty names fall back to rp_id.
+            CredentialInfo {
+                credential_id: vec![0x10, 0x20, 0x30],
+                rp_id: " WWW.NPMJS.COM. ".into(),
+                rp_name: "   ".into(),
+                user_id: Vec::new(),
+                user_name: "   ".into(),
+                user_display_name: String::new(),
+            },
+            // Overlong user_id is clamped to 64 bytes.
+            CredentialInfo {
+                credential_id: vec![0x42; 16],
+                rp_id: "example.com".into(),
+                rp_name: "Example".into(),
+                user_id: long_user,
+                user_name: "alice".into(),
+                user_display_name: String::new(),
+            },
+            // Invalid entry with NUL in user_name must NOT shadow a valid duplicate after it.
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "dup.example".into(),
+                rp_name: "Dup".into(),
+                user_id: vec![1],
+                user_name: "bad\0user".into(),
+                user_display_name: String::new(),
+            },
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "DUP.EXAMPLE".into(),
+                rp_name: "Dup".into(),
+                user_id: vec![1],
+                user_name: "good".into(),
+                user_display_name: String::new(),
+            },
+            // Duplicate of the valid entry above is deduplicated.
+            CredentialInfo {
+                credential_id: vec![0x77; 16],
+                rp_id: "dup.example.".into(),
+                rp_name: "Dup2".into(),
+                user_id: vec![1],
+                user_name: "good2".into(),
+                user_display_name: String::new(),
+            },
+            // Invalid RP ID (whitespace or >253 chars) is dropped.
+            CredentialInfo {
+                credential_id: vec![0x88; 16],
+                rp_id: "bad host.example".into(),
+                rp_name: String::new(),
+                user_id: vec![1],
+                user_name: "u".into(),
+                user_display_name: String::new(),
+            },
+        ]);
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(prepared[0].rp_id, "www.npmjs.com");
+        assert_eq!(prepared[0].rp_name, "www.npmjs.com");
+        assert_eq!(prepared[0].user_name, "www.npmjs.com");
+        assert_eq!(prepared[0].user_display_name, "www.npmjs.com");
+        assert_eq!(prepared[0].user_id, vec![0x10, 0x20, 0x30]);
+
+        assert_eq!(prepared[1].rp_id, "example.com");
+        assert_eq!(prepared[1].user_id.len(), MAX_USER_ID_LEN);
+        assert_eq!(prepared[1].user_display_name, "alice");
+
+        assert_eq!(prepared[2].rp_id, "dup.example");
+        assert_eq!(prepared[2].user_name, "good");
     }
 }

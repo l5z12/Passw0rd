@@ -639,18 +639,18 @@ public sealed partial class PasskeyWindow : Window
 
     private void OnChoiceDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => OnConfirm(sender, new RoutedEventArgs());
 
-    /// <summary>The vault and item the user chose, or null.</summary>
-    private (string VaultId, string ItemId)? Choice()
+    /// <summary>The vault, item, and (for sign-in) passkey credential ID the user chose, or null.</summary>
+    private (string VaultId, string ItemId, string CredentialId)? Choice()
     {
         if (_session.IsCreate)
         {
             if (SelectedTarget is not { } target)
                 return null;
             var index = TargetList.SelectedIndex;
-            return index <= 0 || index > _targetLogins.Count ? (target.Id, "") : (target.Id, _targetLogins[index - 1].ItemId);
+            return index <= 0 || index > _targetLogins.Count ? (target.Id, "", "") : (target.Id, _targetLogins[index - 1].ItemId, "");
         }
         var i = SignInList.SelectedIndex;
-        return i >= 0 && i < _signInChoices.Count ? (_signInChoices[i].VaultId, _signInChoices[i].ItemId) : null;
+        return i >= 0 && i < _signInChoices.Count ? (_signInChoices[i].VaultId, _signInChoices[i].ItemId, _signInChoices[i].CredentialId) : null;
     }
 
     private async void OnConfirm(object sender, RoutedEventArgs e)
@@ -663,7 +663,7 @@ public sealed partial class PasskeyWindow : Window
             var r = _session.Request;
             if (r.UserVerification && !r.UserVerified)
                 _session.Request = r = await App.Core.PasskeyVerifyUserAsync(r.RequestId, Hwnd);
-            var response = await App.Core.PasskeyFinishAsync(r.RequestId, choice.VaultId, choice.ItemId);
+            var response = await App.Core.PasskeyFinishAsync(r.RequestId, choice.VaultId, choice.ItemId, choice.CredentialId);
             if (_session.IsCreate)
                 App.Vaults.NotifyContentChanged(choice.VaultId);
             _session.Complete(response);

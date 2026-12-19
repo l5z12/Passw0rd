@@ -1,10 +1,11 @@
-//! Signatures for passkeys (ES256: ECDSA on P-256 with SHA-256), and checking the signatures
+//! Signatures for passkeys (ES256/ES384/ES512, EdDSA, RS256), and checking the signatures
 //! Windows puts on the requests it sends to a passkey provider (RSA-PSS or ECDSA over SHA-256).
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    self, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair, RsaPublicKeyComponents,
-    UnparsedPublicKey,
+    self, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING,
+    ECDSA_P521_SHA512_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256,
+    RsaKeyPair, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 use zeroize::Zeroizing;
 
@@ -42,6 +43,43 @@ pub fn sign_p256(pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>> {
         .sign(&SystemRandom::new(), message)
         .map_err(|_| CryptoError::Rng)?;
     Ok(signature.as_ref().to_vec())
+}
+
+/// Signs `message` with a P-384 private key (PKCS#8) using SHA-384; the signature is ASN.1 DER
+/// (ES384).
+pub fn sign_p384(pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8)
+        .map_err(|_| CryptoError::InvalidKey)?;
+    let signature = key
+        .sign(&SystemRandom::new(), message)
+        .map_err(|_| CryptoError::Rng)?;
+    Ok(signature.as_ref().to_vec())
+}
+
+/// Signs `message` with a P-521 private key (PKCS#8) using SHA-512; the signature is ASN.1 DER
+/// (ES512).
+pub fn sign_p521(pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, pkcs8)
+        .map_err(|_| CryptoError::InvalidKey)?;
+    let signature = key
+        .sign(&SystemRandom::new(), message)
+        .map_err(|_| CryptoError::Rng)?;
+    Ok(signature.as_ref().to_vec())
+}
+
+/// Signs `message` with an Ed25519 private key (PKCS#8); returns the 64-byte signature (EdDSA).
+pub fn sign_ed25519(pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_| CryptoError::InvalidKey)?;
+    Ok(key.sign(message).as_ref().to_vec())
+}
+
+/// Signs `message` with an RSA private key (PKCS#8) using PKCS#1 v1.5 SHA-256 (RS256).
+pub fn sign_rs256(pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    let key = RsaKeyPair::from_pkcs8(pkcs8).map_err(|_| CryptoError::InvalidKey)?;
+    let mut sig = vec![0u8; key.public_modulus_len()];
+    key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), message, &mut sig)
+        .map_err(|_| CryptoError::Rng)?;
+    Ok(sig)
 }
 
 /// A public key that signs with SHA-256.
@@ -135,6 +173,49 @@ mod tests {
             .verify(b"authenticator data", &sig)
             .unwrap();
         assert!(sign_p256(b"not a key", b"x").is_err());
+    }
+
+    #[test]
+    fn extra_passkey_algorithms_sign_and_verify() {
+        let rng = SystemRandom::new();
+        // ES384 (P-384)
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, doc.as_ref()).unwrap();
+        let sig = sign_p384(doc.as_ref(), b"auth-384").unwrap();
+        UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_ASN1, kp.public_key().as_ref())
+            .verify(b"auth-384", &sig)
+            .unwrap();
+
+        // ES512 (P-521)
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, doc.as_ref()).unwrap();
+        let sig = sign_p521(doc.as_ref(), b"auth-521").unwrap();
+        UnparsedPublicKey::new(&signature::ECDSA_P521_SHA512_ASN1, kp.public_key().as_ref())
+            .verify(b"auth-521", &sig)
+            .unwrap();
+
+        // EdDSA (Ed25519)
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let sig = sign_ed25519(doc.as_ref(), b"auth-ed25519").unwrap();
+        assert_eq!(sig.len(), 64);
+        UnparsedPublicKey::new(&signature::ED25519, kp.public_key().as_ref())
+            .verify(b"auth-ed25519", &sig)
+            .unwrap();
+
+        // RS256 (RSA PKCS#1 v1.5 SHA-256)
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::rsa::{KeySize, PrivateDecryptingKey};
+        let rsa_key = PrivateDecryptingKey::generate(KeySize::Rsa2048).unwrap();
+        let pkcs8 = rsa_key.as_der().unwrap();
+        let kp = RsaKeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let sig = sign_rs256(pkcs8.as_ref(), b"auth-rs256").unwrap();
+        UnparsedPublicKey::new(
+            &signature::RSA_PKCS1_2048_8192_SHA256,
+            kp.public_key().as_ref(),
+        )
+        .verify(b"auth-rs256", &sig)
+        .unwrap();
     }
 
     #[test]

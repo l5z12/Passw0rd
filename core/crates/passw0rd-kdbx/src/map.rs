@@ -469,26 +469,73 @@ fn der_to_pem(der: &[u8]) -> Zeroizing<String> {
     pem
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+/// Reads one definite-length DER TLV `(tag, value, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, mut rest) = rest.split_first()?;
+    let len = if first_len < 0x80 {
+        usize::from(first_len)
+    } else {
+        let octets = usize::from(first_len & 0x7f);
+        if octets == 0 || octets > 4 || rest.len() < octets {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in &rest[..octets] {
+            n = (n << 8) | usize::from(b);
+        }
+        rest = &rest[octets..];
+        n
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
 }
 
-/// Bitwarden's algorithm / curve names for a PKCS#8 key.
+/// Extracts the `AlgorithmIdentifier` contents from a PKCS#8 `PrivateKeyInfo` DER sequence:
+/// `SEQUENCE { version INTEGER, privateKeyAlgorithm SEQUENCE { algorithm OID, parameters ANY }, ... }`.
+fn pkcs8_algorithm_id(der: &[u8]) -> Option<&[u8]> {
+    let (0x30, body, _) = der_tlv(der)? else {
+        return None;
+    };
+    let (0x02, _, rest) = der_tlv(body)? else {
+        return None;
+    };
+    let (0x30, alg_id, _) = der_tlv(rest)? else {
+        return None;
+    };
+    Some(alg_id)
+}
+
+/// Bitwarden's algorithm / curve names for a PKCS#8 key (parsed strictly from the PKCS#8
+/// `AlgorithmIdentifier` TLV, never scanning private scalar bytes).
 fn key_algorithm(der: &[u8]) -> (&'static str, &'static str) {
-    const EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-    const P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-    const ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
-    const RSA: &[u8] = &[
-        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
-    ];
-    if contains(der, EC_PUBLIC_KEY) {
-        ("ECDSA", if contains(der, P256) { "P-256" } else { "" })
-    } else if contains(der, ED25519) {
-        ("EdDSA", "Ed25519")
-    } else if contains(der, RSA) {
-        ("RSA", "")
-    } else {
-        ("ECDSA", "P-256")
+    const EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    const P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+    const P521: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
+    const ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+    const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    let Some(alg_id) = pkcs8_algorithm_id(der) else {
+        return ("", "");
+    };
+    let Some((0x06, oid, params)) = der_tlv(alg_id) else {
+        return ("", "");
+    };
+    match oid {
+        EC_PUBLIC_KEY => {
+            let curve = match der_tlv(params) {
+                Some((0x06, P256, _)) => "P-256",
+                Some((0x06, P384, _)) => "P-384",
+                Some((0x06, P521, _)) => "P-521",
+                _ => "",
+            };
+            ("ECDSA", curve)
+        }
+        ED25519 => ("EdDSA", "Ed25519"),
+        RSA => ("RSA", ""),
+        _ => ("", ""),
     }
 }
 
@@ -501,12 +548,24 @@ fn credential_id_text(raw: &[u8]) -> String {
 }
 
 fn credential_id_raw(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
     if let Some(rest) = text.strip_prefix("b64.") {
-        return b64::decode_url(rest)
-            .or_else(|| b64::decode(rest))
-            .map(|v| v.to_vec());
+        return b64::decode_lenient(rest)
+            .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty());
     }
-    let hex: Vec<u8> = text.bytes().filter(|&b| b != b'-').collect();
+    let bytes = text.as_bytes();
+    let hex: Vec<u8> = if bytes.len() == 36 && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-') {
+        bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (![8, 13, 18, 23].contains(&i)).then_some(b))
+            .collect()
+    } else if bytes.len() == 32 {
+        bytes.to_vec()
+    } else {
+        return None;
+    };
     if hex.len() == 32 && hex.iter().all(u8::is_ascii_hexdigit) {
         return Some(uuid_of(text).to_vec());
     }
@@ -522,7 +581,7 @@ fn read_passkey(
     let pem = s.take_value(KPEX_PRIVATE_KEY);
     let der = pem_to_der(&pem)?;
     let id_text = s.take_value(KPEX_CREDENTIAL_ID);
-    let raw_id = b64::decode_url(id_text.trim()).or_else(|| b64::decode(id_text.trim()))?;
+    let raw_id = b64::decode_lenient(&id_text).filter(|v| !v.is_empty())?;
     let (alg, curve) = key_algorithm(&der);
     for k in [KPEX_FLAG_BE, KPEX_FLAG_BS] {
         s.take(k);
@@ -1538,9 +1597,7 @@ fn write_passkey(
     let Some(raw_id) = credential_id_raw(&c.credential_id) else {
         return Ok(());
     };
-    let der = b64::decode_url(&c.key_value)
-        .or_else(|| b64::decode(&c.key_value))
-        .ok_or_else(|| corrupt("passkey key"))?;
+    let der = b64::decode_lenient(&c.key_value).ok_or_else(|| corrupt("passkey key"))?;
     out.push(KPEX_USERNAME, &c.user_name, false);
     out.push(KPEX_CREDENTIAL_ID, &b64::encode_url_unpadded(&raw_id), true);
     out.push(KPEX_PRIVATE_KEY, &der_to_pem(&der), true);
@@ -2296,4 +2353,56 @@ pub fn touch_master_key(doc: &mut VaultDocument, now: i64) {
         .unwrap_or_else(|| new_meta(&doc.name, doc.created));
     meta.set_child_text("MasterKeyChanged", &time::encode(now));
     doc.extensions.insert(EXT_META.into(), xml::to_store(&meta));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passkey_key_algorithm_and_credential_id_parsing() {
+        // Real PKCS#8 PrivateKeyInfo structures:
+        // SEQUENCE { INTEGER 0, SEQUENCE { OID alg, [OID curve] }, OCTET STRING privateKey }
+        let pkcs8 = |alg_tlv: &[u8], body: &[u8]| -> Vec<u8> {
+            let mut inner = vec![0x02, 0x01, 0x00]; // version = 0
+            inner.push(0x30);
+            inner.push(u8::try_from(alg_tlv.len()).unwrap());
+            inner.extend_from_slice(alg_tlv);
+            inner.push(0x04);
+            inner.push(u8::try_from(body.len()).unwrap());
+            inner.extend_from_slice(body);
+            let mut out = vec![0x30, u8::try_from(inner.len()).unwrap()];
+            out.extend_from_slice(&inner);
+            out
+        };
+        const EC: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+        const P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
+        const RSA: &[u8] = &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ];
+        const ED25519_BYTES: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
+        assert_eq!(
+            key_algorithm(&pkcs8(&[EC, P384].concat(), &[1, 2, 3])),
+            ("ECDSA", "P-384")
+        );
+        assert_eq!(
+            key_algorithm(&pkcs8(&[EC, P521].concat(), &[1, 2, 3])),
+            ("ECDSA", "P-521")
+        );
+        // Ed25519 OID bytes inside an RSA private key body must not misclassify it as Ed25519.
+        assert_eq!(key_algorithm(&pkcs8(RSA, ED25519_BYTES)), ("RSA", ""));
+        assert_eq!(key_algorithm(b"garbage"), ("", ""));
+
+        assert_eq!(credential_id_raw(" b64.+/8 "), Some(vec![0xfb, 0xff]));
+        assert_eq!(
+            credential_id_raw("1234567--9012-3456-7890-123456789012"),
+            None
+        );
+        assert_eq!(
+            credential_id_raw("------------------------------------"),
+            None
+        );
+    }
 }
