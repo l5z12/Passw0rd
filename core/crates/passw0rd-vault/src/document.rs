@@ -14,7 +14,7 @@ use passw0rd_proto::v1::item_filter::Kind;
 use passw0rd_proto::v1::{
     BankAccount, CustomFieldType, DriversLicense, FieldKind, FieldRef, Folder, Item, ItemCounts,
     ItemFilter, ItemList, ItemPermissions, ItemSummary, ItemType, Passport, PasswordHistoryEntry,
-    Tombstone, TombstoneKind, VaultDocument,
+    Tombstone, TombstoneKind, UriMatch, VaultDocument,
 };
 
 use crate::{Result, VaultError, now_ms};
@@ -225,7 +225,11 @@ pub fn summary(item: &Item) -> ItemSummary {
         has_passkey: login.is_some_and(|l| !l.fido2_credentials.is_empty()),
         reprompt: item.reprompt,
         first_uri: login
-            .and_then(|l| l.uris.first())
+            .and_then(|l| {
+                l.uris
+                    .iter()
+                    .find(|u| u.r#match() != UriMatch::Regex && !u.uri.trim().is_empty())
+            })
             .map(|u| u.uri.clone())
             .unwrap_or_default(),
         has_password: login.is_some_and(|l| !l.password.is_empty()),
@@ -1103,7 +1107,37 @@ fn keep_lost_password(winner: &mut Item, loser: &Item) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use passw0rd_proto::v1::Login;
+    use passw0rd_proto::v1::{Login, LoginUri};
+
+    #[test]
+    fn summary_first_uri_skips_regex() {
+        let login = |uris: Vec<LoginUri>| Item {
+            id: "1".into(),
+            name: "Preview".into(),
+            data: Some(Data::Login(Login {
+                uris,
+                ..Login::default()
+            })),
+            ..Item::default()
+        };
+        let mixed = login(vec![
+            LoginUri {
+                uri: r"preview\.example\.com".into(),
+                r#match: UriMatch::Regex as i32,
+            },
+            LoginUri {
+                uri: "https://preview.example.com".into(),
+                r#match: UriMatch::Host as i32,
+            },
+        ]);
+        assert_eq!(summary(&mixed).first_uri, "https://preview.example.com");
+
+        let regex_only = login(vec![LoginUri {
+            uri: "https://example.com/(login|signin)".into(),
+            r#match: UriMatch::Regex as i32,
+        }]);
+        assert_eq!(summary(&regex_only).first_uri, "");
+    }
 
     #[test]
     fn search_terms() {

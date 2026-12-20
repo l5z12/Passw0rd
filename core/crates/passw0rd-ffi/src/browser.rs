@@ -441,7 +441,7 @@ impl Shared {
         out
     }
 
-    fn summary(l: &Login, matches: Option<bool>) -> Value {
+    fn summary(l: &Login, matches: Option<bool>, default: Strategy) -> Value {
         let Some(Data::Login(login)) = &l.item.data else {
             return Value::Null;
         };
@@ -451,7 +451,7 @@ impl Shared {
             "id": l.item.id,
             "name": l.item.name,
             "username": login.username,
-            "uri": website(&login.uris),
+            "uri": website(&login.uris, default),
             "totp": !login.totp.is_empty() && !l.hidden,
             "reprompt": l.item.reprompt == Reprompt::Password as i32,
         });
@@ -490,11 +490,12 @@ impl Shared {
 
     fn op_match(&self, state: &State, request: &Value) -> Result<Value, OpError> {
         let url = Self::page_url(request)?;
+        let default = lock(&self.settings).default_match;
         let mut found: Vec<(Value, String)> = self
             .logins(state)
             .iter()
             .filter(|l| self.matches(l, &url))
-            .map(|l| (Self::summary(l, None), l.item.name.to_lowercase()))
+            .map(|l| (Self::summary(l, None, default), l.item.name.to_lowercase()))
             .collect();
         Self::by_name(&mut found);
         found.truncate(MAX_RESULTS);
@@ -514,6 +515,7 @@ impl Shared {
             return Ok(json!({ "logins": [] }));
         }
         let url = Self::page_url(request).ok();
+        let default = lock(&self.settings).default_match;
         let mut found: Vec<(Value, String)> = self
             .logins(state)
             .iter()
@@ -530,7 +532,7 @@ impl Shared {
             })
             .map(|l| {
                 let m = url.as_deref().map(|u| self.matches(l, u));
-                (Self::summary(l, m), l.item.name.to_lowercase())
+                (Self::summary(l, m, default), l.item.name.to_lowercase())
             })
             .collect();
         Self::by_name(&mut found);
@@ -930,9 +932,10 @@ impl Backend for Shared {
 }
 
 /// The login's first web address (`https://` assumed for one saved without a scheme), which the
-/// extension uses for the site's icon; empty when it has none.
-fn website(uris: &[LoginUri]) -> String {
+/// extension uses for the site's icon; empty when it has none. Regex rules are skipped.
+fn website(uris: &[LoginUri], default: Strategy) -> String {
     uris.iter()
+        .filter(|u| Strategy::of(u.r#match(), default) != Strategy::Regex)
         .filter_map(|u| {
             let uri = u.uri.trim();
             let full = if uri.contains("://") {
@@ -1242,7 +1245,8 @@ mod tests {
     #[test]
     fn website_is_the_first_web_origin() {
         use super::website;
-        use passw0rd_proto::v1::LoginUri;
+        use passw0rd_proto::v1::{LoginUri, UriMatch};
+        use passw0rd_tools::uri_match::Strategy;
         let uris = |list: &[&str]| -> Vec<LoginUri> {
             list.iter()
                 .map(|u| LoginUri {
@@ -1252,19 +1256,55 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            website(&uris(&[
-                "androidapp://com.x",
-                "https://a.example.com/login?t=secret"
-            ])),
+            website(
+                &uris(&["androidapp://com.x", "https://a.example.com/login?t=secret"]),
+                Strategy::Domain
+            ),
             "https://a.example.com"
         );
         assert_eq!(
-            website(&uris(&["example.org:8443/x"])),
+            website(&uris(&["example.org:8443/x"]), Strategy::Domain),
             "https://example.org:8443"
         );
-        assert_eq!(website(&uris(&["http://router.lan/"])), "http://router.lan");
-        assert_eq!(website(&uris(&["ssh://host", "^https://.*$"])), "");
-        assert_eq!(website(&[]), "");
+        assert_eq!(
+            website(&uris(&["http://router.lan/"]), Strategy::Domain),
+            "http://router.lan"
+        );
+        assert_eq!(
+            website(&uris(&["ssh://host", "^https://.*$"]), Strategy::Domain),
+            ""
+        );
+        assert_eq!(website(&[], Strategy::Domain), "");
+        // Explicit regex rules are skipped (even when URL-like) so a real website URI wins.
+        let regex_first = vec![
+            LoginUri {
+                uri: r"preview\.example\.com".into(),
+                r#match: UriMatch::Regex as i32,
+            },
+            LoginUri {
+                uri: "https://preview.example.com/login".into(),
+                r#match: UriMatch::Host as i32,
+            },
+        ];
+        assert_eq!(
+            website(&regex_first, Strategy::Domain),
+            "https://preview.example.com"
+        );
+        // When the global default is Regex, Default URIs are treated as regex while explicit ones still resolve.
+        let default_and_host = vec![
+            LoginUri {
+                uri: "https://example.com/.*".into(),
+                r#match: UriMatch::Default as i32,
+            },
+            LoginUri {
+                uri: "https://app.example.com/login".into(),
+                r#match: UriMatch::Host as i32,
+            },
+        ];
+        assert_eq!(
+            website(&default_and_host, Strategy::Regex),
+            "https://app.example.com"
+        );
     }
 
     #[test]
