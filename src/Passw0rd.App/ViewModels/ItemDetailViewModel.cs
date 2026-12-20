@@ -270,13 +270,19 @@ public sealed partial class ItemDetailViewModel : ObservableObject, IDisposable
 
         if (Item.Login is { } login)
         {
+            var defaultMatch = App.Settings.Current.DefaultUriMatch;
             for (var i = 0; i < login.Uris.Count; i++)
             {
                 var uri = login.Uris[i].Uri;
-                Rows.Add(new DetailRow(this, RowKind.Uri, i == 0 ? "Website" : $"Website {i + 1}", uri)
+                var match = login.Uris[i].Match;
+                var label = i == 0 ? "Website" : $"Website {i + 1}";
+                if (UriMatches.NonDefaultLabel(match) is { } mode)
+                    label += " · " + mode;
+                var isRegex = UriMatches.Effective(match, defaultMatch) == UriMatch.Regex;
+                Rows.Add(new DetailRow(this, RowKind.Uri, label, uri)
                 {
                     Ref = new FieldRef { Kind = FieldKind.Uri, Index = (uint)i },
-                    Url = Uri.TryCreate(uri, UriKind.Absolute, out var u) && (u.Scheme == "https" || u.Scheme == "http") ? uri : null,
+                    Url = !isRegex && Uri.TryCreate(uri, UriKind.Absolute, out var u) && (u.Scheme == "https" || u.Scheme == "http") ? uri : null,
                 });
             }
             foreach (var pk in login.Fido2Credentials)

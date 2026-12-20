@@ -45,10 +45,41 @@ public abstract partial class RemovableRow : ObservableObject
 
 public sealed partial class UriRow : RemovableRow
 {
+    private UriMatch _match;
+
     [ObservableProperty]
     public partial string Uri { get; set; } = "";
 
-    public UriMatch Match { get; set; }
+    public UriMatch Match
+    {
+        get => _match;
+        set
+        {
+            if (SetProperty(ref _match, value))
+            {
+                OnPropertyChanged(nameof(MatchIndex));
+                OnPropertyChanged(nameof(Placeholder));
+            }
+        }
+    }
+
+    public int MatchIndex
+    {
+        get => UriMatches.IndexOf(_match);
+        set
+        {
+            // WinUI can briefly push -1 while recycling an ItemsRepeater row; ignore it.
+            if (value < 0 || value >= UriMatches.PerUriLabels.Count)
+                return;
+            Match = UriMatches.At(value);
+        }
+    }
+
+    public IReadOnlyList<string> MatchModes => UriMatches.PerUriLabels;
+
+    public string Placeholder => UriMatches.Effective(_match, App.Settings.Current.DefaultUriMatch) == UriMatch.Regex
+        ? @"^https://example\.com/.*"
+        : "https://example.com";
 }
 
 public sealed partial class CustomFieldRow : RemovableRow
@@ -418,7 +449,7 @@ public sealed partial class ItemEditViewModel : ObservableObject
         {
             login.Uris.Clear();
             foreach (var u in Uris.Where(u => !string.IsNullOrWhiteSpace(u.Uri)))
-                login.Uris.Add(new LoginUri { Uri = NormalizeUri(u.Uri), Match = u.Match });
+                login.Uris.Add(new LoginUri { Uri = NormalizeUri(u.Uri, u.Match), Match = u.Match });
             // Passkeys removed in the form are dropped; the others stay exactly as they were.
             login.Fido2Credentials.Clear();
             login.Fido2Credentials.AddRange(Passkeys.Select(p => p.Credential.Clone()));
@@ -437,10 +468,67 @@ public sealed partial class ItemEditViewModel : ObservableObject
         return item;
     }
 
-    /// <summary>"example.com" becomes "https://example.com", as Bitwarden does.</summary>
-    private static string NormalizeUri(string uri)
+    /// <summary>
+    /// Turns bare hostnames like "example.com" into "https://example.com", as Bitwarden does.
+    /// Leaves regex patterns, KeePass placeholders (<c>{...}</c>), and explicit schemes verbatim,
+    /// and uses <c>http://</c> for explicit port 80 so Host matching against <c>http://host/</c> works.
+    /// </summary>
+    private static string NormalizeUri(string uri, UriMatch match)
     {
         uri = uri.Trim();
-        return uri.Contains("://", StringComparison.Ordinal) || !uri.Contains('.', StringComparison.Ordinal) ? uri : "https://" + uri;
+        if (UriMatches.Effective(match, App.Settings.Current.DefaultUriMatch) == UriMatch.Regex)
+            return uri;
+        if (uri.Length == 0
+            || uri.StartsWith('{')
+            || uri.Contains("://", StringComparison.Ordinal)
+            || !uri.Contains('.', StringComparison.Ordinal)
+            || HasSchemeWithoutSlashes(uri))
+        {
+            return uri;
+        }
+        return (HasExplicitPort80(uri) ? "http://" : "https://") + uri;
+    }
+
+    /// <summary>True for RFC 3986 schemes without "//" (e.g. <c>mailto:a@b.com</c>, <c>urn:a.b:c</c>), false for <c>host:port</c>.</summary>
+    private static bool HasSchemeWithoutSlashes(string uri)
+    {
+        var colon = uri.IndexOf(':');
+        if (colon <= 0)
+            return false;
+        var authorityEnd = uri.IndexOfAny(['/', '?', '#']);
+        if (authorityEnd >= 0 && authorityEnd < colon)
+            return false;
+        if (!char.IsAsciiLetter(uri[0]))
+            return false;
+        for (var i = 1; i < colon; i++)
+        {
+            var c = uri[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('+' or '-' or '.'))
+                return false;
+        }
+        return !IsPortAfter(uri, colon);
+    }
+
+    private static bool HasExplicitPort80(string uri)
+    {
+        var colon = uri.IndexOf(':');
+        if (colon <= 0)
+            return false;
+        var authorityEnd = uri.IndexOfAny(['/', '?', '#']);
+        if (authorityEnd >= 0 && authorityEnd < colon)
+            return false;
+        var rest = uri.AsSpan(colon + 1);
+        return rest.StartsWith("80", StringComparison.Ordinal)
+            && (rest.Length == 2 || rest[2] is '/' or '?' or '#');
+    }
+
+    private static bool IsPortAfter(string uri, int colon)
+    {
+        var i = colon + 1;
+        if (i >= uri.Length || !char.IsAsciiDigit(uri[i]))
+            return false;
+        while (i < uri.Length && char.IsAsciiDigit(uri[i]))
+            i++;
+        return i == uri.Length || uri[i] is '/' or '?' or '#';
     }
 }

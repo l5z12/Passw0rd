@@ -2,6 +2,7 @@ using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Passw0rd.App.Controls;
+using Passw0rd.App.Models;
 using Passw0rd.App.Services;
 using Passw0rd.Core;
 using Passw0rd.Core.Protocol;
@@ -19,10 +20,6 @@ public sealed partial class SettingsPage : Page
 
     private static readonly (string Label, int Seconds)[] s_clipboard =
         [("10 seconds", 10), ("20 seconds", 20), ("30 seconds", 30), ("1 minute", 60), ("2 minutes", 120), ("5 minutes", 300), ("Never", 0)];
-
-    /// <summary>Default URI match choices (<c>UriMatch</c> numbers; 0 means base domain).</summary>
-    private static readonly (string Label, int Value)[] s_uriMatch =
-        [("Base domain", 0), ("Host", 2), ("Starts with", 3), ("Regular expression", 5), ("Exact", 4), ("Never", 6)];
 
     private bool _loading = true;
     private (string Label, int Minutes)[] _autoLock = s_autoLock;
@@ -104,8 +101,8 @@ public sealed partial class SettingsPage : Page
         SshAgentToggle.IsOn = s.SshAgent;
         BrowserToggle.IsOn = s.BrowserIntegration;
         BrowserExpander.IsExpanded = s.BrowserIntegration;
-        UriMatchBox.ItemsSource = s_uriMatch.Select(x => x.Label).ToList();
-        UriMatchBox.SelectedIndex = Math.Max(0, Array.FindIndex(s_uriMatch, x => x.Value == s.DefaultUriMatch));
+        UriMatchBox.ItemsSource = UriMatches.DefaultChoices.Select(x => x.Label).ToList();
+        UriMatchBox.SelectedIndex = UriMatches.DefaultIndexOf(s.DefaultUriMatch);
         _editingGroup = -1;
         ShowDomainGroups();
         MinimizeToTrayToggle.IsOn = s.MinimizeToTray;
@@ -339,7 +336,7 @@ public sealed partial class SettingsPage : Page
     {
         if (_loading || UriMatchBox.SelectedIndex < 0)
             return;
-        var value = s_uriMatch[UriMatchBox.SelectedIndex].Value;
+        var value = UriMatches.DefaultChoices[UriMatchBox.SelectedIndex].Value;
         App.Settings.Update(s => s.DefaultUriMatch = value);
         if (App.Settings.Current.BrowserIntegration)
             await ApplyBrowserAsync();

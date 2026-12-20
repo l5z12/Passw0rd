@@ -251,12 +251,106 @@ public sealed class VaultUiTests : AppSession
         Wait(() => window.FindFirstDescendant(cf.ByName("Work").And(cf.ByControlType(ControlType.ListItem))), "the Work folder in the sidebar", 10);
     }
 
-    private void SelectNewFolderOption(ComboBox folderBox)
+    [Fact]
+    public void Per_uri_match_modes_edit_display_and_persist() => Run(PerUriMatchModeScenario);
+
+    private void PerUriMatchModeScenario()
     {
-        folderBox.Expand();
-        var item = Wait(() => folderBox.Items.FirstOrDefault(i => i.Name == "New folder\u2026"), "the \"New folder…\" dropdown option");
+        var vaultPath = CreateFixtureVault(Root);
+        var dataDir = Path.Combine(Root, "app-data");
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(dataDir, "settings.json"),
+            $$"""{ "RecentVaults": [ {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}} ], "LastVaultPath": {{System.Text.Json.JsonSerializer.Serialize(vaultPath)}}, "AutoLockMinutes": 0, "ClipboardClearSeconds": 0 }""");
+
+        var window = Launch(dataDir);
+        var cf = Cf;
+
+        var secret = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock box");
+        secret.Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "the vault shell", 30);
+
+        // Create a login with three URIs:
+        // 1) Host with explicit :80 -> normalized to http://router.lan:80 (with Open button)
+        // 2) Scheme-less Regular expression -> kept verbatim without https://
+        // 3) https:// Regular expression (parseable as a URL) -> kept verbatim and Open suppressed
+        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("NewButton")), "Login").AsMenuItem().Invoke();
+        var nameBox = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("NameBox")), "the name box");
+        nameBox.Patterns.Value.Pattern.SetValue("Preview login");
+        var firstUri = Wait(() => window.FindFirstDescendant(cf.ByName("Website").And(cf.ByControlType(ControlType.Edit))), "the first website box");
+        firstUri.Patterns.Value.Pattern.SetValue("router.lan:80");
+        var firstMatch = Wait(() => window.FindFirstDescendant(cf.ByName("URI match detection").And(cf.ByControlType(ControlType.ComboBox))), "the first URI match box").AsComboBox();
+        Assert.Equal("Default", firstMatch.SelectedItem?.Name);
+        SelectComboOption(firstMatch, "Host");
+
+        var addWebsite = FindName("Add website", ControlType.Hyperlink, "the Add website link");
+        addWebsite.Patterns.Invoke.Pattern.Invoke();
+        addWebsite.Patterns.Invoke.Pattern.Invoke();
+        var uriBoxes = Wait(() =>
+        {
+            var all = window.FindAllDescendants(cf.ByName("Website").And(cf.ByControlType(ControlType.Edit)));
+            return all.Length == 3 ? all : null;
+        }, "all three website boxes");
+        var matchBoxes = Wait(() =>
+        {
+            var all = window.FindAllDescendants(cf.ByName("URI match detection").And(cf.ByControlType(ControlType.ComboBox)));
+            return all.Length == 3 ? all : null;
+        }, "all three URI match boxes");
+        SelectComboOption(matchBoxes[1].AsComboBox(), "Regular expression");
+        uriBoxes[1].Patterns.Value.Pattern.SetValue(@".*\.preview\.example\.com");
+        SelectComboOption(matchBoxes[2].AsComboBox(), "Regular expression");
+        uriBoxes[2].Patterns.Value.Pattern.SetValue("https://preview.example.com/.*");
+        Shot("uri-match-editor");
+        window.FindFirstDescendant(cf.ByName("Save").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+
+        // Detail view shows each non-default match mode, preserves regexes verbatim, and hides Open for regexes even when https://.
+        Wait(() => window.FindFirstDescendant(cf.ByName("Website · Host")), "the Host website label", 10);
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("http://router.lan:80")));
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("Website 2 · Regular expression")));
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName(@".*\.preview\.example\.com")));
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("Website 3 · Regular expression")));
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("https://preview.example.com/.*")));
+        Assert.Single(window.FindAllDescendants(cf.ByName("Open").And(cf.ByControlType(ControlType.Button))));
+        Shot("uri-match-detail");
+
+        // Re-opening the editor restores all saved match modes; changing the first persists on save.
+        window.FindFirstDescendant(cf.ByName("Edit").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+        var reopenedMatches = Wait(() =>
+        {
+            var all = window.FindAllDescendants(cf.ByName("URI match detection").And(cf.ByControlType(ControlType.ComboBox)));
+            return all.Length == 3 ? all : null;
+        }, "reopened URI match boxes");
+        Assert.Equal("Host", reopenedMatches[0].AsComboBox().SelectedItem?.Name);
+        Assert.Equal("Regular expression", reopenedMatches[1].AsComboBox().SelectedItem?.Name);
+        Assert.Equal("Regular expression", reopenedMatches[2].AsComboBox().SelectedItem?.Name);
+
+        SelectComboOption(reopenedMatches[0].AsComboBox(), "Base domain");
+        window.FindFirstDescendant(cf.ByName("Save").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Website · Base domain")), "the updated Base domain label", 10);
+        Assert.NotNull(window.FindFirstDescendant(cf.ByName("Website 2 · Regular expression")));
+
+        // Reverting back to Default clears the match suffix from the detail label.
+        window.FindFirstDescendant(cf.ByName("Edit").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+        var revertMatches = Wait(() =>
+        {
+            var all = window.FindAllDescendants(cf.ByName("URI match detection").And(cf.ByControlType(ControlType.ComboBox)));
+            return all.Length == 3 ? all : null;
+        }, "URI match boxes for revert");
+        SelectComboOption(revertMatches[0].AsComboBox(), "Default");
+        window.FindFirstDescendant(cf.ByName("Save").And(cf.ByControlType(ControlType.Button))).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Website")), "the plain Website label after reverting to Default", 10);
+        Assert.Null(window.FindFirstDescendant(cf.ByName("Website · Base domain")));
+    }
+
+    private void SelectNewFolderOption(ComboBox folderBox) =>
+        SelectComboOption(folderBox, "New folder\u2026");
+
+    private void SelectComboOption(ComboBox box, string label)
+    {
+        box.Expand();
+        var item = Wait(() => box.Items.FirstOrDefault(i => i.Name == label), $"the \"{label}\" dropdown option");
         item.Patterns.SelectionItem.Pattern.Select();
-        if (folderBox.Patterns.ExpandCollapse.IsSupported && folderBox.ExpandCollapseState == ExpandCollapseState.Expanded)
-            folderBox.Collapse();
+        if (box.Patterns.ExpandCollapse.IsSupported && box.ExpandCollapseState == ExpandCollapseState.Expanded)
+            box.Collapse();
     }
 }

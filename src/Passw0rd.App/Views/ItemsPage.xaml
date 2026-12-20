@@ -403,9 +403,15 @@
                                     <ItemsRepeater.ItemTemplate>
                                         <DataTemplate x:DataType="vm:UriRow">
                                             <Grid ColumnSpacing="8">
-                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                <TextBox Text="{x:Bind Uri, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="https://example.com" AutomationProperties.Name="Website" />
-                                                <Button Grid.Column="1" Style="{StaticResource FieldIconButtonStyle}" Command="{x:Bind RemoveCommand}" ToolTipService.ToolTip="Remove" AutomationProperties.Name="Remove website"><FontIcon Glyph="&#xE711;" FontSize="12" /></Button>
+                                                <Grid.ColumnDefinitions>
+                                                    <!-- Proportional, so the address uses the editor's width while keeping match labels readable. -->
+                                                    <ColumnDefinition Width="3*" MinWidth="120" />
+                                                    <ColumnDefinition Width="2*" MinWidth="136" MaxWidth="220" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox Text="{x:Bind Uri, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="{x:Bind Placeholder, Mode=OneWay}" AutomationProperties.Name="Website" />
+                                                <ComboBox Grid.Column="1" ItemsSource="{x:Bind MatchModes}" SelectedIndex="{x:Bind MatchIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" ToolTipService.ToolTip="URI match detection" AutomationProperties.Name="URI match detection" />
+                                                <Button Grid.Column="2" Style="{StaticResource FieldIconButtonStyle}" Command="{x:Bind RemoveCommand}" ToolTipService.ToolTip="Remove" AutomationProperties.Name="Remove website"><FontIcon Glyph="&#xE711;" FontSize="12" /></Button>
                                             </Grid>
                                         </DataTemplate>
                                     </ItemsRepeater.ItemTemplate>
