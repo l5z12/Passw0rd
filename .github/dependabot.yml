@@ -35,3 +35,7 @@ updates:
       - ci
     commit-message:
       prefix: "ci(deps)"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
