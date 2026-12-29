@@ -22,15 +22,80 @@ let selected = Number(params.get("select") ?? -1);
 let filter = "";
 let activeRow = null;
 
-const port = api.runtime.connect({ name: "passw0rd-menu" });
+let port = null;
+let reconnected = false;
 const post = (m) => {
   try {
-    port.postMessage(m);
+    port?.postMessage(m);
   } catch {
     // The menu is closing.
   }
 };
-post({ t: "hello", token });
+
+function onPortMessage(m) {
+  switch (m?.t) {
+    case "init":
+      data = m;
+      activeRow = null;
+      $("menu").classList.remove("busy");
+      render();
+      break;
+    case "select":
+      selected = Math.max(-1, Math.min(Number(m.index), rows.length - 1));
+      paint();
+      break;
+    case "activate":
+      rows[Number(m.index)]?.activate();
+      break;
+    case "filter":
+      filter = String(m.text ?? "");
+      if (data) render();
+      break;
+    case "generated":
+      data.generated = m.password;
+      render();
+      break;
+    case "waiting":
+      render({ waiting: true });
+      break;
+    case "busy":
+      break;
+    case "ignored":
+      busyOff();
+      break;
+    case "error":
+      busyOff();
+      notice(textOf(m), { error: true });
+      report();
+      break;
+    default:
+      break;
+  }
+}
+
+function connectPort() {
+  const p = api.runtime.connect({ name: "passw0rd-menu" });
+  port = p;
+  p.onMessage.addListener(onPortMessage);
+  p.onDisconnect.addListener(() => {
+    void api.runtime.lastError;
+    if (port !== p) return;
+    port = null;
+    // If the MV3 service worker restarted while this menu was open, reconnect once so the
+    // background can tell the content script the menu is stale instead of leaving a dead frame.
+    if (!reconnected) {
+      reconnected = true;
+      setTimeout(() => {
+        try {
+          connectPort();
+        } catch {
+          // Extension context gone.
+        }
+      }, 60);
+    }
+  });
+  post({ t: "hello", token });
+}
 
 function glyphBox(code, accent = false) {
   return el("span", { class: accent ? "row-icon glyph accent" : "row-icon glyph", "aria-hidden": "true", text: glyph(code) });
@@ -226,46 +291,7 @@ manage.addEventListener("pointerenter", () => {
   post({ t: "rows", n: rows.length, index: selected });
 });
 
-port.onMessage.addListener((m) => {
-  switch (m?.t) {
-    case "init":
-      data = m;
-      activeRow = null;
-      $("menu").classList.remove("busy");
-      render();
-      break;
-    case "select":
-      selected = Math.max(-1, Math.min(Number(m.index), rows.length - 1));
-      paint();
-      break;
-    case "activate":
-      rows[Number(m.index)]?.activate();
-      break;
-    case "filter":
-      filter = String(m.text ?? "");
-      if (data) render();
-      break;
-    case "generated":
-      data.generated = m.password;
-      render();
-      break;
-    case "waiting":
-      render({ waiting: true });
-      break;
-    case "busy":
-      break;
-    case "ignored":
-      busyOff();
-      break;
-    case "error":
-      busyOff();
-      notice(textOf(m), { error: true });
-      report();
-      break;
-    default:
-      break;
-  }
-});
+connectPort();
 
 // When the list itself has the focus (after a click into it).
 addEventListener("keydown", (e) => {

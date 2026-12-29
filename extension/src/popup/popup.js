@@ -152,6 +152,7 @@ async function viewInPassw0rd(l) {
 }
 
 async function newLogin() {
+  if (tab?.id == null || tab.id < 0) return;
   try {
     await request("new-login", { tabId: tab.id });
     if (surface === "popup") window.close();
@@ -270,6 +271,7 @@ function activate(l, url, li, row) {
 }
 
 async function fill(l, picked, row) {
+  if (tab?.id == null || tab.id < 0) return flash(TEXT.unsupported_page, "caution");
   const trail = row.querySelector(".trail");
   const before = [...trail.childNodes];
   trail.replaceChildren(progressRing({ small: true, label: "Filling" }));
@@ -315,6 +317,7 @@ async function loadVault() {
 }
 
 async function search() {
+  if (tab?.id == null || tab.id < 0) return;
   const url = webUrl(tab?.url) ? tab.url : null;
   try {
     const { logins } = await request("search", { tabId: tab.id, query });
@@ -387,7 +390,7 @@ $("generator").addEventListener("toggle", () => {
 $("generated-new").addEventListener("click", generate);
 $("generated-copy").addEventListener("click", () => generated && copyText(generated, "Password copied. Save it in Passw0rd once you've signed up."));
 $("generated-fill").addEventListener("click", async () => {
-  if (!generated) return;
+  if (!generated || tab?.id == null || tab.id < 0) return;
   try {
     const { filled } = await request("fill-generated", { tabId: tab.id, password: generated });
     if (filled === 0) return flash(TEXT.no_password_field, "caution");
@@ -449,6 +452,7 @@ $("open-app").addEventListener("click", async () => {
 });
 
 $("open-panel").addEventListener("click", () => {
+  if (api.sidePanel?.open && (tab?.windowId == null || tab.windowId < 0)) return;
   // Must run in the click itself: browsers open panels only for a user gesture.
   const opened = api.sidePanel?.open ? api.sidePanel.open({ windowId: tab.windowId }) : api.sidebarAction?.open?.();
   Promise.resolve(opened).then(() => window.close(), () => {});

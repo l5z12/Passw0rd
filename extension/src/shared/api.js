@@ -4,7 +4,7 @@
 export const api = globalThis.browser ?? globalThis.chrome;
 
 /** Firefox: sidebar instead of side panel, `menus.onShown`, no `_favicon`. */
-export const isFirefox = api.runtime.getURL("").startsWith("moz-extension:");
+export const isFirefox = Boolean(api?.runtime?.getURL?.("")?.startsWith("moz-extension:"));
 
 /** The URL if it is a web page Passw0rd can fill (http or https), else null. */
 export function webUrl(url) {

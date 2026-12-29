@@ -31,7 +31,7 @@ async function tabOf(tabId) {
 async function handle(msg) {
   switch (msg.op) {
     case "state":
-      return view(await desktop.refresh());
+      return view(await desktop.refresh({ force: desktop.state.phase === "error" }));
     case "refresh":
       return view(await desktop.refresh({ force: true }));
     case "pair":
@@ -81,6 +81,14 @@ async function handle(msg) {
   }
 }
 
+function post(port, message) {
+  try {
+    port.postMessage(message);
+  } catch {
+    ports.delete(port);
+  }
+}
+
 export function onUiPort(port) {
   if (!isOwnPage(port.sender ?? {})) return port.disconnect();
   ports.add(port);
@@ -88,19 +96,15 @@ export function onUiPort(port) {
   port.onMessage.addListener(async (msg) => {
     try {
       const result = await handle(msg ?? {});
-      port.postMessage({ id: msg.id, ok: true, result });
+      post(port, { id: msg.id, ok: true, result });
     } catch (e) {
-      port.postMessage({ id: msg?.id, ok: false, error: { code: e.code ?? "", message: e.message ?? String(e) } });
+      post(port, { id: msg?.id, ok: false, error: { code: e.code ?? "", message: e.message ?? String(e) } });
     }
   });
 }
 
 export function broadcast(state) {
   for (const p of ports) {
-    try {
-      p.postMessage({ t: "state", state: view(state) });
-    } catch {
-      ports.delete(p);
-    }
+    post(p, { t: "state", state: view(state) });
   }
 }
