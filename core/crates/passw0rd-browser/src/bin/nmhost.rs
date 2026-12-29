@@ -112,11 +112,15 @@ fn main() -> ExitCode {
                 None
             } else {
                 // The browser keeps this host as long as the extension's connection, which the
-                // app quitting doesn't end: go with the app. The extension then sees the
-                // connection close (Passw0rd isn't running) and starts a new host next time,
-                // instead of first getting an error from this one's dead pipe. Holding stdout
-                // lets a reply being written finish first.
+                // app quitting or turning browser integration off doesn't end: go with the server.
+                // The extension then sees the connection close and starts a new host next time,
+                // instead of holding the pipe open or getting an error from a dead pipe. Holding
+                // stdout lets a reply being written finish first.
                 c.on_server_exit(|| {
+                    let _out = std::io::stdout().lock();
+                    std::process::exit(0);
+                });
+                c.on_disconnect(|| {
                     let _out = std::io::stdout().lock();
                     std::process::exit(0);
                 });

@@ -185,3 +185,45 @@ fn goes_when_passw0rd_quits() {
     };
     assert!(status.success());
 }
+
+#[test]
+fn goes_when_server_stops_and_allows_immediate_toggle() {
+    let name = format!("passw0rd-test-nmhost-toggle-{}", std::process::id());
+    let server = pipe::serve_sessions(
+        &name,
+        passw0rd_browser::MAX_MESSAGE,
+        Arc::new(|_client: &Client| Some(Box::new(|frame: &[u8]| frame.to_vec()) as pipe::Session)),
+    )
+    .unwrap();
+
+    let mut child = host(&name);
+    assert_eq!(send(&mut child, &json!({ "t": "ping" }))["t"], "ping");
+
+    // Simulate toggling Browser integration OFF while the process stays alive and the host sits
+    // idle on stdin.
+    drop(server);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the host did not exit when the pipe server stopped");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(status.success());
+
+    // Simulate toggling Browser integration back ON immediately: must not fail with PipeError::InUse.
+    let _server2 = pipe::serve_sessions(
+        &name,
+        passw0rd_browser::MAX_MESSAGE,
+        Arc::new(|_client: &Client| Some(Box::new(|frame: &[u8]| frame.to_vec()) as pipe::Session)),
+    )
+    .unwrap();
+    let mut child2 = host(&name);
+    assert_eq!(send(&mut child2, &json!({ "t": "ping" }))["t"], "ping");
+    drop(child2.stdin.take());
+    assert!(child2.wait().unwrap().success());
+}
