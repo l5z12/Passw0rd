@@ -53,9 +53,14 @@ function migrate() {
 let staticPending = null;
 let clientPending = null;
 let resetPending = null;
+const desktopWrites = new Set();
+
+async function waitForReset() {
+  while (resetPending) await resetPending.catch(() => {});
+}
 
 export async function staticKeyPair() {
-  if (resetPending) await resetPending.catch(() => {});
+  await waitForReset();
   staticPending ??= (async () => {
     try {
       let pair = await get("static");
@@ -76,7 +81,7 @@ export function reset() {
   resetPending ??= (async () => {
     try {
       await migrate();
-      await Promise.allSettled([staticPending, clientPending]);
+      await Promise.allSettled([staticPending, clientPending, ...desktopWrites]);
       await run("readwrite", (s) => {
         s.delete("static");
         return s.delete("desktopKey");
@@ -89,7 +94,7 @@ export function reset() {
 }
 
 export async function clientId() {
-  if (resetPending) await resetPending.catch(() => {});
+  await waitForReset();
   clientPending ??= (async () => {
     try {
       await migrate();
@@ -107,13 +112,19 @@ export async function clientId() {
 }
 
 export async function desktopKey() {
-  if (resetPending) await resetPending.catch(() => {});
+  await waitForReset();
   await migrate();
   const raw = await get("desktopKey");
   return raw ? new Uint8Array(raw) : null;
 }
 
 export async function setDesktopKey(raw) {
-  if (resetPending) await resetPending.catch(() => {});
-  await put("desktopKey", new Uint8Array(raw));
+  await waitForReset();
+  const write = put("desktopKey", new Uint8Array(raw));
+  desktopWrites.add(write);
+  try {
+    await write;
+  } finally {
+    desktopWrites.delete(write);
+  }
 }

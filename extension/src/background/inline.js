@@ -46,9 +46,12 @@ async function fieldInfo(sender, kind) {
   info.generator = state.phase === "locked" || state.phase === "unlocked";
   if (state.phase === "unlocked" && kind !== "new-password") {
     try {
-      info.count = relevant((await desktop.match(sender.url)).logins, kind).length;
+      const r = await desktop.match(sender.url);
+      if (r.locked) info.phase = "locked";
+      else info.count = relevant(r.logins, kind).length;
     } catch {
-      // No suggestions then.
+      info.phase = desktop.state.phase;
+      info.generator = info.phase === "locked" || info.phase === "unlocked";
     }
   }
   return info;

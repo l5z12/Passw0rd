@@ -160,6 +160,31 @@ test("Connection recovers idempotent ops on a dead pipe, but never replays non-i
   conn.close();
 });
 
+test("Connection retries idempotent ops on async port.onDisconnect, but never replays fill", async () => {
+  let callsOnFirst = 0;
+  let callsOnSecond = 0;
+  const { api, connections } = makeDesktopApi(({ index, disconnect }) => ({
+    postMessage(frame, next) {
+      if (index === 1 && frame.t === "msg" && ++callsOnFirst === 2) {
+        queueMicrotask(() => disconnect("Native host has exited."));
+        return;
+      }
+      if (index === 2 && frame.t === "msg" && ++callsOnSecond === 2) {
+        queueMicrotask(() => disconnect("Native host has exited."));
+        return;
+      }
+      void next(frame);
+    },
+  }));
+  const conn = new Connection({ api, store: memoryStore() });
+  assert.deepEqual(await conn.call("status"), { op: "status", conn: 1 });
+  assert.deepEqual(await conn.call("match"), { op: "match", conn: 2 });
+  assert.equal(connections(), 2);
+  await assert.rejects(conn.call("fill"), (e) => e instanceof ConnectionError && e.code === "not_running");
+  assert.equal(connections(), 2);
+  conn.close();
+});
+
 test("Connection still decrypts a reply if the port disconnects right after sending it", async () => {
   const { api } = makeDesktopApi(({ disconnect }) => ({
     async postMessage(frame, next) {
@@ -264,88 +289,143 @@ test("createClient retries unsent or safe ops on port restart, but never replays
   assert.equal(connects, 3);
 });
 
-test("Desktop retries errors quickly, coalesces pairing without refresh clobber, resets cleanly, and clears lane timers", async () => {
+test("Desktop retries errors quickly, guards pairing/reset against stale refreshes, routes copy off quick lane, and clears lane timers", async () => {
   let statusCalls = 0;
   let pairCalls = 0;
   let closed = 0;
+  let nextPairResult = "denied";
+  let holdStatus = false;
   let releasePair;
-  let releaseRefresh;
-  const fakeConn = () => ({
-    code: "7K2Q-9XWD-M4RT-HP3B",
-    async call(op) {
-      if (op === "status") {
-        statusCalls++;
-        if (statusCalls === 1) throw new ConnectionError("not_running", "Offline");
-        if (statusCalls === 3) {
-          await new Promise((r) => (releaseRefresh = r));
-          throw new ConnectionError("not_paired", "Not paired");
+  let releaseCopy;
+  let quickOrder = [];
+
+  const fakeConn = () => {
+    const waiters = [];
+    return {
+      code: "7K2Q-9XWD-M4RT-HP3B",
+      call(op) {
+        if (op === "status") {
+          statusCalls++;
+          if (statusCalls === 1) return Promise.reject(new ConnectionError("not_running", "Offline"));
+          if (holdStatus) {
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          }
+          return Promise.resolve({ unlocked: true, vaults: [{ id: "v1", name: "Main", unlocked: true }] });
         }
-        return { unlocked: true, vaults: [{ id: "v1", name: "Main", unlocked: true }] };
-      }
-      if (op === "pair") {
-        pairCalls++;
-        await new Promise((r) => (releasePair = r));
-        throw new ConnectionError("denied", "Pairing was not approved in Passw0rd.");
-      }
-      if (op === "slow") {
-        await new Promise((r) => setTimeout(r, 100));
-        return { ok: true };
-      }
-      return {};
-    },
-    close() {
-      closed++;
-    },
-  });
+        if (op === "pair") {
+          pairCalls++;
+          return new Promise((resolve, reject) => {
+            releasePair = () => {
+              if (nextPairResult === "paired") resolve({ paired: true });
+              else reject(new ConnectionError("denied", "Pairing was not approved in Passw0rd."));
+            };
+          });
+        }
+        if (op === "fail-not-paired") {
+          return Promise.reject(new ConnectionError("not_paired", "Not paired"));
+        }
+        if (op === "copy") {
+          return new Promise((resolve) => {
+            releaseCopy = () => resolve({ clearsAfter: 30 });
+          });
+        }
+        if (op === "ping") {
+          quickOrder.push("ping");
+          return Promise.resolve({});
+        }
+        if (op === "slow") {
+          return new Promise((r) => setTimeout(() => r({ ok: true }), 120));
+        }
+        return Promise.resolve({});
+      },
+      close() {
+        closed++;
+        for (const w of waiters.splice(0)) w.reject(new ConnectionError("not_running", "Passw0rd closed the connection."));
+      },
+    };
+  };
 
-  const d = new Desktop({ connect: fakeConn, store: memoryStore(), statusTtl: 10_000, errorTtl: 80, idleMs: 200 });
-  const first = await d.refresh();
-  assert.equal(first.phase, "error");
-  // Within errorTtl, avoids hammering the native host.
-  const cached = await d.refresh();
-  assert.equal(cached.phase, "error");
-  assert.equal(statusCalls, 1);
-  // Once errorTtl passes, retries without waiting the full 10 s statusTtl.
-  await new Promise((r) => setTimeout(r, 110));
-  const recovered = await d.refresh();
-  assert.equal(recovered.phase, "unlocked");
-  assert.equal(statusCalls, 2);
+  const d = new Desktop({ connect: fakeConn, store: memoryStore(), statusTtl: 10_000, errorTtl: 80, idleMs: 350 });
+  try {
+    const first = await d.refresh();
+    assert.equal(first.phase, "error");
+    // Within errorTtl, avoids hammering the native host.
+    const cached = await d.refresh();
+    assert.equal(cached.phase, "error");
+    assert.equal(statusCalls, 1);
+    // Once errorTtl passes, retries without waiting the full 10 s statusTtl.
+    await new Promise((r) => setTimeout(r, 110));
+    const recovered = await d.refresh();
+    assert.equal(recovered.phase, "unlocked");
+    assert.equal(statusCalls, 2);
 
-  // An in-flight refresh must not clobber phase "pairing", and concurrent pair() calls coalesce.
-  const pendingRefresh = d.refresh({ force: true });
-  await new Promise((r) => setTimeout(r, 10));
-  const pair1 = d.pair();
-  const pair2 = d.pair();
-  assert.equal(d.state.phase, "pairing");
-  releaseRefresh();
-  await pendingRefresh;
-  assert.equal(d.state.phase, "pairing");
-  releasePair();
-  assert.deepEqual(await Promise.all([pair1, pair2]), [false, false]);
-  assert.equal(pairCalls, 1);
-  assert.equal(d.state.phase, "unpaired");
-  assert.equal(d.state.declined, true);
-  assert.equal(d.state.code, "7K2Q-9XWD-M4RT-HP3B");
+    // Concurrent failed calls during pairing must NOT clobber phase "pairing", and concurrent
+    // pair() calls coalesce. When pairing succeeds while a prior refresh was held open on quick,
+    // quick.close() rejecting that prior refresh must NOT hijack or clobber the post-pair refresh.
+    holdStatus = true;
+    const staleRefresh = d.refresh({ force: true });
+    const pair1 = d.pair();
+    const pair2 = d.pair();
+    assert.equal(d.state.phase, "pairing");
+    await assert.rejects(d.call("fail-not-paired"), (e) => e.code === "not_paired");
+    assert.equal(d.state.phase, "pairing");
+    nextPairResult = "paired";
+    holdStatus = false;
+    releasePair();
+    assert.deepEqual(await Promise.all([pair1, pair2]), [true, true]);
+    await staleRefresh;
+    assert.equal(pairCalls, 1);
+    assert.equal(d.state.phase, "unlocked");
 
-  // Overlapping calls on a lane must not leave a stale early idle timer armed.
-  const closedBefore = closed;
-  const p1 = d.call("ping");
-  const p2 = d.call("slow");
-  await p1;
-  await p2;
-  // Still well before idleMs (200 ms) after p2 finished: connection must stay open.
-  await new Promise((r) => setTimeout(r, 60));
-  assert.equal(closed, closedBefore);
-  // After idleMs from the last call, the lane closes once.
-  await new Promise((r) => setTimeout(r, 220));
-  assert.equal(closed, closedBefore + 1);
+    // Denied pairing preserves the pairing code and marks declined.
+    nextPairResult = "denied";
+    d.set({ phase: "unpaired", code: "7K2Q-9XWD-M4RT-HP3B", vaults: [], error: null });
+    const denied = d.pair();
+    releasePair();
+    assert.equal(await denied, false);
+    assert.equal(d.state.phase, "unpaired");
+    assert.equal(d.state.declined, true);
+    assert.equal(d.state.code, "7K2Q-9XWD-M4RT-HP3B");
 
-  // reset() notifies listeners about transitioning to "unknown" and clears cached matches.
-  const phases = [];
-  d.onState((s) => phases.push(s.phase));
-  d.set({ phase: "unlocked", vaults: [{ id: "v1", name: "Main", unlocked: true }], error: null });
-  phases.length = 0;
-  await d.reset();
-  assert.equal(phases[0], "unknown");
-  assert.equal(d.state.phase, "unlocked");
+    // Copy runs on the fills lane and must not block quick-lane ops while waiting on approval.
+    const copyPromise = d.call("copy");
+    quickOrder = [];
+    await d.call("ping");
+    assert.deepEqual(quickOrder, ["ping"]);
+    assert.ok(d.fills.conn);
+    assert.notEqual(d.fills.conn, d.quick.conn);
+    releaseCopy();
+    assert.deepEqual(await copyPromise, { clearsAfter: 30 });
+
+    // Overlapping calls on a lane must not leave a stale early idle timer armed.
+    d.quick.close();
+    d.fills.close();
+    const closedBefore = closed;
+    const p1 = d.call("ping");
+    const p2 = d.call("slow");
+    await p1;
+    await p2;
+    // Still well before idleMs (350 ms) after p2 finished: connection must stay open.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(closed, closedBefore);
+    // After idleMs from the last call, the lane closes once.
+    await new Promise((r) => setTimeout(r, 340));
+    assert.equal(closed, closedBefore + 1);
+
+    // reset() invalidates any in-flight refresh, clears keys before broadcasting "unknown", and
+    // fetches fresh post-reset state.
+    d.set({ phase: "unlocked", vaults: [{ id: "v1", name: "Main", unlocked: true }], error: null });
+    holdStatus = true;
+    const inFlightBeforeReset = d.refresh({ force: true });
+    const phases = [];
+    d.onState((s) => phases.push(s.phase));
+    holdStatus = false;
+    const afterReset = await d.reset();
+    await inFlightBeforeReset;
+    assert.deepEqual(phases, ["unknown", "unlocked"]);
+    assert.equal(afterReset.phase, "unlocked");
+  } finally {
+    d.quick.close();
+    d.fills.close();
+  }
 });

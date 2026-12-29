@@ -219,7 +219,6 @@ export class Connection {
     if (!reused) await this.open();
     const channel = this.channel;
     if (!channel) {
-      if (reused && allowRetry && !this.closed) return this.callNow(op, args, false);
       throw this.disconnectError ?? new ConnectionError("not_running", "Passw0rd closed the connection.");
     }
     const id = this.nextId++;

@@ -83,6 +83,7 @@ export class Desktop {
     this.listeners = new Set();
     this.matches = new Map();
     this.refreshing = null;
+    this.refreshEpoch = 0;
     this.pairing = null;
     this.unlockWatch = null;
   }
@@ -113,9 +114,15 @@ export class Desktop {
     }
   }
 
+  invalidateRefresh() {
+    this.refreshEpoch++;
+    this.refreshing = null;
+  }
+
   /** Errors that say something about the connection update the state; all are rethrown. */
-  failed(e, code = "") {
+  failed(e, code = "", { fromPairing = false } = {}) {
     if (!(e instanceof ConnectionError)) return e;
+    if (this.state.phase === "pairing" && !fromPairing) return e;
     if (e.code === "not_paired") {
       this.fills.close();
       this.set({ phase: "unpaired", code: code || this.quick.code || this.state.code, vaults: [], error: null });
@@ -126,7 +133,8 @@ export class Desktop {
   }
 
   async call(op, args = {}) {
-    const lane = op === "fill" ? this.fills : this.quick;
+    // Both fill and copy can pause on Passw0rd's fill-limit prompt (up to 2 min).
+    const lane = op === "fill" || op === "copy" ? this.fills : this.quick;
     try {
       return await lane.call(op, args);
     } catch (e) {
@@ -141,29 +149,34 @@ export class Desktop {
     if (!force && this.state.phase !== "unknown" && Date.now() - this.state.checkedAt < ttl) {
       return Promise.resolve(this.state);
     }
-    this.refreshing ??= (async () => {
-      try {
-        const status = await this.quick.call("status");
-        if (this.state.phase === "pairing") return this.state;
-        if (status.accent) await rememberAccent(status.accent);
-        if (this.state.phase === "pairing") return this.state;
-        this.set({
-          phase: status.unlocked ? "unlocked" : "locked",
-          vaults: status.vaults ?? [],
-          error: null,
-          declined: false,
-        });
-      } catch (e) {
-        if (this.state.phase === "pairing") return this.state;
-        this.failed(e, this.quick.code);
-        if (!(e instanceof ConnectionError)) {
-          this.set({ phase: "error", error: { code: "not_running", message: String(e) }, vaults: [] });
+    if (force) this.invalidateRefresh();
+    if (!this.refreshing) {
+      const epoch = this.refreshEpoch;
+      const task = (async () => {
+        try {
+          const status = await this.quick.call("status");
+          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
+          if (status.accent) await rememberAccent(status.accent);
+          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
+          this.set({
+            phase: status.unlocked ? "unlocked" : "locked",
+            vaults: status.vaults ?? [],
+            error: null,
+            declined: false,
+          });
+        } catch (e) {
+          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
+          this.failed(e, this.quick.code);
+          if (!(e instanceof ConnectionError)) {
+            this.set({ phase: "error", error: { code: "not_running", message: String(e) }, vaults: [] });
+          }
+        } finally {
+          if (this.refreshing === task) this.refreshing = null;
         }
-      } finally {
-        this.refreshing = null;
-      }
-      return this.state;
-    })();
+        return this.state;
+      })();
+      this.refreshing = task;
+    }
     return this.refreshing;
   }
 
@@ -209,12 +222,14 @@ export class Desktop {
   pair() {
     this.pairing ??= (async () => {
       const code = this.state.code || this.quick.code;
+      this.invalidateRefresh();
       this.set({ phase: "pairing", code, declined: false });
       const conn = this.connect();
       try {
         const r = await conn.call("pair");
         const finalCode = conn.code || code;
         // The other sessions started unpaired: start them again.
+        this.invalidateRefresh();
         this.quick.close();
         this.fills.close();
         if (!r?.paired) {
@@ -226,11 +241,12 @@ export class Desktop {
         return true;
       } catch (e) {
         const finalCode = conn.code || code;
+        this.invalidateRefresh();
         if (e instanceof ConnectionError && e.code === "denied") {
           this.set({ phase: "unpaired", code: finalCode, vaults: [], declined: true });
           return false;
         }
-        this.failed(e, finalCode);
+        this.failed(e, finalCode, { fromPairing: true });
         if (this.state.phase === "pairing") this.set({ phase: "unpaired", code: finalCode, vaults: [] });
         throw e;
       } finally {
@@ -245,10 +261,12 @@ export class Desktop {
   async reset() {
     clearTimeout(this.unlockWatch);
     this.unlockWatch = null;
+    this.invalidateRefresh();
     this.quick.close();
     this.fills.close();
-    this.set(initial());
     await this.store.reset();
+    this.invalidateRefresh();
+    this.set(initial());
     return this.refresh({ force: true });
   }
 
