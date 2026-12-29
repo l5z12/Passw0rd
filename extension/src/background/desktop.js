@@ -85,7 +85,9 @@ export class Desktop {
     this.refreshing = null;
     this.refreshEpoch = 0;
     this.pairing = null;
+    this.pairConn = null;
     this.unlockWatch = null;
+    this.unlockWatchEpoch = 0;
   }
 
   onState(listener) {
@@ -143,8 +145,8 @@ export class Desktop {
   }
 
   /** The current state, asking Passw0rd when it is older than a few seconds (or `force`). */
-  refresh({ force = false } = {}) {
-    if (this.state.phase === "pairing") return Promise.resolve(this.state);
+  refresh({ force = false, fromPairing = false } = {}) {
+    if (this.state.phase === "pairing" && !fromPairing) return Promise.resolve(this.state);
     const ttl = this.state.phase === "error" ? this.errorTtl : this.statusTtl;
     if (!force && this.state.phase !== "unknown" && Date.now() - this.state.checkedAt < ttl) {
       return Promise.resolve(this.state);
@@ -152,12 +154,16 @@ export class Desktop {
     if (force) this.invalidateRefresh();
     if (!this.refreshing) {
       const epoch = this.refreshEpoch;
+      const superseded = (task) => {
+        if (this.state.phase !== "pairing" && this.refreshing && this.refreshing !== task) return this.refreshing;
+        return this.state;
+      };
       const task = (async () => {
         try {
           const status = await this.quick.call("status");
-          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
+          if (this.refreshEpoch !== epoch || (this.state.phase === "pairing" && !fromPairing)) return superseded(task);
           if (status.accent) await rememberAccent(status.accent);
-          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
+          if (this.refreshEpoch !== epoch || (this.state.phase === "pairing" && !fromPairing)) return superseded(task);
           this.set({
             phase: status.unlocked ? "unlocked" : "locked",
             vaults: status.vaults ?? [],
@@ -165,9 +171,13 @@ export class Desktop {
             declined: false,
           });
         } catch (e) {
-          if (this.refreshEpoch !== epoch || this.state.phase === "pairing") return this.state;
-          this.failed(e, this.quick.code);
-          if (!(e instanceof ConnectionError)) {
+          if (this.refreshEpoch !== epoch || (this.state.phase === "pairing" && !fromPairing)) return superseded(task);
+          this.failed(e, this.quick.code, { fromPairing });
+          if (e instanceof ConnectionError) {
+            if (e.code !== "not_paired" && !CONNECTION_ERRORS.has(e.code)) {
+              this.set({ phase: "error", error: { code: e.code, message: e.message }, vaults: [] });
+            }
+          } else {
             this.set({ phase: "error", error: { code: "not_running", message: String(e) }, vaults: [] });
           }
         } finally {
@@ -202,8 +212,12 @@ export class Desktop {
     const hit = this.matches.get(url);
     if (hit && Date.now() - hit.at < MATCH_TTL) return hit.promise;
     const promise = this.call("match", { url }).then((r) => {
-      if (r.locked && this.state.phase === "unlocked") this.set({ phase: "locked" });
-      else if (!r.locked && this.state.phase === "locked") this.refresh({ force: true });
+      if (r.locked && this.state.phase === "unlocked") {
+        this.invalidateRefresh();
+        this.set({ phase: "locked", vaults: this.state.vaults.map((v) => ({ ...v, unlocked: false })) });
+      } else if (!r.locked && this.state.phase === "locked") {
+        this.refresh({ force: true });
+      }
       return { logins: r.logins ?? [], locked: !!r.locked };
     });
     this.matches.set(url, { at: Date.now(), promise });
@@ -225,8 +239,10 @@ export class Desktop {
       this.invalidateRefresh();
       this.set({ phase: "pairing", code, declined: false });
       const conn = this.connect();
+      this.pairConn = conn;
       try {
         const r = await conn.call("pair");
+        if (this.pairConn !== conn) return false;
         const finalCode = conn.code || code;
         // The other sessions started unpaired: start them again.
         this.invalidateRefresh();
@@ -236,10 +252,12 @@ export class Desktop {
           this.set({ phase: "unpaired", code: finalCode, vaults: [], declined: true });
           return false;
         }
-        this.set({ phase: "unknown", vaults: [] });
-        await this.refresh({ force: true });
+        // Transition straight from "pairing" to the post-pair status without an intermediate
+        // "unknown" broadcast that would trigger duplicate refreshes from listeners.
+        await this.refresh({ force: true, fromPairing: true });
         return true;
       } catch (e) {
+        if (this.pairConn !== conn) return false;
         const finalCode = conn.code || code;
         this.invalidateRefresh();
         if (e instanceof ConnectionError && e.code === "denied") {
@@ -250,6 +268,7 @@ export class Desktop {
         if (this.state.phase === "pairing") this.set({ phase: "unpaired", code: finalCode, vaults: [] });
         throw e;
       } finally {
+        if (this.pairConn === conn) this.pairConn = null;
         conn.close();
         this.pairing = null;
       }
@@ -259,8 +278,12 @@ export class Desktop {
 
   /** Drops this browser's key and the pinned desktop key: the next connection pairs again. */
   async reset() {
+    this.unlockWatchEpoch++;
     clearTimeout(this.unlockWatch);
     this.unlockWatch = null;
+    const activePair = this.pairConn;
+    this.pairConn = null;
+    activePair?.close();
     this.invalidateRefresh();
     this.quick.close();
     this.fills.close();
@@ -273,11 +296,14 @@ export class Desktop {
   /** Asks again every second and a half until a vault is unlocked (for a few minutes at most). */
   watchUnlock() {
     if (this.unlockWatch) return;
+    const epoch = ++this.unlockWatchEpoch;
     const until = Date.now() + UNLOCK_WATCH_MS;
     const tick = async () => {
+      this.unlockWatch = null;
       const s = await this.refresh({ force: true });
-      if (s.phase === "locked" && Date.now() < until) this.unlockWatch = setTimeout(tick, UNLOCK_POLL_MS);
-      else this.unlockWatch = null;
+      if (this.unlockWatchEpoch === epoch && s.phase === "locked" && Date.now() < until) {
+        this.unlockWatch = setTimeout(tick, UNLOCK_POLL_MS);
+      }
     };
     this.unlockWatch = setTimeout(tick, UNLOCK_POLL_MS);
   }

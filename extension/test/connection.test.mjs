@@ -289,6 +289,81 @@ test("createClient retries unsent or safe ops on port restart, but never replays
   assert.equal(connects, 3);
 });
 
+test("createClient({ reconnect: true }) deduplicates reconnect timers under repeated disconnects", async () => {
+  let connects = 0;
+  const api = {
+    runtime: {
+      lastError: undefined,
+      connect() {
+        connects++;
+        const onDisconnect = [];
+        return {
+          postMessage() {
+            queueMicrotask(() => onDisconnect.forEach((l) => l()));
+          },
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener: (l) => onDisconnect.push(l) },
+        };
+      },
+    },
+  };
+  const client = createClient({ onState() {}, reconnect: true, api, retryDelayMs: 5, reconnectDelayMs: 40 });
+  try {
+    await assert.rejects(client.request("state"), (e) => e.code === "restart");
+    // Over ~160 ms (3-4 reconnect ticks of 40 ms), connects should grow linearly (~2 per tick),
+    // never exponentially (2^n would already exceed dozens of connects).
+    await new Promise((r) => setTimeout(r, 170));
+    assert.ok(connects <= 14, `expected bounded linear reconnects, got ${connects}`);
+  } finally {
+    client.close();
+  }
+});
+
+test("Desktop superseded refresh awaits the newer forced refresh, and bad_message transitions to error", async () => {
+  let calls = 0;
+  let releaseFirst;
+  const fakeConn = () => ({
+    code: "7K2Q-9XWD-M4RT-HP3B",
+    call(op) {
+      if (op !== "status") return Promise.resolve({});
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => resolve({ unlocked: false, vaults: [] });
+        });
+      }
+      if (calls === 2) {
+        return Promise.resolve({ unlocked: true, vaults: [{ id: "v1", name: "Main", unlocked: true }] });
+      }
+      return Promise.reject(new ConnectionError("bad_message", "Corrupt answer."));
+    },
+    close() {},
+  });
+
+  const d = new Desktop({ connect: fakeConn, store: memoryStore(), statusTtl: 10_000, errorTtl: 500, idleMs: 5_000 });
+  try {
+    // First refresh starts from phase "unknown", then a forced refresh supersedes it.
+    const r1 = d.refresh();
+    const r2 = d.refresh({ force: true });
+    releaseFirst();
+    const [s1, s2] = await Promise.all([r1, r2]);
+    assert.equal(s2.phase, "unlocked");
+    assert.equal(s1.phase, "unlocked");
+
+    // Non-CONNECTION_ERRORS ConnectionError ("bad_message") must move state to "error" with errorTtl.
+    const errState = await d.refresh({ force: true });
+    assert.equal(errState.phase, "error");
+    assert.equal(errState.error?.code, "bad_message");
+    const callsBefore = calls;
+    const cachedErr = await d.refresh();
+    assert.equal(cachedErr.phase, "error");
+    assert.equal(calls, callsBefore);
+  } finally {
+    d.quick.close();
+    d.fills.close();
+  }
+});
+
 test("Desktop retries errors quickly, guards pairing/reset against stale refreshes, routes copy off quick lane, and clears lane timers", async () => {
   let statusCalls = 0;
   let pairCalls = 0;
@@ -345,7 +420,7 @@ test("Desktop retries errors quickly, guards pairing/reset against stale refresh
     };
   };
 
-  const d = new Desktop({ connect: fakeConn, store: memoryStore(), statusTtl: 10_000, errorTtl: 80, idleMs: 350 });
+  const d = new Desktop({ connect: fakeConn, store: memoryStore(), statusTtl: 10_000, errorTtl: 80, idleMs: 500 });
   try {
     const first = await d.refresh();
     assert.equal(first.phase, "error");
@@ -405,11 +480,11 @@ test("Desktop retries errors quickly, guards pairing/reset against stale refresh
     const p2 = d.call("slow");
     await p1;
     await p2;
-    // Still well before idleMs (350 ms) after p2 finished: connection must stay open.
-    await new Promise((r) => setTimeout(r, 80));
+    // Still well before idleMs (500 ms) after p2 finished: connection must stay open.
+    await new Promise((r) => setTimeout(r, 60));
     assert.equal(closed, closedBefore);
     // After idleMs from the last call, the lane closes once.
-    await new Promise((r) => setTimeout(r, 340));
+    await new Promise((r) => setTimeout(r, 520));
     assert.equal(closed, closedBefore + 1);
 
     // reset() invalidates any in-flight refresh, clears keys before broadcasting "unknown", and

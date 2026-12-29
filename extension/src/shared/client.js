@@ -6,10 +6,26 @@ import { api as defaultApi } from "./api.js";
 
 const SAFE_RETRY_OPS = new Set(["state", "refresh", "match", "search", "generate", "show", "view", "lock"]);
 
-export function createClient({ onState, reconnect = false, api = defaultApi, retryDelayMs = 60 }) {
+export function createClient({ onState, reconnect = false, api = defaultApi, retryDelayMs = 60, reconnectDelayMs = 500 }) {
   let port = null;
   let nextId = 1;
+  let reconnectTimer = 0;
+  let closed = false;
   const waiting = new Map();
+
+  function clearReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+  }
+
+  function scheduleReconnect() {
+    if (closed || !reconnect || port) return;
+    clearReconnect();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = 0;
+      if (!closed && !port) request("state").then(onState, () => {});
+    }, reconnectDelayMs);
+  }
 
   function dropPort(target) {
     if (target && port !== target) return;
@@ -20,6 +36,7 @@ export function createClient({ onState, reconnect = false, api = defaultApi, ret
   }
 
   function connect() {
+    clearReconnect();
     const p = api.runtime.connect({ name: "passw0rd-ui" });
     port = p;
     p.onMessage.addListener((m) => {
@@ -36,13 +53,14 @@ export function createClient({ onState, reconnect = false, api = defaultApi, ret
       if (port !== p) return;
       dropPort(p);
       // The background sleeps when idle (or Chrome drops long-lived ports after 5 min); a page
-      // that stays open reconnects and asks again.
-      if (reconnect) setTimeout(() => request("state").then(onState, () => {}), 500);
+      // that stays open reconnects and asks again (deduplicated to one timer).
+      scheduleReconnect();
     });
     return p;
   }
 
   function sendOnce(op, args) {
+    if (closed) return Promise.reject(Object.assign(new Error("The extension restarted."), { code: "restart", unsent: true }));
     const p = port ?? connect();
     const id = nextId++;
     return new Promise((resolve, reject) => {
@@ -63,13 +81,27 @@ export function createClient({ onState, reconnect = false, api = defaultApi, ret
     } catch (e) {
       // Retry once transparently when sending failed before leaving the page (stale port), or when
       // the MV3 worker restarted mid-flight during a safe idempotent request.
-      if (e?.code === "restart" && (e.unsent || SAFE_RETRY_OPS.has(op))) {
+      if (!closed && e?.code === "restart" && (e.unsent || SAFE_RETRY_OPS.has(op))) {
+        clearReconnect();
         if (!e.unsent && retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        if (closed) throw e;
         return sendOnce(op, args);
       }
       throw e;
     }
   }
 
-  return { request };
+  function close() {
+    closed = true;
+    clearReconnect();
+    const p = port;
+    dropPort(p);
+    try {
+      p?.disconnect?.();
+    } catch {
+      // Already disconnected.
+    }
+  }
+
+  return { request, close };
 }
