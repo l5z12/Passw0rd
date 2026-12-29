@@ -38,16 +38,24 @@
     }
   }
 
-  function send(message) {
+  async function send(message) {
     if (!alive()) {
       teardown();
-      return Promise.resolve(null);
+      return null;
     }
-    try {
-      return api.runtime.sendMessage(message).catch(() => null);
-    } catch {
-      return Promise.resolve(null);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await api.runtime.sendMessage(message);
+      } catch {
+        if (!alive()) {
+          teardown();
+          return null;
+        }
+        // Retry once if the MV3 service worker was shutting down as the message arrived.
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 60));
+      }
     }
+    return null;
   }
 
   // ---------- Fields ----------

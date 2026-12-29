@@ -7,31 +7,41 @@ import { TITLE } from "../shared/messages.js";
 import * as settings from "../shared/settings.js";
 import { desktop } from "./desktop.js";
 
-const ICONS = { 16: "icons/icon-24.png", 32: "icons/icon-48.png" };
+const ICONS = { 16: "/icons/icon-24.png", 32: "/icons/icon-48.png" };
 let grey = null;
+let greyLoading = null;
 let look = "";
 
-async function greyIcons() {
-  if (grey) return grey;
-  const out = {};
-  for (const [size, path] of Object.entries(ICONS)) {
-    const n = Number(size);
-    const blob = await (await fetch(api.runtime.getURL(path))).blob();
-    const bitmap = await createImageBitmap(blob);
-    const canvas = new OffscreenCanvas(n, n);
-    const g = canvas.getContext("2d");
-    g.drawImage(bitmap, 0, 0, n, n);
-    const img = g.getImageData(0, 0, n, n);
-    const d = img.data;
-    for (let i = 0; i < d.length; i += 4) {
-      const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-      d[i] = d[i + 1] = d[i + 2] = y;
-      d[i + 3] = Math.round(d[i + 3] * 0.6);
+function greyIcons() {
+  if (grey) return Promise.resolve(grey);
+  greyLoading ??= (async () => {
+    const out = {};
+    for (const [size, path] of Object.entries(ICONS)) {
+      const n = Number(size);
+      const blob = await (await fetch(api.runtime.getURL(path.slice(1)))).blob();
+      const bitmap = await createImageBitmap(blob);
+      try {
+        const canvas = new OffscreenCanvas(n, n);
+        const g = canvas.getContext("2d");
+        g.drawImage(bitmap, 0, 0, n, n);
+        const img = g.getImageData(0, 0, n, n);
+        const d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+          d[i] = d[i + 1] = d[i + 2] = y;
+          d[i + 3] = Math.round(d[i + 3] * 0.6);
+        }
+        out[n] = img;
+      } finally {
+        bitmap.close?.();
+      }
     }
-    out[n] = img;
-  }
-  grey = out;
-  return grey;
+    grey = out;
+    return grey;
+  })().finally(() => {
+    greyLoading = null;
+  });
+  return greyLoading;
 }
 
 async function setLook(active) {
@@ -39,10 +49,15 @@ async function setLook(active) {
   if (look === want) return;
   look = want;
   try {
-    if (active) await api.action.setIcon({ path: ICONS });
-    else await api.action.setIcon({ imageData: await greyIcons() });
+    if (active) {
+      await api.action.setIcon({ path: ICONS });
+    } else {
+      const imageData = await greyIcons();
+      if (look !== want) return;
+      await api.action.setIcon({ imageData });
+    }
   } catch {
-    look = "";
+    if (look === want) look = "";
   }
 }
 
@@ -62,7 +77,7 @@ function titleFor(state) {
 
 /** The badge and title for one tab. */
 export async function updateTab(tab) {
-  if (!tab?.id || tab.id < 0) return;
+  if (tab?.id == null || tab.id < 0) return;
   const state = await desktop.refresh();
   await setLook(state.phase === "unlocked");
   let text = "";

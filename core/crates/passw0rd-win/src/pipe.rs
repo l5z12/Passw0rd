@@ -72,7 +72,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+        ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -82,7 +82,7 @@ mod imp {
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
         GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{
         INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -98,45 +98,61 @@ mod imp {
         h.as_raw_handle().cast()
     }
 
-    pub(super) fn create(path: &str, first: bool) -> Result<Handle, PipeError> {
+    pub(super) fn user_sddl() -> Result<String, PipeError> {
         let sid = crate::hardening::current_user_sid().ok_or(PipeError::Os(0))?;
-        let sd = SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
-            .map_err(PipeError::Os)?;
-        let attrs = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
-            lpSecurityDescriptor: sd.as_ptr(),
-            bInheritHandle: 0,
-        };
-        let name = wide(path);
-        let open = PIPE_ACCESS_DUPLEX
-            | if first {
-                FILE_FLAG_FIRST_PIPE_INSTANCE
-            } else {
-                0
+        Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+    }
+
+    pub(super) struct PipeSpec {
+        name: Vec<u16>,
+        sd: SecurityDescriptor,
+    }
+
+    impl PipeSpec {
+        pub(super) fn from_sddl(path: &str, sddl: &str) -> Result<Self, PipeError> {
+            let sd = SecurityDescriptor::from_sddl(sddl).map_err(PipeError::Os)?;
+            Ok(Self {
+                name: wide(path),
+                sd,
+            })
+        }
+
+        pub(super) fn create(&self, first: bool) -> Result<Handle, PipeError> {
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+                lpSecurityDescriptor: self.sd.as_ptr(),
+                bInheritHandle: 0,
             };
-        // SAFETY: valid name and security attributes; byte-mode blocking pipe.
-        let h = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                open,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                64 * 1024,
-                64 * 1024,
-                0,
-                &raw const attrs,
-            )
-        };
-        // SAFETY: `h` is a newly created pipe handle when valid.
-        let Some(owned) = (unsafe { owned_handle(h) }) else {
-            let e = last_error();
-            return Err(if e == ERROR_ACCESS_DENIED || e == ERROR_PIPE_BUSY {
-                PipeError::InUse
-            } else {
-                PipeError::Os(e)
-            });
-        };
-        Ok(File::from(owned))
+            let open = PIPE_ACCESS_DUPLEX
+                | if first {
+                    FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    0
+                };
+            // SAFETY: valid name and security attributes; byte-mode blocking pipe.
+            let h = unsafe {
+                CreateNamedPipeW(
+                    self.name.as_ptr(),
+                    open,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    64 * 1024,
+                    64 * 1024,
+                    0,
+                    &raw const attrs,
+                )
+            };
+            // SAFETY: `h` is a newly created pipe handle when valid.
+            let Some(owned) = (unsafe { owned_handle(h) }) else {
+                let e = last_error();
+                return Err(if e == ERROR_ACCESS_DENIED || e == ERROR_PIPE_BUSY {
+                    PipeError::InUse
+                } else {
+                    PipeError::Os(e)
+                });
+            };
+            Ok(File::from(owned))
+        }
     }
 
     /// Waits for a client. `false` if the wait failed.
@@ -215,14 +231,47 @@ mod imp {
     }
 
     /// Opens a client end; the server may only identify (not impersonate) this process.
+    /// Waits through brief `ERROR_PIPE_BUSY` windows while the server creates the next listening
+    /// instance for concurrent clients.
     pub(super) fn connect(path: &str) -> Result<(Handle, Client), PipeError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(path)
-            .map_err(|e| PipeError::Os(e.raw_os_error().map_or(0, i32::cast_unsigned)))?;
+        const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        // Win32 reserves 0 (NMPWAIT_USE_DEFAULT_WAIT), 1 (NMPWAIT_NOWAIT) and u32::MAX
+        // (NMPWAIT_WAIT_FOREVER) in WaitNamedPipeW, so clamp real timeouts into 2..=5_000 ms.
+        const MIN_WAIT_MS: u32 = 2;
+        const MAX_WAIT_MS: u32 = 5_000;
+        let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+        let wide_path = wide(path);
+        let file = loop {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(path)
+            {
+                Ok(file) => break file,
+                Err(e) => {
+                    let code = e.raw_os_error().map_or(0, i32::cast_unsigned);
+                    if code != ERROR_PIPE_BUSY {
+                        return Err(PipeError::Os(code));
+                    }
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(PipeError::Os(ERROR_PIPE_BUSY));
+                    }
+                    let wait_ms = u32::try_from(rem.as_millis())
+                        .unwrap_or(MAX_WAIT_MS)
+                        .clamp(MIN_WAIT_MS, MAX_WAIT_MS);
+                    // SAFETY: `wide_path` is a valid NUL-terminated UTF-16 pipe path.
+                    if unsafe { WaitNamedPipeW(wide_path.as_ptr(), wait_ms) } == 0 {
+                        let wait_err = last_error();
+                        if wait_err != ERROR_SEM_TIMEOUT {
+                            return Err(PipeError::Os(wait_err));
+                        }
+                    }
+                }
+            }
+        };
         let server = server_of(&file);
         Ok((file, server))
     }
@@ -258,6 +307,11 @@ mod imp {
         factory: &SessionFactory,
         stop: &Arc<AtomicBool>,
     ) {
+        if stop.load(Ordering::SeqCst) {
+            // SAFETY: valid pipe handle.
+            unsafe { DisconnectNamedPipe(raw(&h)) };
+            return;
+        }
         let client = client_of(&h);
         let Some(mut handler) = factory(&client) else {
             // SAFETY: valid pipe handle.
@@ -266,6 +320,9 @@ mod imp {
         };
         let mut len = [0u8; 4];
         while !stop.load(Ordering::SeqCst) && (&h).read_exact(&mut len).is_ok() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             let n = u32::from_be_bytes(len) as usize;
             if n == 0 || n > max {
                 break;
@@ -305,32 +362,55 @@ pub fn serve_sessions(
     factory: SessionFactory,
 ) -> Result<PipeServer, PipeError> {
     let path = format!(r"\\.\pipe\{name}");
-    let first = imp::create(&path, true)?;
+    let sddl = imp::user_sddl()?;
+    let first = imp::PipeSpec::from_sddl(&path, &sddl)?.create(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (s, p) = (Arc::clone(&stop), path.clone());
     let thread = std::thread::Builder::new()
         .name("pipe-server".into())
         .spawn(move || {
-            let mut next = Some(first);
+            let Ok(spec) = imp::PipeSpec::from_sddl(&p, &sddl) else {
+                return;
+            };
+            let mut current = first;
             while !s.load(Ordering::SeqCst) {
-                let h = match next.take() {
-                    Some(h) => h,
-                    None => match imp::create(&p, false) {
-                        Ok(h) => h,
-                        Err(_) => return,
-                    },
-                };
-                let connected = imp::accept(&h);
+                let connected = imp::accept(&current);
                 if s.load(Ordering::SeqCst) {
                     return;
                 }
                 if !connected {
+                    // Replace a failed instance before waiting again.
+                    current = loop {
+                        match spec.create(false) {
+                            Ok(h) => break h,
+                            Err(_) if s.load(Ordering::SeqCst) => return,
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                        }
+                    };
                     continue;
                 }
+                // Open the next listening instance before handing `current` to a client thread so
+                // the pipe always keeps at least one active instance and concurrent clients only
+                // see at most a brief ERROR_PIPE_BUSY window.
+                let next = loop {
+                    if s.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match spec.create(false) {
+                        Ok(h) => break h,
+                        Err(_) if s.load(Ordering::SeqCst) => return,
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    }
+                };
+                if s.load(Ordering::SeqCst) {
+                    return;
+                }
+                let client_handle = current;
                 let (factory, stop) = (Arc::clone(&factory), Arc::clone(&s));
                 let _ = std::thread::Builder::new()
                     .name("pipe-client".into())
-                    .spawn(move || imp::serve_client(h, max_message, &factory, &stop));
+                    .spawn(move || imp::serve_client(client_handle, max_message, &factory, &stop));
+                current = next;
             }
         })
         .map_err(|_| PipeError::Os(0))?;
@@ -417,6 +497,9 @@ impl Drop for PipeServer {
                 // Poke repeatedly if the first poke landed in the narrow window between an
                 // `accept` returning and the next `create` opening a new pipe instance.
                 for _ in 0..50 {
+                    if t.is_finished() {
+                        break;
+                    }
                     imp::poke(&self.name);
                     if t.is_finished() {
                         break;
@@ -509,6 +592,67 @@ mod tests {
         drop(server);
         assert!(PipeClient::connect(&name, 1024).is_err());
         assert!(user_pipe_name("p").unwrap().starts_with("p-S-1-5-"));
+    }
+
+    #[test]
+    fn handles_concurrent_clients_without_pipe_busy_failures() {
+        let name = format!("passw0rd-test-burst-{}", std::process::id());
+        let server = serve(
+            &name,
+            1024,
+            Arc::new(|_client: &Client, body: &[u8]| body.to_vec()),
+        )
+        .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let (name, barrier) = (name.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..8 {
+                        let mut client = PipeClient::connect(&name, 1024).unwrap();
+                        let msg = format!("{i}-{round}");
+                        assert_eq!(client.call(msg.as_bytes()).unwrap(), msg.as_bytes());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        drop(server);
+        assert!(PipeClient::connect(&name, 1024).is_err());
+    }
+
+    #[test]
+    fn drop_shuts_down_cleanly_during_concurrent_traffic() {
+        let name = format!("passw0rd-test-drop-{}", std::process::id());
+        let server = serve(
+            &name,
+            1024,
+            Arc::new(|_client: &Client, body: &[u8]| body.to_vec()),
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let (name, stop) = (name.clone(), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(mut client) = PipeClient::connect(&name, 1024) {
+                            let _ = client.call(b"ping");
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(server);
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(PipeClient::connect(&name, 1024).is_err());
     }
 
     #[test]

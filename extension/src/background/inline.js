@@ -68,6 +68,7 @@ function openMenu(sender, { kind, mode, theme }) {
     theme: theme === "dark" ? "dark" : "light",
     port: null,
     generated: "",
+    seq: 0,
     at: Date.now(),
   });
   return { token: t };
@@ -76,9 +77,11 @@ function openMenu(sender, { kind, mode, theme }) {
 function drop(t) {
   const m = menus.get(t);
   if (!m) return;
+  const port = m.port;
+  m.port = null;
   menus.delete(t);
   try {
-    m.port?.disconnect();
+    port?.disconnect();
   } catch {
     // Gone already.
   }
@@ -140,21 +143,33 @@ async function initMessage(m) {
     }
   } else if (state.phase === "unlocked") {
     try {
-      out.logins = relevant((await desktop.match(m.url)).logins, m.kind).map((l) => ({
-        vault: l.vault,
-        id: l.id,
-        name: l.name,
-        username: l.username,
-        uri: l.uri || "",
-        vaultName: l.vaultName,
-        totp: !!l.totp,
-        reprompt: !!l.reprompt,
-      }));
+      const r = await desktop.match(m.url);
+      if (r.locked) {
+        out.phase = "locked";
+        out.vaults = 0;
+      } else {
+        out.logins = relevant(r.logins, m.kind).map((l) => ({
+          vault: l.vault,
+          id: l.id,
+          name: l.name,
+          username: l.username,
+          uri: l.uri || "",
+          vaultName: l.vaultName,
+          totp: !!l.totp,
+          reprompt: !!l.reprompt,
+        }));
+      }
     } catch (e) {
       out.error = { code: e.code, message: e.message };
     }
   }
   return out;
+}
+
+async function sendInit(port, m) {
+  const seq = ++m.seq;
+  const msg = await initMessage(m);
+  if (m.port === port && m.seq === seq) post(port, msg);
 }
 
 /** The content script confirms the menu is visible and settled before anything is filled. */
@@ -266,7 +281,7 @@ export function onMenuPort(port) {
       }
       token = msg.token;
       m.port = port;
-      post(port, await initMessage(m));
+      await sendInit(port, m);
       return;
     }
     const m = menus.get(token);
@@ -280,9 +295,8 @@ export function onMenuPort(port) {
 
 /** Passw0rd was unlocked, locked, paired…: open menus show the new state. */
 export async function stateChanged() {
-  for (const m of menus.values()) {
-    if (m.port) post(m.port, await initMessage(m));
-  }
+  const open = [...menus.values()].filter((m) => m.port);
+  await Promise.all(open.map((m) => sendInit(m.port, m)));
 }
 
 export function forgetTab(tabId) {

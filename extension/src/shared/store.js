@@ -15,7 +15,7 @@ function openDb() {
     const req = indexedDB.open(DB, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error ?? new Error("Could not open IndexedDB."));
   });
 }
 
@@ -26,7 +26,8 @@ async function run(mode, fn) {
       const t = db.transaction(STORE, mode);
       const req = fn(t.objectStore(STORE));
       t.oncomplete = () => resolve(req?.result);
-      t.onerror = () => reject(t.error);
+      t.onerror = () => reject(req?.error ?? t.error ?? new Error("IndexedDB transaction failed."));
+      t.onabort = () => reject(req?.error ?? t.error ?? new Error("IndexedDB transaction aborted."));
     });
   } finally {
     db.close();
@@ -35,7 +36,6 @@ async function run(mode, fn) {
 
 const get = (key) => run("readonly", (s) => s.get(key));
 const put = (key, value) => run("readwrite", (s) => s.put(value, key));
-const remove = (key) => run("readwrite", (s) => s.delete(key));
 
 /** Earlier builds kept the client id and desktop key in storage.local: move them once. */
 let migrated = null;
@@ -49,39 +49,71 @@ function migrate() {
   return migrated;
 }
 
-/** The extension's static key pair, made on first use. */
+/** The extension's static key pair, made on first use (coalesced across concurrent callers). */
+let staticPending = null;
+let clientPending = null;
+let resetPending = null;
+
 export async function staticKeyPair() {
-  let pair = await get("static");
-  if (!pair) {
-    pair = await generateKeyPair();
-    await put("static", pair);
-  }
-  return pair;
+  if (resetPending) await resetPending.catch(() => {});
+  staticPending ??= (async () => {
+    try {
+      let pair = await get("static");
+      if (!pair) {
+        pair = await generateKeyPair();
+        await put("static", pair);
+      }
+      return pair;
+    } finally {
+      staticPending = null;
+    }
+  })();
+  return staticPending;
 }
 
 /** Forgets the key pair and the paired desktop: the next connection pairs again. */
-export async function reset() {
-  await migrate();
-  await remove("static");
-  await remove("desktopKey");
+export function reset() {
+  resetPending ??= (async () => {
+    try {
+      await migrate();
+      await Promise.allSettled([staticPending, clientPending]);
+      await run("readwrite", (s) => {
+        s.delete("static");
+        return s.delete("desktopKey");
+      });
+    } finally {
+      resetPending = null;
+    }
+  })();
+  return resetPending;
 }
 
 export async function clientId() {
-  await migrate();
-  let id = await get("clientId");
-  if (!id) {
-    id = crypto.randomUUID();
-    await put("clientId", id);
-  }
-  return id;
+  if (resetPending) await resetPending.catch(() => {});
+  clientPending ??= (async () => {
+    try {
+      await migrate();
+      let id = await get("clientId");
+      if (!id) {
+        id = crypto.randomUUID();
+        await put("clientId", id);
+      }
+      return id;
+    } finally {
+      clientPending = null;
+    }
+  })();
+  return clientPending;
 }
 
 export async function desktopKey() {
+  if (resetPending) await resetPending.catch(() => {});
   await migrate();
   const raw = await get("desktopKey");
   return raw ? new Uint8Array(raw) : null;
 }
 
 export async function setDesktopKey(raw) {
+  if (resetPending) await resetPending.catch(() => {});
   await put("desktopKey", new Uint8Array(raw));
 }

@@ -38,7 +38,14 @@ api.runtime.onConnect.addListener((port) => {
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const reply = inline.fromContent(msg, sender);
   if (!reply) return false;
-  reply.then(sendResponse, () => sendResponse(null));
+  const respond = (value) => {
+    try {
+      sendResponse(value);
+    } catch {
+      // The tab or frame closed before the reply finished.
+    }
+  };
+  reply.then(respond, () => respond(null));
   return true;
 });
 
@@ -79,5 +86,5 @@ api.windows?.onFocusChanged.addListener((windowId) => {
   if (windowId === api.windows.WINDOW_ID_NONE) return;
   menus.scheduleForActive();
   // Passw0rd may have been locked or unlocked meanwhile.
-  desktop.refresh().then(() => action.updateAll());
+  desktop.refresh({ force: true }).then(() => action.updateAll());
 });

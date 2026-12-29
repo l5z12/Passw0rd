@@ -11,14 +11,46 @@ export const CONTENT_SCRIPTS = ["content/classify.js", "content/autofill.js"];
 
 /** The login field the user last selected in each tab: { frameId, url, kind, at }. */
 const focused = new Map();
+const epochs = new Map();
 const FOCUS_TTL = 10 * 60_000;
+const focusKey = (tabId) => `focus:${tabId}`;
+
+function bumpEpoch(tabId) {
+  const next = (epochs.get(tabId) ?? 0) + 1;
+  epochs.set(tabId, next);
+  return next;
+}
 
 export function rememberFocus(tabId, frameId, url, kind) {
-  focused.set(tabId, { frameId, url, kind, at: Date.now() });
+  bumpEpoch(tabId);
+  const entry = { frameId, url, kind, at: Date.now() };
+  focused.set(tabId, entry);
+  api.storage?.session?.set({ [focusKey(tabId)]: entry }).catch?.(() => {});
 }
 
 export function forget(tabId) {
+  bumpEpoch(tabId);
   focused.delete(tabId);
+  api.storage?.session?.remove(focusKey(tabId)).catch?.(() => {});
+}
+
+async function lastFocus(tabId) {
+  const hit = focused.get(tabId);
+  if (hit) return hit;
+  const epoch = epochs.get(tabId) ?? 0;
+  try {
+    const key = focusKey(tabId);
+    const saved = (await api.storage?.session?.get(key))?.[key];
+    // Discard if focus changed or the tab navigated/closed while storage.session was read.
+    if ((epochs.get(tabId) ?? 0) !== epoch) return focused.get(tabId) ?? null;
+    if (saved && typeof saved.frameId === "number" && typeof saved.url === "string" && typeof saved.at === "number") {
+      focused.set(tabId, saved);
+      return saved;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function inject(tabId, frameIds) {
@@ -51,10 +83,15 @@ export async function resolveTarget(tab, { focusAnyOrigin = false } = {}) {
   if (!webUrl(tab?.url)) return null;
   const top = originOf(tab.url);
   const frames = (await api.webNavigation.getAllFrames({ tabId: tab.id }).catch(() => null)) ?? [{ frameId: 0, url: tab.url }];
-  const f = focused.get(tab.id);
+  const f = await lastFocus(tab.id);
   if (f && Date.now() - f.at < FOCUS_TTL) {
     const frame = frames.find((x) => x.frameId === f.frameId);
-    if (frame && frame.url === f.url && webUrl(frame.url) && (focusAnyOrigin || originOf(frame.url) === top)) {
+    if (
+      frame &&
+      webUrl(frame.url) &&
+      originOf(frame.url) === originOf(f.url) &&
+      (focusAnyOrigin || originOf(frame.url) === top)
+    ) {
       return { frameId: frame.frameId, url: frame.url, kind: f.kind };
     }
   }

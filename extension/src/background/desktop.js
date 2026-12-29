@@ -15,27 +15,37 @@ const api = globalThis.browser ?? globalThis.chrome;
 
 const IDLE_MS = 3 * 60_000;
 const STATUS_TTL = 10_000;
+const ERROR_TTL = 1_500;
 const MATCH_TTL = 5_000;
 const UNLOCK_POLL_MS = 1_500;
 const UNLOCK_WATCH_MS = 3 * 60_000;
 
 class Lane {
-  constructor() {
+  constructor(connect, idleMs = IDLE_MS) {
+    this.connect = connect;
+    this.idleMs = idleMs;
     this.conn = null;
     this.busy = 0;
     this.timer = 0;
   }
 
   async call(op, args) {
-    this.conn ??= new Connection();
+    this.conn ??= this.connect();
     const conn = this.conn;
     this.busy++;
     clearTimeout(this.timer);
+    this.timer = 0;
     try {
       return await conn.call(op, args);
     } finally {
       this.busy--;
-      this.timer = setTimeout(() => this.busy === 0 && this.close(), IDLE_MS);
+      if (this.busy === 0 && this.conn) {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => {
+          this.timer = 0;
+          if (this.busy === 0) this.close();
+        }, this.idleMs);
+      }
     }
   }
 
@@ -45,6 +55,7 @@ class Lane {
 
   close() {
     clearTimeout(this.timer);
+    this.timer = 0;
     this.conn?.close();
     this.conn = null;
   }
@@ -59,14 +70,20 @@ function initial() {
   return { phase: "unknown", error: null, code: "", vaults: [], declined: false, checkedAt: 0 };
 }
 
-class Desktop {
-  constructor() {
-    this.quick = new Lane();
-    this.fills = new Lane();
+export class Desktop {
+  constructor(options = {}) {
+    this.connect = options.connect ?? (() => new Connection());
+    this.store = options.store ?? store;
+    this.statusTtl = options.statusTtl ?? STATUS_TTL;
+    this.errorTtl = options.errorTtl ?? ERROR_TTL;
+    this.idleMs = options.idleMs ?? IDLE_MS;
+    this.quick = new Lane(this.connect, this.idleMs);
+    this.fills = new Lane(this.connect, this.idleMs);
     this.state = initial();
     this.listeners = new Set();
     this.matches = new Map();
     this.refreshing = null;
+    this.pairing = null;
     this.unlockWatch = null;
   }
 
@@ -81,6 +98,7 @@ class Desktop {
     const changed =
       before.phase !== this.state.phase ||
       before.code !== this.state.code ||
+      before.declined !== this.state.declined ||
       before.error?.code !== this.state.error?.code ||
       JSON.stringify(before.vaults) !== JSON.stringify(this.state.vaults);
     if (changed) {
@@ -96,11 +114,11 @@ class Desktop {
   }
 
   /** Errors that say something about the connection update the state; all are rethrown. */
-  failed(e) {
+  failed(e, code = "") {
     if (!(e instanceof ConnectionError)) return e;
     if (e.code === "not_paired") {
       this.fills.close();
-      this.set({ phase: "unpaired", code: this.quick.code, error: null });
+      this.set({ phase: "unpaired", code: code || this.quick.code || this.state.code, vaults: [], error: null });
     } else if (CONNECTION_ERRORS.has(e.code)) {
       this.set({ phase: "error", error: { code: e.code, message: e.message }, vaults: [] });
     }
@@ -112,20 +130,23 @@ class Desktop {
     try {
       return await lane.call(op, args);
     } catch (e) {
-      throw this.failed(e);
+      throw this.failed(e, lane.code);
     }
   }
 
   /** The current state, asking Passw0rd when it is older than a few seconds (or `force`). */
   refresh({ force = false } = {}) {
     if (this.state.phase === "pairing") return Promise.resolve(this.state);
-    if (!force && this.state.phase !== "unknown" && Date.now() - this.state.checkedAt < STATUS_TTL) {
+    const ttl = this.state.phase === "error" ? this.errorTtl : this.statusTtl;
+    if (!force && this.state.phase !== "unknown" && Date.now() - this.state.checkedAt < ttl) {
       return Promise.resolve(this.state);
     }
     this.refreshing ??= (async () => {
       try {
         const status = await this.quick.call("status");
+        if (this.state.phase === "pairing") return this.state;
         if (status.accent) await rememberAccent(status.accent);
+        if (this.state.phase === "pairing") return this.state;
         this.set({
           phase: status.unlocked ? "unlocked" : "locked",
           vaults: status.vaults ?? [],
@@ -133,8 +154,11 @@ class Desktop {
           declined: false,
         });
       } catch (e) {
-        this.failed(e);
-        if (!(e instanceof ConnectionError)) this.set({ phase: "error", error: { code: "not_running", message: String(e) } });
+        if (this.state.phase === "pairing") return this.state;
+        this.failed(e, this.quick.code);
+        if (!(e instanceof ConnectionError)) {
+          this.set({ phase: "error", error: { code: "not_running", message: String(e) }, vaults: [] });
+        }
       } finally {
         this.refreshing = null;
       }
@@ -150,11 +174,11 @@ class Desktop {
    * user clicked, so the host can pass it on to Passw0rd. A long-lived host may have lost it.
    */
   async callFresh(op, args = {}) {
-    const conn = new Connection();
+    const conn = this.connect();
     try {
       return await conn.call(op, args);
     } catch (e) {
-      throw this.failed(e);
+      throw this.failed(e, conn.code);
     } finally {
       conn.close();
     }
@@ -170,7 +194,9 @@ class Desktop {
       return { logins: r.logins ?? [], locked: !!r.locked };
     });
     this.matches.set(url, { at: Date.now(), promise });
-    promise.catch(() => this.matches.delete(url));
+    promise.catch(() => {
+      if (this.matches.get(url)?.promise === promise) this.matches.delete(url);
+    });
     if (this.matches.size > 64) this.matches.delete(this.matches.keys().next().value);
     return promise;
   }
@@ -180,33 +206,49 @@ class Desktop {
     this.matches.clear();
   }
 
-  async pair() {
-    this.set({ phase: "pairing", declined: false });
-    try {
-      const r = await this.callFresh("pair");
-      // The other sessions started unpaired: start them again.
-      this.quick.close();
-      this.fills.close();
-      if (!r?.paired) {
-        this.set({ phase: "unpaired", code: this.quick.code, declined: true });
-        return false;
+  pair() {
+    this.pairing ??= (async () => {
+      const code = this.state.code || this.quick.code;
+      this.set({ phase: "pairing", code, declined: false });
+      const conn = this.connect();
+      try {
+        const r = await conn.call("pair");
+        const finalCode = conn.code || code;
+        // The other sessions started unpaired: start them again.
+        this.quick.close();
+        this.fills.close();
+        if (!r?.paired) {
+          this.set({ phase: "unpaired", code: finalCode, vaults: [], declined: true });
+          return false;
+        }
+        this.set({ phase: "unknown", vaults: [] });
+        await this.refresh({ force: true });
+        return true;
+      } catch (e) {
+        const finalCode = conn.code || code;
+        if (e instanceof ConnectionError && e.code === "denied") {
+          this.set({ phase: "unpaired", code: finalCode, vaults: [], declined: true });
+          return false;
+        }
+        this.failed(e, finalCode);
+        if (this.state.phase === "pairing") this.set({ phase: "unpaired", code: finalCode, vaults: [] });
+        throw e;
+      } finally {
+        conn.close();
+        this.pairing = null;
       }
-      this.set({ phase: "unknown" });
-      await this.refresh({ force: true });
-      return true;
-    } catch (e) {
-      if (this.state.phase === "pairing") this.set({ phase: "unpaired", code: this.quick.code });
-      throw e;
-    }
+    })();
+    return this.pairing;
   }
 
   /** Drops this browser's key and the pinned desktop key: the next connection pairs again. */
   async reset() {
+    clearTimeout(this.unlockWatch);
+    this.unlockWatch = null;
     this.quick.close();
     this.fills.close();
-    await store.reset();
-    this.state = initial();
-    this.set({ phase: "unknown" });
+    this.set(initial());
+    await this.store.reset();
     return this.refresh({ force: true });
   }
 
@@ -225,6 +267,7 @@ class Desktop {
 
 async function rememberAccent(accent) {
   try {
+    if (!api?.storage?.local) return;
     const { accent: old } = await api.storage.local.get("accent");
     if (JSON.stringify(old) !== JSON.stringify(accent)) await api.storage.local.set({ accent });
   } catch {

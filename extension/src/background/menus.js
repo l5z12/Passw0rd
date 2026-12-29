@@ -31,10 +31,25 @@ function create(props) {
 }
 
 async function build(url) {
+  if (!(await settings.load()).contextMenu) {
+    await menus.removeAll();
+    return;
+  }
+  let state = await desktop.refresh();
+  let logins = [];
+  if (state.phase === "unlocked" && webUrl(url)) {
+    try {
+      const r = await desktop.match(url);
+      if (r.locked) state = desktop.state;
+      else logins = r.logins;
+    } catch {
+      // Refresh/error handlers may have moved desktop.state to "error" or "unpaired".
+      state = desktop.state;
+    }
+  }
+  // Remove and recreate only after IPC finishes so the menu is never left empty mid-request.
   await menus.removeAll();
-  if (!(await settings.load()).contextMenu) return;
   await create({ id: ROOT, title: "Passw0rd" });
-  const state = await desktop.refresh();
   const sub = (props) => create({ parentId: ROOT, ...props });
   switch (state.phase) {
     case "error":
@@ -52,14 +67,6 @@ async function build(url) {
       return;
     default:
       break;
-  }
-  let logins = [];
-  if (webUrl(url)) {
-    try {
-      logins = (await desktop.match(url)).logins;
-    } catch {
-      // Shown as "none".
-    }
   }
   const usable = logins.filter((l) => !l.reprompt);
   const title = (l) => label(l.username ? `${l.name} (${l.username})` : l.name);
@@ -90,10 +97,26 @@ async function build(url) {
   await sub({ id: "show", title: "Open Passw0rd" });
 }
 
-let queue = Promise.resolve();
+let running = null;
+let pendingUrl = undefined;
+let hasPending = false;
 export function rebuild(url) {
-  queue = queue.then(() => build(url)).catch(() => {});
-  return queue;
+  pendingUrl = url;
+  hasPending = true;
+  if (!running) {
+    running = (async () => {
+      try {
+        while (hasPending) {
+          const next = pendingUrl;
+          hasPending = false;
+          await build(next).catch(() => {});
+        }
+      } finally {
+        running = null;
+      }
+    })();
+  }
+  return running;
 }
 
 let timer = 0;
@@ -113,6 +136,7 @@ async function clicked(info, tab) {
   const url = info.frameUrl || info.pageUrl || tab?.url;
   try {
     if (id.startsWith("fill|")) {
+      if (tab?.id == null || tab.id < 0) return;
       const [, vault, item] = id.split("|");
       const n = await fillLogin(tab, { vault, id: item }, { target: { frameId, url, anchor: "context" } });
       if (n === 0) notify(TEXT.no_fields);
@@ -127,6 +151,7 @@ async function clicked(info, tab) {
     } else if (id === "new-login") {
       await desktop.callFresh("new_login", { url });
     } else if (id === "generate") {
+      if (tab?.id == null || tab.id < 0) return;
       const r = await sendToFrame(tab.id, frameId, { t: "open-menu", anchor: "context", mode: "generator" });
       if (!r?.opened) notify(TEXT.no_password_field);
     } else if (id === "show") {
