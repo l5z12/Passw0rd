@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Passw0rd",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Fill logins from the Passw0rd desktop app: suggestions in login fields, the right-click menu and the toolbar.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw3KH/yfwatvIQRtX8AKjKiVZClvTs4oCzqCRjcNiCZ7yzk8EaMg0J+B1BiPIG7du/YyfeEOa7Xhx3BA5TMmFy5cfIFbZXJQ/c3Eta9Eg0btDHByTsgqMytaIAYwqjbPJoX7RkkDiTM5wWSlenIBWttqbD7NgwUBgJIwp5z5fQuD1C4etPvab9pbDwla7jm9Abo3hKwpcdM+IPis/1zgnq3S4e3Vsr4yRBeUQOWV4F7cE0iVxZdMd91j5k4UvNAzH5Bna6QstXT7Oj/JCkl5TeUfJCkBOJ+9ChhPht97tjIZbdrTBrntHXcVIWr4txKCu4YxYdcLtjchjx01/+H3dkQIDAQAB",
   "minimum_chrome_version": "130",
