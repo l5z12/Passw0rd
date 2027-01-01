@@ -12,8 +12,8 @@ use passw0rd_proto::v1::{
 };
 use passw0rd_vault::document::{self, PASSWORD_HISTORY_MAX};
 use passw0rd_vault::local_unlock::{
-    DeviceProtector, GuardError, HARDWARE_YUBIKEY, HardwareChallenge, LocalUnlockStore,
-    PIN_MAX_ATTEMPTS, PinGuard, PinStorage,
+    DeviceProtector, GuardError, HARDWARE_FIDO2, HARDWARE_YUBIKEY, HardwareChallenge,
+    LocalUnlockStore, PIN_MAX_ATTEMPTS, PinGuard, PinStorage,
 };
 use passw0rd_vault::session::LocalVault;
 use passw0rd_vault::{Result, VaultError, format::VaultFile};
@@ -1095,5 +1095,250 @@ fn unsafe_vault_ids_cannot_escape_unlock_directory() {
             victim.exists(),
             "unsafe vault id {bad_id:?} must not delete outside files"
         );
+    }
+}
+
+/// Wire-compatible mirrors of `local_unlock`'s internal protobuf types for testing partial record
+/// corruption on disk without exposing internal types from the library.
+#[derive(Clone, PartialEq, prost::Message)]
+struct TestWrappedKey {
+    #[prost(bytes = "vec", tag = "1")]
+    nonce: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    wrapped: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TestPinRecord {
+    #[prost(bytes = "vec", tag = "1")]
+    salt: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    memory_kib: u32,
+    #[prost(uint32, tag = "3")]
+    iterations: u32,
+    #[prost(uint32, tag = "4")]
+    parallelism: u32,
+    #[prost(message, optional, tag = "5")]
+    key: Option<TestWrappedKey>,
+    #[prost(uint32, tag = "6")]
+    failed_attempts: u32,
+    #[prost(string, tag = "7")]
+    guard_key: String,
+    #[prost(bytes = "vec", tag = "8")]
+    guard_sealed: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TestHelloRecord {
+    #[prost(bytes = "vec", tag = "1")]
+    challenge: Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    key: Option<TestWrappedKey>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TestHardwareRecord {
+    #[prost(message, optional, tag = "1")]
+    challenge: Option<HardwareChallenge>,
+    #[prost(message, optional, tag = "2")]
+    key: Option<TestWrappedKey>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TestDeviceRecord {
+    #[prost(string, tag = "1")]
+    vault_id: String,
+    #[prost(message, optional, tag = "2")]
+    pin: Option<TestPinRecord>,
+    #[prost(message, optional, tag = "3")]
+    hello: Option<TestHelloRecord>,
+    #[prost(message, optional, tag = "4")]
+    hardware: Option<TestHardwareRecord>,
+}
+
+fn read_device_record(path: &Path) -> TestDeviceRecord {
+    use prost::Message;
+    let sealed = std::fs::read(path).unwrap();
+    let plain = XorProtector.unprotect(&sealed).unwrap();
+    TestDeviceRecord::decode(plain.as_slice()).unwrap()
+}
+
+fn write_device_record(path: &Path, rec: &TestDeviceRecord) {
+    use prost::Message;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let sealed = XorProtector.protect(&rec.encode_to_vec()).unwrap();
+    std::fs::write(path, sealed).unwrap();
+}
+
+#[test]
+fn method_specific_corruption_resets_only_that_method() {
+    let dir = TempDir::new("partial-corrupt");
+    let (v, _, _) = create(&dir, "P");
+    let id = v.id().to_owned();
+    let key = v.vault_key().unwrap().duplicate();
+    let record_path = dir.0.join("unlock").join(format!("{id}.unlock"));
+    let tpm = std::sync::Arc::new(FakeTpm::default());
+    let mut s = guarded_store(&dir.0, &tpm);
+    let hello_ch = LocalUnlockStore::new_hello_challenge().unwrap();
+    let hello_sig = vec![0x42u8; 256];
+
+    // Valid Hello + malformed hardware (unsupported kind) -> disabling hardware preserves Hello.
+    s.enable_hello(&id, &hello_ch, &hello_sig, &key).unwrap();
+    let mut rec = read_device_record(&record_path);
+    rec.hardware = Some(TestHardwareRecord {
+        challenge: Some(HardwareChallenge {
+            kind: 99,
+            challenge: vec![1u8; 32],
+            ..HardwareChallenge::default()
+        }),
+        key: Some(TestWrappedKey {
+            nonce: vec![0u8; 12],
+            wrapped: vec![0u8; 48],
+        }),
+    });
+    write_device_record(&record_path, &rec);
+    assert!(!s.hardware_enabled(&id));
+    assert!(matches!(
+        s.hardware_challenge(&id),
+        Err(VaultError::Corrupt("hardware key record"))
+    ));
+    s.disable_hardware(&id).unwrap();
+    assert_eq!(s.status(&id), (false, true));
+    assert!(s.unlock_hello(&id, &hello_sig).is_ok());
+
+    // Valid Hello + malformed PIN with TPM guard key -> disabling PIN deletes the guard key and
+    // preserves Hello.
+    tpm.keys.lock().unwrap().insert(
+        "Passw0rd PIN deadbeef".into(),
+        (vec![0u8; 32], vec![0u8; 32]),
+    );
+    let mut rec = read_device_record(&record_path);
+    rec.pin = Some(TestPinRecord {
+        salt: vec![1u8; 16],
+        memory_kib: 0, // invalid KDF params
+        iterations: 0,
+        parallelism: 0,
+        key: Some(TestWrappedKey {
+            nonce: vec![0u8; 12],
+            wrapped: vec![0u8; 48],
+        }),
+        failed_attempts: 0,
+        guard_key: "Passw0rd PIN deadbeef".into(),
+        guard_sealed: b"sealed".to_vec(),
+    });
+    write_device_record(&record_path, &rec);
+    assert!(matches!(
+        s.unlock_pin(&id, b"1234"),
+        Err(VaultError::Corrupt("PIN record"))
+    ));
+    s.disable_pin(&id).unwrap();
+    assert!(
+        !tpm.keys
+            .lock()
+            .unwrap()
+            .contains_key("Passw0rd PIN deadbeef"),
+        "disabling corrupt PIN must delete its TPM guard key"
+    );
+    assert_eq!(s.status(&id), (false, true));
+    assert!(s.unlock_hello(&id, &hello_sig).is_ok());
+
+    // Valid PIN + malformed Hello (short challenge) -> disabling Hello preserves PIN.
+    s.set_pin(&id, b"2468", &key, true).unwrap();
+    let mut rec = read_device_record(&record_path);
+    rec.hello = Some(TestHelloRecord {
+        challenge: vec![0u8; 4],
+        key: Some(TestWrappedKey {
+            nonce: vec![0u8; 12],
+            wrapped: vec![0u8; 48],
+        }),
+    });
+    write_device_record(&record_path, &rec);
+    assert_eq!(s.status(&id), (true, false));
+    assert!(matches!(
+        s.hello_challenge(&id),
+        Err(VaultError::Corrupt("unlock record"))
+    ));
+    s.disable_hello(&id).unwrap();
+    assert_eq!(s.status(&id), (true, false));
+    assert!(s.unlock_pin(&id, b"2468").is_ok());
+}
+
+#[test]
+fn malformed_hardware_variants_are_rejected_as_corrupt() {
+    let dir = TempDir::new("bad-hw");
+    let id = "vault-hw";
+    let record_path = dir.0.join("unlock").join(format!("{id}.unlock"));
+    let s = store(&dir.0);
+    let valid_key = Some(TestWrappedKey {
+        nonce: vec![0u8; 12],
+        wrapped: vec![0u8; 48],
+    });
+    let cases = [
+        TestHardwareRecord {
+            challenge: None,
+            key: valid_key.clone(),
+        },
+        TestHardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: HARDWARE_YUBIKEY,
+                challenge: vec![1u8; 32],
+                yubikey_slot: 1,
+                ..HardwareChallenge::default()
+            }),
+            key: None,
+        },
+        TestHardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: 42,
+                challenge: vec![1u8; 32],
+                ..HardwareChallenge::default()
+            }),
+            key: valid_key.clone(),
+        },
+        TestHardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: HARDWARE_YUBIKEY,
+                challenge: vec![1u8; 32],
+                yubikey_slot: 0,
+                ..HardwareChallenge::default()
+            }),
+            key: valid_key.clone(),
+        },
+        TestHardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: HARDWARE_FIDO2,
+                challenge: vec![1u8; 32],
+                credential_id: Vec::new(),
+                ..HardwareChallenge::default()
+            }),
+            key: valid_key.clone(),
+        },
+        TestHardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: HARDWARE_FIDO2,
+                challenge: vec![1u8; 16],
+                credential_id: vec![2u8; 16],
+                ..HardwareChallenge::default()
+            }),
+            key: valid_key,
+        },
+    ];
+
+    for hw in cases {
+        write_device_record(
+            &record_path,
+            &TestDeviceRecord {
+                vault_id: id.to_owned(),
+                hardware: Some(hw),
+                ..TestDeviceRecord::default()
+            },
+        );
+        assert!(!s.hardware_enabled(id));
+        assert!(matches!(
+            s.hardware_challenge(id),
+            Err(VaultError::Corrupt("hardware key record"))
+        ));
     }
 }
