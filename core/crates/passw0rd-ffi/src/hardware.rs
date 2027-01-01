@@ -35,11 +35,17 @@ fn client_data(kind: &str) -> Result<Vec<u8>> {
 pub(crate) fn respond(ch: &HardwareChallenge, hwnd: u64) -> Result<Zeroizing<Vec<u8>>> {
     match ch.kind {
         HARDWARE_YUBIKEY => {
+            if ch.challenge.len() != 32 || !(1..=2).contains(&ch.yubikey_slot) {
+                return Err(VaultError::Corrupt("hardware key record"));
+            }
             passw0rd_win::yubikey::hmac_sha1(ch.yubikey_serial, ch.yubikey_slot, &ch.challenge)
                 .map(|r| Zeroizing::new(r.to_vec()))
                 .map_err(failed)
         }
         HARDWARE_FIDO2 => {
+            if ch.credential_id.is_empty() {
+                return Err(VaultError::Corrupt("hardware key record"));
+            }
             let input: [u8; 32] = ch
                 .challenge
                 .as_slice()
@@ -76,7 +82,7 @@ pub(crate) fn respond(ch: &HardwareChallenge, hwnd: u64) -> Result<Zeroizing<Vec
                     )
                 })
         }
-        _ => Err(VaultError::Invalid("unknown kind of hardware key".into())),
+        _ => Err(VaultError::Corrupt("hardware key record")),
     }
 }
 

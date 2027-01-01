@@ -296,7 +296,13 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
         }
         Op::SetHardwareUnlock(r) => {
             if !r.enable {
-                state.vaults().unlock.disable_hardware(&r.vault_id)?;
+                {
+                    let mut v = state.vaults();
+                    if !v.contains(&r.vault_id) {
+                        return Err(VaultError::NotFound.into());
+                    }
+                    v.unlock.disable_hardware(&r.vault_id)?;
+                }
                 forget_unused_local_key(state, &r.vault_id)?;
                 return vault_info(state, &r.vault_id);
             }
@@ -308,6 +314,9 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             // Touch, PIN or the Windows prompt can take a while: no registry lock meanwhile.
             let (challenge, response) = hardware::enroll(&choice, r.hwnd)?;
             let mut v = state.vaults();
+            if !v.contains(&r.vault_id) {
+                return Err(VaultError::NotFound.into());
+            }
             v.unlock
                 .enable_hardware(&r.vault_id, challenge, &response, &key)?;
             Ok(R::Vault(v.info(&r.vault_id)?))
@@ -628,13 +637,25 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
             Ok(R::Vault(v.info(&r.vault_id)?))
         }
         Op::DisablePin(r) => {
-            state.vaults().unlock.disable_pin(&r.vault_id)?;
+            {
+                let mut v = state.vaults();
+                if !v.contains(&r.vault_id) {
+                    return Err(VaultError::NotFound.into());
+                }
+                v.unlock.disable_pin(&r.vault_id)?;
+            }
             forget_unused_local_key(state, &r.vault_id)?;
             vault_info(state, &r.vault_id)
         }
         Op::SetHello(r) => {
             if !r.enable {
-                state.vaults().unlock.disable_hello(&r.vault_id)?;
+                {
+                    let mut v = state.vaults();
+                    if !v.contains(&r.vault_id) {
+                        return Err(VaultError::NotFound.into());
+                    }
+                    v.unlock.disable_hello(&r.vault_id)?;
+                }
                 forget_unused_local_key(state, &r.vault_id)?;
                 return vault_info(state, &r.vault_id);
             }
@@ -653,6 +674,9 @@ fn handle_op(state: &Arc<State>, request: Request) -> Result<R, Failure> {
                 )?
             };
             let mut v = state.vaults();
+            if !v.contains(&r.vault_id) {
+                return Err(VaultError::NotFound.into());
+            }
             v.unlock
                 .enable_hello(&r.vault_id, &challenge, &signature, &key)?;
             Ok(R::Vault(v.info(&r.vault_id)?))
@@ -1325,10 +1349,8 @@ fn forget_unused_local_key(state: &State, vault_id: &str) -> Result<(), Failure>
     Ok(())
 }
 
-/// Drops a damaged or unreadable device unlock record and asks the user to set it up again.
-fn reset_corrupt_unlock(state: &State, vault_id: &str, next_step: &str) -> Failure {
-    let _ = state.vaults().unlock.forget(vault_id);
-    let _ = forget_unused_local_key(state, vault_id);
+/// User-facing guidance returned after a damaged unlock method has been cleaned up.
+fn corrupt_unlock_error(next_step: &str) -> Failure {
     fail(
         ErrorCode::InvalidArgument,
         format!(
@@ -1354,6 +1376,9 @@ fn vault_policy(state: &State, vault_id: &str) -> crate::core::SecureDesktopFlag
 fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Result<R, Failure> {
     use unlock_vault_request::Method;
     let id = r.vault_id;
+    if !state.vaults().contains(&id) {
+        return Err(VaultError::NotFound.into());
+    }
     let bitwarden = account(state, &id);
     let policy = vault_policy(state, &id);
     match r.method.ok_or_else(|| invalid("choose how to unlock"))? {
@@ -1404,13 +1429,25 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
                 return Err(pin_not_allowed());
             }
             let pin = secure_text(Some(&input))?;
-            let unlocked = state.vaults().unlock.unlock_pin(&id, pin.as_bytes());
+            let unlocked = {
+                let mut v = state.vaults();
+                match v.unlock.unlock_pin(&id, pin.as_bytes()) {
+                    Ok(key) => Ok(key),
+                    Err(VaultError::Corrupt(_)) => {
+                        // Reset atomically under the vault lock, affecting only PIN when other
+                        // methods in the record remain readable (or removing an unreadable file).
+                        v.unlock.disable_pin(&id)?;
+                        Err(())
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             let key = match unlocked {
                 Ok(key) => key,
-                Err(VaultError::Corrupt(_)) => {
-                    return Err(reset_corrupt_unlock(state, &id, "set the PIN again"));
+                Err(()) => {
+                    forget_unused_local_key(state, &id)?;
+                    return Err(corrupt_unlock_error("set the PIN again"));
                 }
-                Err(e) => return Err(e.into()),
             };
             match bitwarden {
                 Some(a) => bw::unlock_local(state, &id, a, &key)?,
@@ -1418,47 +1455,102 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             }
         }
         Method::HardwareUnlock(_) => {
-            let challenge = state.vaults().unlock.hardware_challenge(&id);
+            let disable_matching_hardware =
+                |state: &State,
+                 id: &str,
+                 expected: &passw0rd_vault::local_unlock::HardwareChallenge|
+                 -> Result<bool, Failure> {
+                    let disabled = {
+                        let mut v = state.vaults();
+                        match v.unlock.hardware_challenge(id) {
+                            Err(VaultError::Corrupt(_)) => {
+                                v.unlock.disable_hardware(id)?;
+                                true
+                            }
+                            Ok(Some(current)) if current == *expected => {
+                                v.unlock.disable_hardware(id)?;
+                                true
+                            }
+                            Ok(_) => false,
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    if disabled {
+                        forget_unused_local_key(state, id)?;
+                    }
+                    Ok(disabled)
+                };
+            let challenge = {
+                let mut v = state.vaults();
+                match v.unlock.hardware_challenge(&id) {
+                    Ok(Some(challenge)) => Ok(challenge),
+                    Ok(None) => {
+                        return Err(fail(
+                            ErrorCode::NotFound,
+                            "no hardware key is set up for this vault",
+                        ));
+                    }
+                    Err(VaultError::Corrupt(_)) => {
+                        v.unlock.disable_hardware(&id)?;
+                        Err(())
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             let challenge = match challenge {
-                Ok(Some(challenge)) => challenge,
-                Ok(None) => {
-                    return Err(fail(
-                        ErrorCode::NotFound,
-                        "no hardware key is set up for this vault",
-                    ));
+                Ok(challenge) => challenge,
+                Err(()) => {
+                    forget_unused_local_key(state, &id)?;
+                    return Err(corrupt_unlock_error("set up hardware key unlock again"));
                 }
-                Err(VaultError::Corrupt(_)) => {
-                    return Err(reset_corrupt_unlock(
-                        state,
-                        &id,
-                        "set up hardware key unlock again",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
             };
             // The key may wait for a touch or a PIN: do not hold the registry meanwhile.
             let response = match hardware::respond(&challenge, r.hwnd) {
                 Ok(response) => response,
                 Err(VaultError::Corrupt(_)) => {
-                    return Err(reset_corrupt_unlock(
-                        state,
-                        &id,
-                        "set up hardware key unlock again",
-                    ));
+                    let reset = disable_matching_hardware(state, &id, &challenge)?;
+                    return Err(if reset {
+                        corrupt_unlock_error("set up hardware key unlock again")
+                    } else {
+                        fail(
+                            ErrorCode::InvalidArgument,
+                            "Hardware key unlock changed while unlocking. Try again.",
+                        )
+                    });
                 }
                 Err(e) => return Err(e.into()),
             };
-            let unlocked = state.vaults().unlock.unlock_hardware(&id, &response);
+            let unlocked = {
+                let mut v = state.vaults();
+                match v.unlock.unlock_hardware(&id, &response) {
+                    Ok(key) => Ok(key),
+                    Err(VaultError::Corrupt(_)) => {
+                        let should_disable = match v.unlock.hardware_challenge(&id) {
+                            Err(VaultError::Corrupt(_)) => true,
+                            Ok(Some(current)) => current == challenge,
+                            Ok(None) => false,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if should_disable {
+                            v.unlock.disable_hardware(&id)?;
+                        }
+                        Err(should_disable)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             let key = match unlocked {
                 Ok(key) => key,
-                Err(VaultError::Corrupt(_)) => {
-                    return Err(reset_corrupt_unlock(
-                        state,
-                        &id,
-                        "set up hardware key unlock again",
+                Err(true) => {
+                    forget_unused_local_key(state, &id)?;
+                    return Err(corrupt_unlock_error("set up hardware key unlock again"));
+                }
+                Err(false) => {
+                    return Err(fail(
+                        ErrorCode::InvalidArgument,
+                        "Hardware key unlock changed while unlocking. Try again.",
                     ));
                 }
-                Err(e) => return Err(e.into()),
             };
             match bitwarden {
                 Some(a) => bw::unlock_local(state, &id, a, &key)?,
@@ -1466,59 +1558,68 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             }
         }
         Method::WindowsHello(_) => {
-            let disable_matching_hello = |state: &State, id: &str, expected: Option<[u8; 32]>| {
-                let disabled = {
-                    let mut v = state.vaults();
-                    match (expected, v.unlock.hello_challenge(id)) {
-                        (_, Err(VaultError::Corrupt(_))) => {
-                            let _ = v.unlock.forget(id);
-                            true
+            let disable_matching_hello =
+                |state: &State, id: &str, expected: Option<[u8; 32]>| -> Result<bool, Failure> {
+                    let disabled = {
+                        let mut v = state.vaults();
+                        match (expected, v.unlock.hello_challenge(id)) {
+                            (_, Err(VaultError::Corrupt(_))) => {
+                                v.unlock.disable_hello(id)?;
+                                true
+                            }
+                            (None, Ok(_)) => {
+                                v.unlock.disable_hello(id)?;
+                                true
+                            }
+                            (Some(c), Ok(Some(current))) if current == c => {
+                                v.unlock.disable_hello(id)?;
+                                true
+                            }
+                            (Some(_), Ok(_)) => false,
+                            (_, Err(e)) => return Err(e.into()),
                         }
-                        (None, _) => {
-                            let _ = v.unlock.disable_hello(id);
-                            true
-                        }
-                        (Some(c), Ok(Some(current))) if current == c => {
-                            let _ = v.unlock.disable_hello(id);
-                            true
-                        }
-                        _ => false,
+                    };
+                    if disabled {
+                        forget_unused_local_key(state, id)?;
                     }
+                    Ok(disabled)
                 };
-                if disabled {
-                    let _ = forget_unused_local_key(state, id);
+            let disable_stale =
+                |state: &State, id: &str, expected: Option<[u8; 32]>| -> Result<Failure, Failure> {
+                    let disabled = disable_matching_hello(state, id, expected)?;
+                    Ok(fail(
+                        ErrorCode::InvalidArgument,
+                        if disabled {
+                            "Windows Hello unlock no longer matches this vault and was turned off. \
+                             Unlock with your master password, then turn Windows Hello on again."
+                        } else {
+                            "Windows Hello unlock changed while unlocking. Try again."
+                        },
+                    ))
+                };
+            let challenge = {
+                let mut v = state.vaults();
+                match v.unlock.hello_challenge(&id) {
+                    Ok(Some(challenge)) => Ok(challenge),
+                    Ok(None) => {
+                        return Err(fail(
+                            ErrorCode::NotFound,
+                            "Windows Hello is not enabled for this vault",
+                        ));
+                    }
+                    Err(VaultError::Corrupt(_)) => {
+                        v.unlock.disable_hello(&id)?;
+                        Err(())
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             };
-            let disable_stale = |state: &State, id: &str, expected: Option<[u8; 32]>| {
-                disable_matching_hello(state, id, expected);
-                fail(
-                    ErrorCode::InvalidArgument,
-                    "Windows Hello unlock no longer matches this vault and was turned off. \
-                     Unlock with your master password, then turn Windows Hello on again.",
-                )
-            };
-            let challenge_result = {
-                let v = state.vaults();
-                let had_hello = v.unlock.status(&id).1;
-                (had_hello, v.unlock.hello_challenge(&id))
-            };
-            let challenge = match challenge_result {
-                (_, Ok(Some(challenge))) => challenge,
-                (true, Ok(None)) => return Err(disable_stale(state, &id, None)),
-                (false, Ok(None)) => {
-                    return Err(fail(
-                        ErrorCode::NotFound,
-                        "Windows Hello is not enabled for this vault",
-                    ));
+            let challenge = match challenge {
+                Ok(challenge) => challenge,
+                Err(()) => {
+                    forget_unused_local_key(state, &id)?;
+                    return Err(corrupt_unlock_error("turn Windows Hello on again"));
                 }
-                (_, Err(VaultError::Corrupt(_))) => {
-                    return Err(reset_corrupt_unlock(
-                        state,
-                        &id,
-                        "turn Windows Hello on again",
-                    ));
-                }
-                (_, Err(e)) => return Err(e.into()),
             };
             let signature = {
                 let _one_at_a_time = crate::core::hello_prompt();
@@ -1531,29 +1632,54 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
             let signature = match signature {
                 Ok(sig) => sig,
                 Err(passw0rd_win::hello::HelloError::KeyMissing) => {
-                    disable_matching_hello(state, &id, Some(challenge));
+                    let disabled = disable_matching_hello(state, &id, Some(challenge))?;
                     return Err(fail(
                         ErrorCode::NotFound,
-                        "Windows Hello unlock was turned off because its key on this PC is gone. \
-                         Unlock with your master password, then turn Windows Hello on again.",
+                        if disabled {
+                            "Windows Hello unlock was turned off because its key on this PC is gone. \
+                             Unlock with your master password, then turn Windows Hello on again."
+                        } else {
+                            "Windows Hello unlock changed while unlocking. Try again."
+                        },
                     ));
                 }
                 Err(e) => return Err(e.into()),
             };
-            let unwrapped = state.vaults().unlock.unlock_hello(&id, &signature);
+            let unwrapped = {
+                let mut v = state.vaults();
+                match v.unlock.unlock_hello(&id, &signature) {
+                    Ok(key) => Ok(key),
+                    Err(VaultError::Corrupt(_)) => {
+                        let should_disable = match v.unlock.hello_challenge(&id) {
+                            Err(VaultError::Corrupt(_)) => true,
+                            Ok(Some(current)) => current == challenge,
+                            Ok(None) => false,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if should_disable {
+                            v.unlock.disable_hello(&id)?;
+                        }
+                        Err(should_disable)
+                    }
+                    Err(VaultError::Authentication | VaultError::NotFound) => {
+                        drop(v);
+                        return Err(disable_stale(state, &id, Some(challenge))?);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             let key = match unwrapped {
                 Ok(key) => key,
-                Err(VaultError::Corrupt(_)) => {
-                    return Err(reset_corrupt_unlock(
-                        state,
-                        &id,
-                        "turn Windows Hello on again",
+                Err(true) => {
+                    forget_unused_local_key(state, &id)?;
+                    return Err(corrupt_unlock_error("turn Windows Hello on again"));
+                }
+                Err(false) => {
+                    return Err(fail(
+                        ErrorCode::InvalidArgument,
+                        "Windows Hello unlock changed while unlocking. Try again.",
                     ));
                 }
-                Err(VaultError::Authentication | VaultError::NotFound) => {
-                    return Err(disable_stale(state, &id, Some(challenge)));
-                }
-                Err(e) => return Err(e.into()),
             };
             let unlocked = match bitwarden {
                 Some(a) => bw::unlock_local(state, &id, a, &key),
@@ -1568,7 +1694,7 @@ fn unlock(state: &Arc<State>, r: passw0rd_proto::v1::UnlockVaultRequest) -> Resu
                     err.code,
                     ErrorCode::AuthenticationFailed | ErrorCode::InvalidArgument
                 ) {
-                    return Err(disable_stale(state, &id, Some(challenge)));
+                    return Err(disable_stale(state, &id, Some(challenge))?);
                 }
                 return Err(err);
             }
@@ -1831,12 +1957,12 @@ mod tests {
         let state = Arc::new(crate::core::State::for_tests(&data_dir));
 
         let send = |op: Op| super::dispatch(&state, Request { op: Some(op) }).result;
+        // `create_with` marks buffers as secure-desktop so concurrent unit tests exercising
+        // `SecureDesktopGuard` in the same binary cannot wipe them.
         let typed = |text: &str| {
-            let id = crate::secure_input::create();
-            for unit in text.encode_utf16() {
-                assert!(crate::secure_input::push(id, unit) >= 0);
-            }
-            id
+            crate::secure_input::create_with(passw0rd_crypto::Zeroizing::new(
+                text.encode_utf16().collect(),
+            ))
         };
 
         let pw = typed("correct horse battery staple");
@@ -1944,8 +2070,146 @@ mod tests {
             );
         }
 
+        // Unknown / traversal vault IDs cannot delete arbitrary `.unlock` files outside `unlock/`.
+        let victim = data_dir.join("victim.unlock");
+        std::fs::write(&victim, b"unreadable-outside-file").unwrap();
+        for op in [
+            Op::DisablePin(DisablePinRequest {
+                vault_id: "../victim".into(),
+            }),
+            Op::SetHello(SetHelloRequest {
+                vault_id: "../victim".into(),
+                enable: false,
+                hwnd: 0,
+            }),
+            Op::SetHardwareUnlock(SetHardwareUnlockRequest {
+                vault_id: "../victim".into(),
+                enable: false,
+                key: None,
+                hwnd: 0,
+            }),
+            Op::UnlockVault(UnlockVaultRequest {
+                vault_id: "../victim".into(),
+                method: Some(unlock_vault_request::Method::WindowsHello(true)),
+                hwnd: 0,
+                ..Default::default()
+            }),
+            Op::UnlockVault(UnlockVaultRequest {
+                vault_id: "../victim".into(),
+                method: Some(unlock_vault_request::Method::HardwareUnlock(true)),
+                hwnd: 0,
+                ..Default::default()
+            }),
+            Op::UnlockVault(UnlockVaultRequest {
+                vault_id: "../victim".into(),
+                method: Some(unlock_vault_request::Method::Pin(SecureInputRef {
+                    id: pin,
+                })),
+                hwnd: 0,
+                ..Default::default()
+            }),
+        ] {
+            let Some(R::Error(err)) = send(op) else {
+                panic!("expected NotFound for traversal vault_id");
+            };
+            assert_eq!(err.code, ErrorCode::NotFound as i32, "{err:?}");
+            assert!(victim.exists());
+        }
+
+        // If removing a corrupt record fails (e.g. another handle blocks deletion on Windows),
+        // propagate the I/O error instead of claiming recovery succeeded.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            write_corrupt();
+            let _lock_delete = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&record_path)
+                .unwrap();
+            let Some(R::Error(err)) = send(Op::UnlockVault(UnlockVaultRequest {
+                vault_id: vid.clone(),
+                method: Some(unlock_vault_request::Method::WindowsHello(true)),
+                hwnd: 0,
+                ..Default::default()
+            })) else {
+                panic!("expected Io error when corrupt record cannot be removed");
+            };
+            assert_eq!(err.code, ErrorCode::Io as i32, "{err:?}");
+            assert!(record_path.exists());
+        }
+        let _ = std::fs::remove_file(&record_path);
+
+        // A corrupt on-disk record reset via Hello or hardware unlock must not erase an
+        // independently valid session-only (ephemeral) PIN.
+        assert!(matches!(
+            send(Op::UnlockVault(UnlockVaultRequest {
+                vault_id: vid.clone(),
+                method: Some(unlock_vault_request::Method::Password(SecureInputRef {
+                    id: pw,
+                })),
+                hwnd: 0,
+                ..Default::default()
+            })),
+            Some(R::Vault(_))
+        ));
+        let eph_pin = typed("1357");
+        assert!(matches!(
+            send(Op::SetPin(SetPinRequest {
+                vault_id: vid.clone(),
+                pin: Some(SecureInputRef { id: eph_pin }),
+                persist: false,
+            })),
+            Some(R::Vault(_))
+        ));
+        assert!(matches!(
+            send(Op::LockVault(LockVaultRequest {
+                vault_id: vid.clone(),
+            })),
+            Some(R::Ok(_))
+        ));
+        for method in [
+            unlock_vault_request::Method::WindowsHello(true),
+            unlock_vault_request::Method::HardwareUnlock(true),
+        ] {
+            write_corrupt();
+            let Some(R::Error(err)) = send(Op::UnlockVault(UnlockVaultRequest {
+                vault_id: vid.clone(),
+                method: Some(method),
+                hwnd: 0,
+                ..Default::default()
+            })) else {
+                panic!("expected reset error");
+            };
+            assert_eq!(err.code, ErrorCode::InvalidArgument as i32, "{err:?}");
+            assert!(!record_path.exists());
+        }
+        let Some(R::Vault(unlocked)) = send(Op::UnlockVault(UnlockVaultRequest {
+            vault_id: vid.clone(),
+            method: Some(unlock_vault_request::Method::Pin(SecureInputRef {
+                id: eph_pin,
+            })),
+            hwnd: 0,
+            ..Default::default()
+        })) else {
+            panic!("session-only PIN should remain usable after corrupt disk reset");
+        };
+        assert!(unlocked.unlocked);
+
+        // Unsupported stored hardware kind is classified as Corrupt, not Invalid.
+        let bad_hw = passw0rd_vault::local_unlock::HardwareChallenge {
+            kind: 99,
+            challenge: vec![1u8; 32],
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::hardware::respond(&bad_hw, 0),
+            Err(passw0rd_vault::VaultError::Corrupt("hardware key record"))
+        ));
+
         let _ = crate::secure_input::free(pw);
         let _ = crate::secure_input::free(pin);
+        let _ = crate::secure_input::free(eph_pin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

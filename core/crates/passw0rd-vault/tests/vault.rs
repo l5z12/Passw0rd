@@ -1042,3 +1042,58 @@ fn corrupt_device_record_recovers_on_enable_and_disable() {
     ));
     assert!(matches!(s.disable_hello(&id), Err(VaultError::Io(_))));
 }
+
+#[test]
+fn unsafe_vault_ids_cannot_escape_unlock_directory() {
+    let dir = TempDir::new("unsafe-id");
+    let (v, _, _) = create(&dir, "U");
+    let key = v.vault_key().unwrap().duplicate();
+    let unlock_dir = dir.0.join("unlock");
+    std::fs::create_dir_all(&unlock_dir).unwrap();
+    let victim = dir.0.join("victim.unlock");
+    std::fs::write(&victim, b"unreadable-outside-file").unwrap();
+
+    let mut s = LocalUnlockStore::new(unlock_dir, Box::new(TaggedProtector(b"DPAPI-v1:")));
+    let abs_victim = dir.0.join("victim").display().to_string();
+    let hello_ch = LocalUnlockStore::new_hello_challenge().unwrap();
+
+    for bad_id in [
+        "../victim",
+        "..\\victim",
+        abs_victim.as_str(),
+        "",
+        "a/b",
+        "a.b",
+    ] {
+        assert!(matches!(
+            s.disable_hello(bad_id),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(s.disable_pin(bad_id), Err(VaultError::Invalid(_))));
+        assert!(matches!(
+            s.disable_hardware(bad_id),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(s.forget(bad_id), Err(VaultError::Invalid(_))));
+        assert!(matches!(
+            s.enable_hello(bad_id, &hello_ch, &[0x42u8; 256], &key),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.set_pin(bad_id, b"2468", &key, true),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.hello_challenge(bad_id),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.hardware_challenge(bad_id),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(
+            victim.exists(),
+            "unsafe vault id {bad_id:?} must not delete outside files"
+        );
+    }
+}

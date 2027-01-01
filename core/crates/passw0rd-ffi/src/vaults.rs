@@ -217,6 +217,11 @@ impl Vaults {
         self.open.get_mut(id).ok_or(VaultError::NotFound)
     }
 
+    /// Whether `id` names an open local vault or a logged-in Bitwarden account.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.open.contains_key(id) || self.accounts.contains_key(id)
+    }
+
     /// The Bitwarden account with this vault id, if it is one.
     pub(crate) fn account(&self, id: &str) -> Option<SharedAccount> {
         self.accounts.get(id).cloned()

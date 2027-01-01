@@ -267,6 +267,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Only plain ASCII identifier characters are allowed in vault IDs so record paths can never
+/// escape [`LocalUnlockStore::dir`] via path separators, drive prefixes, or `..`.
+fn is_safe_vault_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_hardware_challenge(ch: &HardwareChallenge) -> bool {
+    if ch.challenge.len() != 32 {
+        return false;
+    }
+    match ch.kind {
+        HARDWARE_YUBIKEY => (1..=2).contains(&ch.yubikey_slot),
+        HARDWARE_FIDO2 => !ch.credential_id.is_empty(),
+        _ => false,
+    }
+}
+
 fn guard_message(e: &GuardError) -> VaultError {
     VaultError::Invalid(match e {
         GuardError::LockedOut => {
@@ -346,7 +367,7 @@ impl LocalUnlockStore {
 
     /// The vault key from a PIN record; `Authentication` for a wrong PIN.
     fn open_pin(&self, vault_id: &str, pin: &[u8], rec: &PinRecord) -> Result<ProtectedKey<32>> {
-        let wrapped = rec.key.as_ref().ok_or(VaultError::NotFound)?;
+        let wrapped = rec.key.as_ref().ok_or(VaultError::Corrupt("PIN record"))?;
         let stretched = pin_stretch(pin, rec)?;
         if rec.guard_key.is_empty() {
             let kek = hkdf_kek(&*stretched, vault_id, PIN_KEK_INFO)?;
@@ -386,17 +407,21 @@ impl LocalUnlockStore {
         }
         match self.load(vault_id).ok().and_then(|r| r.pin) {
             None => PinStorage::None,
+            Some(p) if p.key.is_none() => PinStorage::None,
             Some(p) if p.guard_key.is_empty() => PinStorage::Software,
             Some(_) => PinStorage::Guarded,
         }
     }
 
-    fn file(&self, vault_id: &str) -> PathBuf {
-        self.dir.join(format!("{vault_id}.unlock"))
+    fn file(&self, vault_id: &str) -> Result<PathBuf> {
+        if !is_safe_vault_id(vault_id) {
+            return Err(VaultError::Invalid("invalid vault id".into()));
+        }
+        Ok(self.dir.join(format!("{vault_id}.unlock")))
     }
 
     fn load(&self, vault_id: &str) -> Result<DeviceRecord> {
-        match fs::read(self.file(vault_id)) {
+        match fs::read(self.file(vault_id)?) {
             Ok(sealed) => {
                 let plain = self.protector.unprotect(&sealed)?;
                 let rec = DeviceRecord::decode(plain.as_slice())
@@ -430,7 +455,7 @@ impl LocalUnlockStore {
     }
 
     fn store(&self, rec: &DeviceRecord) -> Result<()> {
-        let path = self.file(&rec.vault_id);
+        let path = self.file(&rec.vault_id)?;
         if rec.pin.is_none() && rec.hello.is_none() && rec.hardware.is_none() {
             return match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -448,8 +473,11 @@ impl LocalUnlockStore {
     pub fn status(&self, vault_id: &str) -> (bool, bool) {
         let rec = self.load(vault_id).unwrap_or_default();
         (
-            rec.pin.is_some() || self.ephemeral_pins.contains_key(vault_id),
-            rec.hello.is_some(),
+            rec.pin.as_ref().is_some_and(|p| p.key.is_some())
+                || self.ephemeral_pins.contains_key(vault_id),
+            rec.hello
+                .as_ref()
+                .is_some_and(|h| h.key.is_some() && h.challenge.len() == 32),
         )
     }
 
@@ -489,10 +517,10 @@ impl LocalUnlockStore {
     }
 
     pub fn disable_pin(&mut self, vault_id: &str) -> Result<()> {
-        self.ephemeral_pins.remove(vault_id);
         let mut rec = self.load_or_reset(vault_id)?;
         let old = rec.pin.take();
         self.store(&rec)?;
+        self.ephemeral_pins.remove(vault_id);
         self.drop_guard_key(old.as_ref());
         Ok(())
     }
@@ -615,10 +643,15 @@ impl LocalUnlockStore {
 
     /// The challenge Hello must sign to unlock this vault, if Hello is enabled.
     pub fn hello_challenge(&self, vault_id: &str) -> Result<Option<[u8; 32]>> {
-        Ok(self
-            .load(vault_id)?
-            .hello
-            .and_then(|h| <[u8; 32]>::try_from(h.challenge.as_slice()).ok()))
+        let Some(hello) = self.load(vault_id)?.hello else {
+            return Ok(None);
+        };
+        if hello.key.is_none() {
+            return Err(VaultError::Corrupt("unlock record"));
+        }
+        let challenge = <[u8; 32]>::try_from(hello.challenge.as_slice())
+            .map_err(|_| VaultError::Corrupt("unlock record"))?;
+        Ok(Some(challenge))
     }
 
     pub fn unlock_hello(&self, vault_id: &str, signature: &[u8]) -> Result<ProtectedKey<32>> {
@@ -626,7 +659,9 @@ impl LocalUnlockStore {
         let kek = hkdf_kek(signature, vault_id, b"pw0vault/v1/local/hello")?;
         unwrap(
             &kek,
-            rec.key.as_ref().ok_or(VaultError::NotFound)?,
+            rec.key
+                .as_ref()
+                .ok_or(VaultError::Corrupt("unlock record"))?,
             vault_id.as_bytes(),
         )
     }
@@ -640,7 +675,7 @@ impl LocalUnlockStore {
     /// Whether a hardware key unlocks this vault on this device.
     #[must_use]
     pub fn hardware_enabled(&self, vault_id: &str) -> bool {
-        self.load(vault_id).is_ok_and(|r| r.hardware.is_some())
+        self.hardware_challenge(vault_id).ok().flatten().is_some()
     }
 
     /// Turns on unlocking with a hardware key. `response` is the key's answer to
@@ -652,7 +687,7 @@ impl LocalUnlockStore {
         response: &[u8],
         vault_key: &ProtectedKey<32>,
     ) -> Result<()> {
-        if response.len() < 20 || challenge.challenge.len() != 32 {
+        if response.len() < 20 || !is_valid_hardware_challenge(&challenge) {
             return Err(VaultError::Invalid(
                 "unexpected answer from the hardware key".into(),
             ));
@@ -668,7 +703,16 @@ impl LocalUnlockStore {
 
     /// What the hardware key must answer to unlock this vault, if enabled.
     pub fn hardware_challenge(&self, vault_id: &str) -> Result<Option<HardwareChallenge>> {
-        Ok(self.load(vault_id)?.hardware.and_then(|h| h.challenge))
+        let Some(hw) = self.load(vault_id)?.hardware else {
+            return Ok(None);
+        };
+        let Some(ch) = hw.challenge else {
+            return Err(VaultError::Corrupt("hardware key record"));
+        };
+        if hw.key.is_none() || !is_valid_hardware_challenge(&ch) {
+            return Err(VaultError::Corrupt("hardware key record"));
+        }
+        Ok(Some(ch))
     }
 
     pub fn unlock_hardware(&self, vault_id: &str, response: &[u8]) -> Result<ProtectedKey<32>> {
@@ -676,7 +720,9 @@ impl LocalUnlockStore {
         let kek = hkdf_kek(response, vault_id, b"pw0vault/v1/local/hardware")?;
         unwrap(
             &kek,
-            rec.key.as_ref().ok_or(VaultError::NotFound)?,
+            rec.key
+                .as_ref()
+                .ok_or(VaultError::Corrupt("hardware key record"))?,
             vault_id.as_bytes(),
         )
     }
@@ -689,13 +735,250 @@ impl LocalUnlockStore {
 
     /// Forget everything for a vault (e.g. after its password changed on another device).
     pub fn forget(&mut self, vault_id: &str) -> Result<()> {
-        self.ephemeral_pins.remove(vault_id);
+        let _ = self.file(vault_id)?;
         let old = self.load(vault_id).ok().and_then(|r| r.pin);
         self.store(&DeviceRecord {
             vault_id: vault_id.to_owned(),
             ..DeviceRecord::default()
         })?;
+        self.ephemeral_pins.remove(vault_id);
         self.drop_guard_key(old.as_ref());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct IdentityProtector;
+
+    impl DeviceProtector for IdentityProtector {
+        fn protect(&self, data: &[u8]) -> Result<Vec<u8>> {
+            Ok(data.to_vec())
+        }
+        fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+            Ok(Zeroizing::new(data.to_vec()))
+        }
+    }
+
+    struct RecordingGuard {
+        secrets: Mutex<HashMap<String, Vec<u8>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PinGuard for RecordingGuard {
+        fn seal(
+            &self,
+            name: &str,
+            _: &[u8; 32],
+            secret: &[u8; 32],
+        ) -> std::result::Result<Vec<u8>, GuardError> {
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), secret.to_vec());
+            Ok(b"sealed".to_vec())
+        }
+        fn unseal(
+            &self,
+            name: &str,
+            _: &[u8; 32],
+            _: &[u8],
+        ) -> std::result::Result<Zeroizing<Vec<u8>>, GuardError> {
+            self.secrets
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .map(Zeroizing::new)
+                .ok_or(GuardError::KeyMissing)
+        }
+        fn delete(&self, name: &str) {
+            self.secrets.lock().unwrap().remove(name);
+            self.deleted.lock().unwrap().push(name.to_owned());
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "p0-local-unlock-{name}-{}",
+            passw0rd_crypto::uuid_v4().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn method_specific_corruption_resets_only_that_method() {
+        let dir = temp_dir("partial");
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let mut store = LocalUnlockStore::new(dir.clone(), Box::new(IdentityProtector))
+            .with_pin_guard(Box::new(RecordingGuard {
+                secrets: Mutex::new(HashMap::new()),
+                deleted: Arc::clone(&deleted),
+            }));
+        let id = "vault-1";
+        let key = ProtectedKey::<32>::from_slice(&[9u8; 32]);
+        let hello_ch = LocalUnlockStore::new_hello_challenge().unwrap();
+        let hello_sig = vec![0x42u8; 256];
+
+        // Valid Hello + malformed hardware (unsupported kind) -> disabling hardware preserves Hello.
+        store.enable_hello(id, &hello_ch, &hello_sig, &key).unwrap();
+        let mut rec = store.load(id).unwrap();
+        rec.hardware = Some(HardwareRecord {
+            challenge: Some(HardwareChallenge {
+                kind: 99,
+                challenge: vec![1u8; 32],
+                ..HardwareChallenge::default()
+            }),
+            key: Some(WrappedKey {
+                nonce: vec![0u8; 12],
+                wrapped: vec![0u8; 48],
+            }),
+        });
+        store.store(&rec).unwrap();
+        assert!(!store.hardware_enabled(id));
+        assert!(matches!(
+            store.hardware_challenge(id),
+            Err(VaultError::Corrupt("hardware key record"))
+        ));
+        store.disable_hardware(id).unwrap();
+        assert_eq!(store.status(id), (false, true));
+        assert!(store.unlock_hello(id, &hello_sig).is_ok());
+
+        // Valid Hello + malformed PIN with TPM guard key -> disabling PIN deletes the guard key
+        // and preserves Hello.
+        let mut rec = store.load(id).unwrap();
+        rec.pin = Some(PinRecord {
+            salt: vec![1u8; 16],
+            memory_kib: 0, // invalid KDF params
+            iterations: 0,
+            parallelism: 0,
+            key: Some(WrappedKey {
+                nonce: vec![0u8; 12],
+                wrapped: vec![0u8; 48],
+            }),
+            failed_attempts: 0,
+            guard_key: "Passw0rd PIN deadbeef".into(),
+            guard_sealed: b"sealed".to_vec(),
+        });
+        store.store(&rec).unwrap();
+        assert!(matches!(
+            store.unlock_pin(id, b"1234"),
+            Err(VaultError::Corrupt("PIN record"))
+        ));
+        store.disable_pin(id).unwrap();
+        assert_eq!(*deleted.lock().unwrap(), vec!["Passw0rd PIN deadbeef"]);
+        assert_eq!(store.status(id), (false, true));
+        assert!(store.unlock_hello(id, &hello_sig).is_ok());
+
+        // Valid PIN + malformed Hello (short challenge) -> disabling Hello preserves PIN.
+        store.set_pin(id, b"2468", &key, true).unwrap();
+        let mut rec = store.load(id).unwrap();
+        rec.hello = Some(HelloRecord {
+            challenge: vec![0u8; 4],
+            key: Some(WrappedKey {
+                nonce: vec![0u8; 12],
+                wrapped: vec![0u8; 48],
+            }),
+        });
+        store.store(&rec).unwrap();
+        assert_eq!(store.status(id), (true, false));
+        assert!(matches!(
+            store.hello_challenge(id),
+            Err(VaultError::Corrupt("unlock record"))
+        ));
+        store.disable_hello(id).unwrap();
+        assert_eq!(store.status(id), (true, false));
+        assert!(store.unlock_pin(id, b"2468").is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_hardware_variants_are_rejected_as_corrupt() {
+        let dir = temp_dir("bad-hw");
+        let store = LocalUnlockStore::new(dir.clone(), Box::new(IdentityProtector));
+        let id = "vault-hw";
+        let valid_key = Some(WrappedKey {
+            nonce: vec![0u8; 12],
+            wrapped: vec![0u8; 48],
+        });
+        let cases = [
+            // Missing challenge
+            HardwareRecord {
+                challenge: None,
+                key: valid_key.clone(),
+            },
+            // Missing wrapped key
+            HardwareRecord {
+                challenge: Some(HardwareChallenge {
+                    kind: HARDWARE_YUBIKEY,
+                    challenge: vec![1u8; 32],
+                    yubikey_slot: 1,
+                    ..HardwareChallenge::default()
+                }),
+                key: None,
+            },
+            // Unsupported kind
+            HardwareRecord {
+                challenge: Some(HardwareChallenge {
+                    kind: 42,
+                    challenge: vec![1u8; 32],
+                    ..HardwareChallenge::default()
+                }),
+                key: valid_key.clone(),
+            },
+            // Bad YubiKey slot
+            HardwareRecord {
+                challenge: Some(HardwareChallenge {
+                    kind: HARDWARE_YUBIKEY,
+                    challenge: vec![1u8; 32],
+                    yubikey_slot: 0,
+                    ..HardwareChallenge::default()
+                }),
+                key: valid_key.clone(),
+            },
+            // Empty FIDO2 credential ID
+            HardwareRecord {
+                challenge: Some(HardwareChallenge {
+                    kind: HARDWARE_FIDO2,
+                    challenge: vec![1u8; 32],
+                    credential_id: Vec::new(),
+                    ..HardwareChallenge::default()
+                }),
+                key: valid_key.clone(),
+            },
+            // Wrong challenge length
+            HardwareRecord {
+                challenge: Some(HardwareChallenge {
+                    kind: HARDWARE_FIDO2,
+                    challenge: vec![1u8; 16],
+                    credential_id: vec![2u8; 16],
+                    ..HardwareChallenge::default()
+                }),
+                key: valid_key,
+            },
+        ];
+
+        for hw in cases {
+            store
+                .store(&DeviceRecord {
+                    vault_id: id.to_owned(),
+                    hardware: Some(hw),
+                    ..DeviceRecord::default()
+                })
+                .unwrap();
+            assert!(!store.hardware_enabled(id));
+            assert!(matches!(
+                store.hardware_challenge(id),
+                Err(VaultError::Corrupt("hardware key record"))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
