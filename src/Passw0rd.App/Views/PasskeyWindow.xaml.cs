@@ -607,6 +607,25 @@ public sealed partial class PasskeyWindow : Window
                     ? !string.IsNullOrWhiteSpace(ex.Message) ? ex.Message : "Windows Hello couldn't unlock this vault. Unlock with your master password instead."
                     : Dialogs.Describe(ex));
             }
+            else if (_unlockMode == UnlockMode.Pin && ex.Code is ErrorCode.PinDisabled or ErrorCode.InvalidArgument)
+            {
+                try
+                {
+                    await App.Vaults.ReloadAsync(vaultId);
+                }
+                catch (CoreException)
+                {
+                    // Keep existing vault state if reloading fails.
+                }
+                if (_closed)
+                    return;
+                Secret.Clear();
+                Render(App.Vaults.Vaults.ToList());
+                if (SelectedLocked?.PinEnabled != true)
+                    _unlockMode = UnlockMode.Password;
+                UpdateSecretMode();
+                ShowError(Dialogs.Describe(ex));
+            }
             else if (!_closed)
             {
                 Secret.Clear();

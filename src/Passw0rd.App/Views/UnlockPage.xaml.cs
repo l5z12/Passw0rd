@@ -205,6 +205,9 @@ public sealed partial class UnlockPage : Page
         UnlockButton.Visibility = helloMode ? Visibility.Collapsed : Visibility.Visible;
         HelloPrimaryButton.Visibility = helloMode ? Visibility.Visible : Visibility.Collapsed;
         HelloButton.Visibility = !helloMode && _helloAvailable && v?.HelloEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+        HardwareButton.Visibility = v?.HardwareUnlockEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+        if (v is not null)
+            HardwareButtonText.Text = v.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey";
         Error.IsOpen = false;
         var recoveryMode = mode == Mode.Recovery;
         var sd = UseSecureDesktop;
@@ -269,11 +272,12 @@ public sealed partial class UnlockPage : Page
         VaultPicker.IsEnabled = UsePasswordLink.IsEnabled = UsePinLink.IsEnabled = UseRecoveryLink.IsEnabled = SecureDesktopButton.IsEnabled = RecoverySecureDesktopLink.IsEnabled = enabled;
     }
 
-    private async Task UnlockAsync(Func<Task> unlock, bool isHello = false)
+    private async Task UnlockAsync(Func<Task> unlock, bool isHello = false, bool isHardware = false)
     {
         if (_busy)
             return;
         var vaultId = Vault?.Id;
+        var wasPin = _mode == Mode.Pin;
         _busy = true;
         Error.IsOpen = false;
         Busy.Visibility = Visibility.Visible;
@@ -311,7 +315,9 @@ public sealed partial class UnlockPage : Page
                     : Dialogs.Describe(ex);
                 Error.IsOpen = true;
             }
-            else if (ex.Code == ErrorCode.PinDisabled)
+            else if (ex.Code == ErrorCode.PinDisabled
+                || (wasPin && ex.Code == ErrorCode.InvalidArgument)
+                || (isHardware && ex.Code is ErrorCode.InvalidArgument or ErrorCode.NotFound))
             {
                 if (vaultId is not null)
                 {
@@ -327,9 +333,10 @@ public sealed partial class UnlockPage : Page
                 if (!IsLoaded || Vault?.Id != vaultId)
                     return;
                 Secret.Clear();
-                SetMode(Mode.Password);
+                SetMode(_mode == Mode.Pin && Vault?.PinEnabled != true ? Mode.Password : _mode);
                 Error.Message = Dialogs.Describe(ex);
                 Error.IsOpen = true;
+                restoreFocus = true;
             }
             else
             {
@@ -533,7 +540,7 @@ public sealed partial class UnlockPage : Page
     }
 
     private async void OnHardwareKey(object sender, RoutedEventArgs e)
-        => await UnlockAsync(() => App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockWithHardwareKeyAsync(id, App.Window.Hwnd)));
+        => await UnlockAsync(() => App.Vaults.UnlockCurrentAsync((core, id) => core.UnlockWithHardwareKeyAsync(id, App.Window.Hwnd)), isHardware: true);
 
     private void OnUsePassword(object sender, RoutedEventArgs e) => SetMode(Mode.Password);
 
