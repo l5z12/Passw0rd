@@ -19,14 +19,14 @@ public sealed class VaultUiTests : AppSession
     private const string ItemPassword = "Ui-Test-Item-Pa55!";
 
     /// <summary>Creates a vault with one item through the core, outside the app.</summary>
-    private static string CreateFixtureVault(string dir)
+    private static string CreateFixtureVault(string dir, string fileName = "UiTest.pw0vault", string vaultName = "UI test vault")
     {
-        var path = Path.Combine(dir, "UiTest.pw0vault");
-        using var core = CoreClient.Initialize(new InitConfig { DataDir = Path.Combine(dir, "fixture-core"), AppVersion = "uitest" });
+        var path = Path.Combine(dir, fileName);
+        using var core = CoreClient.Initialize(new InitConfig { DataDir = Path.Combine(dir, "fixture-core-" + Path.GetFileNameWithoutExtension(fileName)), AppVersion = "uitest" });
         using var pw = new SecureInputBuffer();
         foreach (var c in MasterPassword)
             pw.Append(c);
-        var created = core.CreateLocalVaultAsync(path, "UI test vault", pw).GetAwaiter().GetResult();
+        var created = core.CreateLocalVaultAsync(path, vaultName, pw).GetAwaiter().GetResult();
         core.SaveItemAsync(created.Vault.Id, new Item
         {
             Name = "Existing note",
@@ -35,6 +35,95 @@ public sealed class VaultUiTests : AppSession
         }, keepBlankSecrets: false).GetAwaiter().GetResult();
         core.CloseVaultAsync(created.Vault.Id).GetAwaiter().GetResult();
         return path;
+    }
+
+    [Fact]
+    public void Unlock_vault_picker_keeps_selection_across_switches_reloads_and_locks() => Run(UnlockVaultPickerScenario);
+
+    private void UnlockVaultPickerScenario()
+    {
+        var first = CreateFixtureVault(Root, "Alpha Vault.pw0vault", "Alpha Vault");
+        var second = CreateFixtureVault(Root, "Beta Vault.pw0vault", "Beta Vault");
+        var dataDir = Path.Combine(Root, "app-data");
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(dataDir, "settings.json"),
+            $$"""{ "RecentVaults": [ {{System.Text.Json.JsonSerializer.Serialize(first)}}, {{System.Text.Json.JsonSerializer.Serialize(second)}} ], "LastVaultPath": {{System.Text.Json.JsonSerializer.Serialize(first)}}, "AutoLockMinutes": 0, "ClipboardClearSeconds": 0 }""");
+
+        var window = Launch(dataDir);
+        var cf = Cf;
+
+        // 1. Initial load: Alpha Vault is selected with a human-readable accessible name.
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock box");
+        var picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "the vault picker").AsComboBox();
+        Assert.Equal("Alpha Vault", picker.SelectedItem?.Name);
+        Shot("unlock-picker-initial");
+
+        // 2. Switching via the picker navigates to Beta Vault and keeps Beta Vault selected.
+        SelectComboOption(picker, "Beta Vault");
+        Wait(() => window.FindFirstDescendant(cf.ByName("Beta Vault").And(cf.ByControlType(ControlType.Text))), "Beta Vault unlock page");
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker").AsComboBox();
+        Wait(() => picker.SelectedItem?.Name == "Beta Vault" ? "ok" : null, "Beta Vault selected in picker", 5);
+        Shot("unlock-picker-switched");
+
+        // 3. Unlock Beta Vault, enable PIN unlock, and lock back to UnlockPage.
+        var secret = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Beta Vault's unlock box");
+        secret.Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "Beta Vault shell", 30);
+
+        Select(window.FindFirstDescendant(cf.ByName("Vault settings").And(cf.ByControlType(ControlType.ListItem))));
+        var pinToggle = Wait(() => window.FindFirstDescendant(cf.ByName("Unlock with a PIN").And(cf.ByControlType(ControlType.Button))), "the PIN toggle");
+        pinToggle.Patterns.Toggle.Pattern.Toggle();
+        var pinInput = Wait(() => window.FindFirstDescendant(cf.ByName("PIN").And(cf.ByControlType(ControlType.Edit))), "the new PIN box");
+        var pinConfirm = Wait(() => window.FindFirstDescendant(cf.ByName("Confirm").And(cf.ByControlType(ControlType.Edit))), "the confirm PIN box");
+        pinInput.Patterns.Value.Pattern.SetValue("2468");
+        pinConfirm.Patterns.Value.Pattern.SetValue("2468");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("PrimaryButton")), "the Set PIN button").AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("PrimaryButton")) is null ? "ok" : null, "the Set PIN dialog to close");
+        // Wait for ShowAsync + Publish(info) to finish updating VaultSettingsPage before locking.
+        Wait(() => window.FindFirstDescendant(cf.ByName("Until Passw0rd closes; then the master password is needed. Turned off after 5 wrong attempts.")), "the updated PIN setting detail", 10);
+
+        window.FindFirstDescendant(cf.ByName("Lock")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Beta Vault unlock page after locking");
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after locking").AsComboBox();
+        Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
+
+        // 4. Trigger PinDisabled (5 wrong PINs): UnlockPage calls ReloadAsync, replacing Beta Vault's
+        // VaultInfo in App.Vaults.Vaults while staying on the same page. The picker must stay selected.
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var box = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the PIN box");
+            box.Patterns.Value.Pattern.SetValue("0000");
+            window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+            Wait(() => window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).IsEnabled ? "ok" : null, "unlock attempt to finish", 10);
+        }
+        Wait(() => window.FindFirstDescendant(cf.ByName("Master password").And(cf.ByControlType(ControlType.Edit))), "fallback to master password after PIN lockout", 10);
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after PIN lockout").AsComboBox();
+        Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
+        Shot("unlock-picker-after-reload");
+
+        // 5. Unlock Alpha Vault, enable Lock when minimized, switch to locked Beta Vault, and minimize
+        // so auto-lock refreshes all vaults while Beta Vault's UnlockPage stays open.
+        SelectComboOption(picker, "Alpha Vault");
+        Wait(() => window.FindFirstDescendant(cf.ByName("Alpha Vault").And(cf.ByControlType(ControlType.Text))), "Alpha Vault unlock page");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Alpha Vault's unlock box").Patterns.Value.Pattern.SetValue(MasterPassword);
+        window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "Alpha Vault shell", 30);
+
+        Select(window.FindFirstDescendant(cf.ByName("Settings").And(cf.ByControlType(ControlType.ListItem))));
+        var minimizeToggle = Wait(() => window.FindFirstDescendant(cf.ByName("Lock when minimized").And(cf.ByControlType(ControlType.Button))), "the minimize toggle");
+        minimizeToggle.Patterns.Toggle.Pattern.Toggle();
+        Thread.Sleep(1500);
+
+        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("VaultButton")), "Beta Vault").Patterns.Toggle.Pattern.Toggle();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Beta Vault").And(cf.ByControlType(ControlType.Text))), "Beta Vault unlock page while Alpha is unlocked");
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker before minimize").AsComboBox();
+        Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
+
+        window.Patterns.Window.Pattern.SetWindowVisualState(WindowVisualState.Minimized);
+        Thread.Sleep(1500);
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after background auto-lock").AsComboBox();
+        Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
     }
 
     [Fact]
