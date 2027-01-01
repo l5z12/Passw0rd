@@ -19,7 +19,7 @@
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/l5z12/passw0rd</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <VersionPrefix>0.0.1</VersionPrefix>
+    <VersionPrefix>0.1.0</VersionPrefix>
 
     <Passw0rdRepoRoot>$(MSBuildThisFileDirectory)</Passw0rdRepoRoot>
     <Passw0rdCoreTfm>net10.0</Passw0rdCoreTfm>
