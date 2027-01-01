@@ -86,11 +86,22 @@ public abstract class AppSession : IDisposable
         public int Left, Top, Right, Bottom;
     }
 
+    /// <summary>Restores a minimized window without activating it or taking keyboard focus.</summary>
+    protected void RestoreWithoutActivating()
+    {
+        if (MainWindow is null)
+            return;
+        ShowWindow(MainWindow.Properties.NativeWindowHandle.Value, 4 /* SW_SHOWNOACTIVATE */);
+    }
+
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint hwnd, out Rect rect);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool PrintWindow(nint hwnd, nint hdc, uint flags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hwnd, int nCmdShow);
 
     protected T Wait<T>(Func<T?> find, string what, int seconds = 20) where T : class
     {

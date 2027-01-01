@@ -89,7 +89,9 @@ public sealed class VaultUiTests : AppSession
         Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
 
         // 4. Trigger PinDisabled (5 wrong PINs): UnlockPage calls ReloadAsync, replacing Beta Vault's
-        // VaultInfo in App.Vaults.Vaults while staying on the same page. The picker must stay selected.
+        // VaultInfo in App.Vaults.Vaults while staying on the same page. Confirm ReloadAsync updated
+        // PinEnabled to false (UsePinLink stays hidden in password mode) and the picker stays selected.
+        Wait(() => window.FindFirstDescendant(cf.ByName("PIN").And(cf.ByControlType(ControlType.Edit))), "the PIN unlock box", 10);
         for (var attempt = 0; attempt < 5; attempt++)
         {
             var box = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the PIN box");
@@ -98,6 +100,8 @@ public sealed class VaultUiTests : AppSession
             Wait(() => window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).IsEnabled ? "ok" : null, "unlock attempt to finish", 10);
         }
         Wait(() => window.FindFirstDescendant(cf.ByName("Master password").And(cf.ByControlType(ControlType.Edit))), "fallback to master password after PIN lockout", 10);
+        Wait(() => window.FindFirstDescendant(cf.ByName("Too many wrong PIN attempts. PIN unlock was turned off; use your master password.")), "the PIN-disabled notice", 10);
+        Assert.Null(window.FindFirstDescendant(cf.ByAutomationId("UsePinLink")));
         picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after PIN lockout").AsComboBox();
         Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
         Shot("unlock-picker-after-reload");
@@ -122,8 +126,18 @@ public sealed class VaultUiTests : AppSession
 
         window.Patterns.Window.Pattern.SetWindowVisualState(WindowVisualState.Minimized);
         Thread.Sleep(1500);
+        RestoreWithoutActivating();
         picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after background auto-lock").AsComboBox();
         Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
+
+        // Confirm minimizing actually locked Alpha Vault and refreshed VaultService state: switching
+        // back to Alpha Vault lands on its UnlockPage rather than the unlocked shell.
+        SelectComboOption(picker, "Alpha Vault");
+        Wait(() => window.FindFirstDescendant(cf.ByName("Alpha Vault").And(cf.ByControlType(ControlType.Text))), "Alpha Vault unlock page after background auto-lock");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Alpha Vault's unlock box after background auto-lock");
+        Assert.Null(window.FindFirstDescendant(cf.ByAutomationId("Nav")));
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Alpha Vault's picker after background auto-lock").AsComboBox();
+        Assert.Equal("Alpha Vault", picker.SelectedItem?.Name);
     }
 
     [Fact]
