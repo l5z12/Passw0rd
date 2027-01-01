@@ -414,6 +414,21 @@ impl LocalUnlockStore {
         }
     }
 
+    /// Loads the vault's device record, or starts fresh when the file on disk is unreadable
+    /// (sealed for another Windows user/device, or damaged). Status queries already report such
+    /// records as disabled, so configuring or turning off a method replaces or removes the
+    /// unreadable file instead of failing permanently. Genuine I/O errors still propagate.
+    fn load_or_reset(&self, vault_id: &str) -> Result<DeviceRecord> {
+        match self.load(vault_id) {
+            Ok(rec) => Ok(rec),
+            Err(VaultError::Corrupt(_)) => Ok(DeviceRecord {
+                vault_id: vault_id.to_owned(),
+                ..DeviceRecord::default()
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
     fn store(&self, rec: &DeviceRecord) -> Result<()> {
         let path = self.file(&rec.vault_id);
         if rec.pin.is_none() && rec.hello.is_none() && rec.hardware.is_none() {
@@ -424,8 +439,8 @@ impl LocalUnlockStore {
         }
         fs::create_dir_all(&self.dir)?;
         let plain = Zeroizing::new(rec.encode_to_vec());
-        fs::write(&path, self.protector.protect(&plain)?)?;
-        Ok(())
+        let sealed = self.protector.protect(&plain)?;
+        crate::session::write_atomic(&path, &sealed)
     }
 
     /// (PIN enabled, Hello enabled) for a vault.
@@ -450,23 +465,24 @@ impl LocalUnlockStore {
                 "the PIN needs at least 4 characters".into(),
             ));
         }
+        let mut stored = self.load_or_reset(vault_id)?;
         // A saved PIN goes into the guard (TPM); a memory-only one doesn't need it.
         let rec = self.new_pin_record(vault_id, pin, vault_key, persist)?;
         if persist && self.guard.is_some() && rec.guard_key.is_empty() {
             return Err(VaultError::Invalid(NO_GUARD_FOR_SAVED_PIN.into()));
         }
-        let mut stored = self.load(vault_id)?;
         let old = stored.pin.take();
         if persist {
-            self.ephemeral_pins.remove(vault_id);
             stored.pin = Some(rec);
+            if let Err(e) = self.store(&stored) {
+                // Don't leave a TPM key behind for a record that was never saved.
+                self.drop_guard_key(stored.pin.as_ref());
+                return Err(e);
+            }
+            self.ephemeral_pins.remove(vault_id);
         } else {
+            self.store(&stored)?;
             self.ephemeral_pins.insert(vault_id.to_owned(), rec);
-        }
-        if let Err(e) = self.store(&stored) {
-            // Don't leave a TPM key behind for a record that was never saved.
-            self.drop_guard_key(stored.pin.as_ref());
-            return Err(e);
         }
         self.drop_guard_key(old.as_ref());
         Ok(())
@@ -474,7 +490,7 @@ impl LocalUnlockStore {
 
     pub fn disable_pin(&mut self, vault_id: &str) -> Result<()> {
         self.ephemeral_pins.remove(vault_id);
-        let mut rec = self.load(vault_id)?;
+        let mut rec = self.load_or_reset(vault_id)?;
         let old = rec.pin.take();
         self.store(&rec)?;
         self.drop_guard_key(old.as_ref());
@@ -589,7 +605,7 @@ impl LocalUnlockStore {
             ));
         }
         let kek = hkdf_kek(signature, vault_id, b"pw0vault/v1/local/hello")?;
-        let mut rec = self.load(vault_id)?;
+        let mut rec = self.load_or_reset(vault_id)?;
         rec.hello = Some(HelloRecord {
             challenge: challenge.to_vec(),
             key: Some(wrap(&kek, vault_key, vault_id.as_bytes())?),
@@ -616,7 +632,7 @@ impl LocalUnlockStore {
     }
 
     pub fn disable_hello(&mut self, vault_id: &str) -> Result<()> {
-        let mut rec = self.load(vault_id)?;
+        let mut rec = self.load_or_reset(vault_id)?;
         rec.hello = None;
         self.store(&rec)
     }
@@ -642,7 +658,7 @@ impl LocalUnlockStore {
             ));
         }
         let kek = hkdf_kek(response, vault_id, b"pw0vault/v1/local/hardware")?;
-        let mut rec = self.load(vault_id)?;
+        let mut rec = self.load_or_reset(vault_id)?;
         rec.hardware = Some(HardwareRecord {
             challenge: Some(challenge),
             key: Some(wrap(&kek, vault_key, vault_id.as_bytes())?),
@@ -666,7 +682,7 @@ impl LocalUnlockStore {
     }
 
     pub fn disable_hardware(&mut self, vault_id: &str) -> Result<()> {
-        let mut rec = self.load(vault_id)?;
+        let mut rec = self.load_or_reset(vault_id)?;
         rec.hardware = None;
         self.store(&rec)
     }

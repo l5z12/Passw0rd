@@ -892,3 +892,153 @@ fn new_header_and_next_generation_produce_fresh_random_salts() {
     assert_ne!(h1.body_salt, rotated_body_salt);
     assert_eq!(h1.generation, 2);
 }
+
+/// Stand-in DPAPI protector: rejects records sealed by another user/device or damaged on disk
+/// with `VaultError::Corrupt("device record")`, matching `passw0rd_ffi::vaults::Dpapi`.
+struct TaggedProtector(&'static [u8]);
+
+impl DeviceProtector for TaggedProtector {
+    fn protect(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.0.len() + data.len());
+        out.extend_from_slice(self.0);
+        out.extend_from_slice(data);
+        Ok(out)
+    }
+
+    fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let rest = data
+            .strip_prefix(self.0)
+            .ok_or(VaultError::Corrupt("device record"))?;
+        Ok(Zeroizing::new(rest.to_vec()))
+    }
+}
+
+#[test]
+fn corrupt_device_record_recovers_on_enable_and_disable() {
+    let dir = TempDir::new("corrupt-unlock");
+    let (v, _, path) = create(&dir, "C");
+    let id = v.id().to_owned();
+    let key = v.vault_key().unwrap().duplicate();
+    let unlock_dir = dir.0.join("unlock");
+    let record_path = unlock_dir.join(format!("{id}.unlock"));
+
+    let tpm = std::sync::Arc::new(FakeTpm::default());
+    let new_store = || {
+        LocalUnlockStore::new(unlock_dir.clone(), Box::new(TaggedProtector(b"DPAPI-v1:")))
+            .with_pin_guard(Box::new(SharedTpm(std::sync::Arc::clone(&tpm))))
+    };
+
+    let write_corrupt = |bytes: &[u8]| {
+        std::fs::create_dir_all(&unlock_dir).unwrap();
+        std::fs::write(&record_path, bytes).unwrap();
+    };
+
+    // Unreadable DPAPI blob (e.g. another Windows user/device or truncated write) and corrupt
+    // protobuf payload both report disabled on status queries, fail strict reads, and recover
+    // cleanly when enabling or disabling any unlock method.
+    for bad in [
+        b"other-device-dpapi-blob".as_slice(),
+        b"DPAPI-v1:\xff\xff\xff\xff".as_slice(),
+    ] {
+        let mut s = new_store();
+        write_corrupt(bad);
+        assert_eq!(s.status(&id), (false, false));
+        assert_eq!(s.pin_storage(&id), PinStorage::None);
+        assert!(!s.hardware_enabled(&id));
+        assert!(matches!(
+            s.hello_challenge(&id),
+            Err(VaultError::Corrupt(_))
+        ));
+        assert!(matches!(
+            s.unlock_hello(&id, &[0x42u8; 256]),
+            Err(VaultError::Corrupt(_))
+        ));
+        assert!(matches!(
+            s.unlock_pin(&id, b"2468"),
+            Err(VaultError::Corrupt(_))
+        ));
+        assert!(matches!(
+            s.hardware_challenge(&id),
+            Err(VaultError::Corrupt(_))
+        ));
+        assert!(matches!(
+            s.unlock_hardware(&id, &[0x11u8; 32]),
+            Err(VaultError::Corrupt(_))
+        ));
+
+        // Enabling Windows Hello replaces the unreadable file.
+        let hello_ch = LocalUnlockStore::new_hello_challenge().unwrap();
+        let sig = vec![0x42u8; 256];
+        s.enable_hello(&id, &hello_ch, &sig, &key).unwrap();
+        assert_eq!(s.status(&id), (false, true));
+        let vk = s.unlock_hello(&id, &sig).unwrap();
+        LocalVault::open(&path, None)
+            .unwrap()
+            .unlock_with_key(vk)
+            .unwrap();
+
+        // Setting a persistent PIN replaces an unreadable file.
+        write_corrupt(bad);
+        s.set_pin(&id, b"2468", &key, true).unwrap();
+        assert_eq!(s.status(&id), (true, false));
+        assert_eq!(s.pin_storage(&id), PinStorage::Guarded);
+        let vk = s.unlock_pin(&id, b"2468").unwrap();
+        LocalVault::open(&path, None)
+            .unwrap()
+            .unlock_with_key(vk)
+            .unwrap();
+        s.disable_pin(&id).unwrap();
+        assert!(tpm.keys.lock().unwrap().is_empty());
+
+        // Setting an ephemeral PIN removes the unreadable file from disk.
+        write_corrupt(bad);
+        s.set_pin(&id, b"1357", &key, false).unwrap();
+        assert!(!record_path.exists());
+        assert_eq!(s.pin_storage(&id), PinStorage::Memory);
+        assert!(s.unlock_pin(&id, b"1357").is_ok());
+        s.disable_pin(&id).unwrap();
+
+        // Enabling hardware unlock replaces an unreadable file.
+        write_corrupt(bad);
+        let hw_ch = challenge();
+        let resp = fake_key(b"hw-secret")(&hw_ch).unwrap();
+        s.enable_hardware(&id, hw_ch, &resp, &key).unwrap();
+        assert!(s.hardware_enabled(&id));
+        let vk = s.unlock_hardware(&id, &resp).unwrap();
+        LocalVault::open(&path, None)
+            .unwrap()
+            .unlock_with_key(vk)
+            .unwrap();
+
+        // Disabling any method removes an unreadable file cleanly.
+        write_corrupt(bad);
+        s.disable_hello(&id).unwrap();
+        assert!(!record_path.exists());
+
+        write_corrupt(bad);
+        s.disable_pin(&id).unwrap();
+        assert!(!record_path.exists());
+
+        write_corrupt(bad);
+        s.disable_hardware(&id).unwrap();
+        assert!(!record_path.exists());
+    }
+
+    // Genuine I/O errors (path is a directory, not a file) still propagate and do not leak TPM keys.
+    let mut s = new_store();
+    std::fs::create_dir_all(&record_path).unwrap();
+    assert!(matches!(
+        s.set_pin(&id, b"2468", &key, true),
+        Err(VaultError::Io(_))
+    ));
+    assert!(
+        tpm.keys.lock().unwrap().is_empty(),
+        "I/O failure must not leak a TPM key"
+    );
+    let hello_ch = LocalUnlockStore::new_hello_challenge().unwrap();
+    assert!(matches!(
+        s.enable_hello(&id, &hello_ch, &[0x42u8; 256], &key),
+        Err(VaultError::Io(_))
+    ));
+    assert!(matches!(s.disable_hello(&id), Err(VaultError::Io(_))));
+}
