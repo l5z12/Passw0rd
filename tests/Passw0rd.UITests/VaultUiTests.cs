@@ -42,20 +42,31 @@ public sealed class VaultUiTests : AppSession
 
     private void UnlockVaultPickerScenario()
     {
-        var first = CreateFixtureVault(Root, "Alpha Vault.pw0vault", "Alpha Vault");
-        var second = CreateFixtureVault(Root, "Beta Vault.pw0vault", "Beta Vault");
+        // Give the first vault a locked file name ("AlphaFile") that differs from its unlocked
+        // internal name ("Beta Vault"), matching the second vault's name. While the first vault is
+        // unlocked, ShellPage.ListName disambiguates the second vault to "Beta Vault (BetaDir)".
+        // When background auto-lock locks the first vault, its name reverts to "AlphaFile" and the
+        // selected picker entry itself changes ("Beta Vault (BetaDir)" -> "Beta Vault"), giving a
+        // deterministic signal that the refresh completed and proving selection survives replacement.
+        var alphaDir = Path.Combine(Root, "AlphaDir");
+        var betaDir = Path.Combine(Root, "BetaDir");
+        Directory.CreateDirectory(alphaDir);
+        Directory.CreateDirectory(betaDir);
+        var first = CreateFixtureVault(alphaDir, "AlphaFile.pw0vault", "Beta Vault");
+        var second = CreateFixtureVault(betaDir, "Beta Vault.pw0vault", "Beta Vault");
         var dataDir = Path.Combine(Root, "app-data");
+        var settingsPath = Path.Combine(dataDir, "settings.json");
         Directory.CreateDirectory(dataDir);
-        File.WriteAllText(Path.Combine(dataDir, "settings.json"),
+        File.WriteAllText(settingsPath,
             $$"""{ "RecentVaults": [ {{System.Text.Json.JsonSerializer.Serialize(first)}}, {{System.Text.Json.JsonSerializer.Serialize(second)}} ], "LastVaultPath": {{System.Text.Json.JsonSerializer.Serialize(first)}}, "AutoLockMinutes": 0, "ClipboardClearSeconds": 0 }""");
 
         var window = Launch(dataDir);
         var cf = Cf;
 
-        // 1. Initial load: Alpha Vault is selected with a human-readable accessible name.
+        // 1. Initial load: AlphaFile is selected with a human-readable accessible name.
         Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "the unlock box");
         var picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "the vault picker").AsComboBox();
-        Assert.Equal("Alpha Vault", picker.SelectedItem?.Name);
+        Assert.Equal("AlphaFile", picker.SelectedItem?.Name);
         Shot("unlock-picker-initial");
 
         // 2. Switching via the picker navigates to Beta Vault and keeps Beta Vault selected.
@@ -106,38 +117,46 @@ public sealed class VaultUiTests : AppSession
         Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
         Shot("unlock-picker-after-reload");
 
-        // 5. Unlock Alpha Vault, enable Lock when minimized, switch to locked Beta Vault, and minimize
-        // so auto-lock refreshes all vaults while Beta Vault's UnlockPage stays open.
-        SelectComboOption(picker, "Alpha Vault");
-        Wait(() => window.FindFirstDescendant(cf.ByName("Alpha Vault").And(cf.ByControlType(ControlType.Text))), "Alpha Vault unlock page");
-        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Alpha Vault's unlock box").Patterns.Value.Pattern.SetValue(MasterPassword);
+        // 5. Unlock AlphaFile (whose unlocked name is "Beta Vault"), enable Lock when minimized, and
+        // switch to locked Beta Vault. Because both vaults now share the name "Beta Vault", the picker
+        // selects "Beta Vault (BetaDir)". Minimizing locks AlphaFile back to "AlphaFile", replacing the
+        // picker's items (including the selected entry) back to "Beta Vault".
+        SelectComboOption(picker, "AlphaFile");
+        Wait(() => window.FindFirstDescendant(cf.ByName("AlphaFile").And(cf.ByControlType(ControlType.Text))), "AlphaFile unlock page");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "AlphaFile's unlock box").Patterns.Value.Pattern.SetValue(MasterPassword);
         window.FindFirstDescendant(cf.ByAutomationId("UnlockButton")).AsButton().Invoke();
-        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "Alpha Vault shell", 30);
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Nav")), "AlphaFile shell", 30);
 
         Select(window.FindFirstDescendant(cf.ByName("Settings").And(cf.ByControlType(ControlType.ListItem))));
         var minimizeToggle = Wait(() => window.FindFirstDescendant(cf.ByName("Lock when minimized").And(cf.ByControlType(ControlType.Button))), "the minimize toggle");
         minimizeToggle.Patterns.Toggle.Pattern.Toggle();
-        Thread.Sleep(1500);
+        var persistedMinimize = Retry.WhileNull(() =>
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(settingsPath));
+            return doc.RootElement.TryGetProperty("LockOnMinimize", out var p) && p.GetBoolean() ? "ok" : null;
+        }, TimeSpan.FromSeconds(5), ignoreException: true).Result;
+        Assert.Equal("ok", persistedMinimize);
 
-        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("VaultButton")), "Beta Vault").Patterns.Toggle.Pattern.Toggle();
-        Wait(() => window.FindFirstDescendant(cf.ByName("Beta Vault").And(cf.ByControlType(ControlType.Text))), "Beta Vault unlock page while Alpha is unlocked");
+        OpenMenu(window.FindFirstDescendant(cf.ByAutomationId("VaultButton")), "Beta Vault (BetaDir)").Patterns.Toggle.Pattern.Toggle();
+        Wait(() => window.FindFirstDescendant(cf.ByName("Beta Vault").And(cf.ByControlType(ControlType.Text))), "Beta Vault unlock page while AlphaFile is unlocked");
         picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker before minimize").AsComboBox();
-        Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
+        Assert.Equal("Beta Vault (BetaDir)", picker.SelectedItem?.Name);
 
         window.Patterns.Window.Pattern.SetWindowVisualState(WindowVisualState.Minimized);
-        Thread.Sleep(1500);
+        // Wait deterministically for background auto-lock to revert AlphaFile's name and replace the
+        // selected picker entry ("Beta Vault (BetaDir)" -> "Beta Vault") while keeping it selected.
+        Wait(() => picker.SelectedItem?.Name == "Beta Vault" ? "ok" : null, "background auto-lock to refresh Beta Vault's picker entry", 10);
         RestoreWithoutActivating();
         picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Beta Vault's picker after background auto-lock").AsComboBox();
         Assert.Equal("Beta Vault", picker.SelectedItem?.Name);
 
-        // Confirm minimizing actually locked Alpha Vault and refreshed VaultService state: switching
-        // back to Alpha Vault lands on its UnlockPage rather than the unlocked shell.
-        SelectComboOption(picker, "Alpha Vault");
-        Wait(() => window.FindFirstDescendant(cf.ByName("Alpha Vault").And(cf.ByControlType(ControlType.Text))), "Alpha Vault unlock page after background auto-lock");
-        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "Alpha Vault's unlock box after background auto-lock");
+        // Confirm AlphaFile itself is locked: switching to it lands on UnlockPage, not ShellPage.
+        SelectComboOption(picker, "AlphaFile");
+        Wait(() => window.FindFirstDescendant(cf.ByName("AlphaFile").And(cf.ByControlType(ControlType.Text))), "AlphaFile unlock page after background auto-lock");
+        Wait(() => window.FindFirstDescendant(cf.ByAutomationId("Secret")), "AlphaFile's unlock box after background auto-lock");
         Assert.Null(window.FindFirstDescendant(cf.ByAutomationId("Nav")));
-        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "Alpha Vault's picker after background auto-lock").AsComboBox();
-        Assert.Equal("Alpha Vault", picker.SelectedItem?.Name);
+        picker = Wait(() => window.FindFirstDescendant(cf.ByAutomationId("VaultPicker")), "AlphaFile's picker after background auto-lock").AsComboBox();
+        Assert.Equal("AlphaFile", picker.SelectedItem?.Name);
     }
 
     [Fact]
