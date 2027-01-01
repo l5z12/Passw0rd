@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Passw0rd.App.Services;
@@ -5,6 +6,17 @@ using Passw0rd.Core;
 using Passw0rd.Core.Protocol;
 
 namespace Passw0rd.App.Views;
+
+/// <summary>An entry in the unlock page's vault picker. Top level (not nested, not a positional
+/// record) for NativeAOT XAML compatibility, with a readable ToString() for UI Automation.</summary>
+public sealed class VaultPickerItem(string id, string name, string glyph)
+{
+    public string Id { get; } = id;
+    public string Name { get; } = name;
+    public string Glyph { get; } = glyph;
+
+    public override string ToString() => Name;
+}
 
 public sealed partial class UnlockPage : Page
 {
@@ -21,6 +33,9 @@ public sealed partial class UnlockPage : Page
     private bool _autoPrompted;
     private bool _waitForActivation;
     private bool _secureDesktopActive;
+    private bool _syncingVaultPicker;
+    private bool _vaultPickerSyncQueued;
+    private List<VaultPickerItem> _vaultPickerItems = [];
     private string? _defaultUnlockText;
 
     public UnlockPage()
@@ -38,6 +53,7 @@ public sealed partial class UnlockPage : Page
     {
         App.Window.Activated -= OnWindowActivated;
         Dialogs.AllClosed -= OnDialogsAllClosed;
+        App.Vaults.Vaults.CollectionChanged -= OnVaultsChanged;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -58,9 +74,9 @@ public sealed partial class UnlockPage : Page
         CloseItem.Text = _isAccount ? "Log out" : "Close this vault";
         HardwareButton.Visibility = v.HardwareUnlockEnabled ? Visibility.Visible : Visibility.Collapsed;
         HardwareButtonText.Text = v.HardwareUnlockKind == HardwareKind.Fido2 ? "Security key" : "YubiKey";
-        VaultPicker.ItemsSource = App.Vaults.Vaults;
-        VaultPicker.SelectedItem = App.Vaults.Vaults.FirstOrDefault(x => x.Id == v.Id);
-        VaultPicker.Visibility = App.Vaults.Vaults.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        App.Vaults.Vaults.CollectionChanged -= OnVaultsChanged;
+        App.Vaults.Vaults.CollectionChanged += OnVaultsChanged;
+        SyncVaultPicker();
 
         // Render the expected mode immediately to avoid flashing the password input while checking Hello status.
         _helloAvailable = v.HelloEnabled;
@@ -525,9 +541,71 @@ public sealed partial class UnlockPage : Page
 
     private void OnUseRecovery(object sender, RoutedEventArgs e) => SetMode(Mode.Recovery);
 
+    private void OnVaultsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _vaultPickerSyncQueued)
+            return;
+        _vaultPickerSyncQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _vaultPickerSyncQueued = false;
+            SyncVaultPicker();
+        });
+    }
+
+    /// <summary>
+    /// Keeps the vault picker on a snapshot list instead of binding directly to App.Vaults.Vaults:
+    /// WinUI's ComboBox drops SelectedItem when an ObservableCollection replaces the selected item
+    /// (background lock, status refresh, or Hello/PIN reload).
+    /// </summary>
+    private void SyncVaultPicker()
+    {
+        if (!IsLoaded || Vault is not { } current)
+            return;
+        var items = App.Vaults.Vaults
+            .Select(x => new VaultPickerItem(x.Id, ShellPage.ListName(x), ShellPage.ProviderGlyph(x.Kind)))
+            .ToList();
+        var selectedIndex = items.FindIndex(x => x.Id == current.Id);
+        var visible = items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        var sameItems = _vaultPickerItems.Count == items.Count;
+        if (sameItems)
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (_vaultPickerItems[i].Id != items[i].Id
+                    || _vaultPickerItems[i].Name != items[i].Name
+                    || _vaultPickerItems[i].Glyph != items[i].Glyph)
+                {
+                    sameItems = false;
+                    break;
+                }
+            }
+        }
+        if (sameItems && VaultPicker.Visibility == visible && VaultPicker.SelectedIndex == selectedIndex)
+            return;
+
+        _syncingVaultPicker = true;
+        try
+        {
+            VaultPicker.Visibility = visible;
+            if (!sameItems)
+            {
+                _vaultPickerItems = items;
+                VaultPicker.ItemsSource = items;
+            }
+            VaultPicker.SelectedIndex = selectedIndex;
+        }
+        finally
+        {
+            _syncingVaultPicker = false;
+        }
+    }
+
     private void OnVaultPicked(object sender, SelectionChangedEventArgs e)
     {
-        if (VaultPicker.SelectedItem is VaultInfo v && v.Id != Vault?.Id)
+        if (_syncingVaultPicker)
+            return;
+        if (VaultPicker.SelectedItem is VaultPickerItem v && v.Id != Vault?.Id)
             App.Vaults.Select(v.Id);
     }
 

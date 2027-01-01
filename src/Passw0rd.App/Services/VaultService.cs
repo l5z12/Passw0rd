@@ -383,7 +383,8 @@ public sealed partial class VaultService : ObservableObject
         var i = Vaults.ToList().FindIndex(v => v.Id == info.Id);
         if (i >= 0)
         {
-            Vaults[i] = info;
+            if (!Vaults[i].Equals(info))
+                Vaults[i] = info;
             return;
         }
         // A vault new to the list goes where the user's order puts it; one never listed before
